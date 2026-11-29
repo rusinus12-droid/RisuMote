@@ -4643,7 +4643,7 @@ test('collapsed #bookBotOverlay hides & isolates pointer events, resets panels, 
 
         // 3) Panel checkbox/radio reset on collapse and selectTarget
         assert.ok(html.includes('function collapseBotOverlayPanels(overlay)'));
-        assert.ok(html.includes("if (botMenuExpanded) {\n      document.querySelectorAll('#bookBotOverlay .rs-bot-html input[type=\"checkbox\"]:checked')"));
+        assert.ok(html.includes("if (botMenuExpanded) {\n      document.querySelectorAll('#bookBotOverlay .rs-bot-html input[type=\"checkbox\"]:checked, #bookBotOverlay .rs-bot-html input[type=\"radio\"]:checked')"));
         const selectTargetMatch = html.match(/window\.selectTarget = async \(charIndex, chatIndex\) => \{[\s\S]*?\n  \};/);
         assert.ok(selectTargetMatch && selectTargetMatch[0].includes('botMenuExpanded = false;') && selectTargetMatch[0].includes('syncBotMenuVisibility();'));
 
@@ -4830,6 +4830,293 @@ test('CSS lag patches: #botBgHost:empty hidden, conditional will-change, mobile 
         // Clearing styles removes nodes cleanly
         syncCtx.syncChatBotStyles(null);
         assert.equal(hostEl.children.length, 0);
+    } finally {
+        await new Promise((r) => server.close(r));
+    }
+});
+
+test('Cheongwon 5-panel bot menu: panels never get FAB class, read-only panels hoist, :checked CSS extracted, and duplicate inputs removed', async () => {
+    const server = relay.createRelayServer({ token: 'cw-menu-token' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+        const res = await requestHttp(port, { path: '/' });
+        assert.equal(res.status, 200);
+        const html = res.body;
+
+        // 1) CSS checks
+        assert.ok(html.includes('#bookBotOverlay [data-rs-bot-fab="1"]:not([data-rs-bot-custom-pos="1"]) { top:100px !important; right:12px !important; gap:8px !important; }'));
+        assert.ok(!html.includes('#bookBotOverlay [data-rs-bot-fab="1"] { top:100px !important;'));
+        assert.ok(html.includes('position:fixed !important; top:106px !important; right:12px !important; z-index:10001 !important;'));
+        assert.ok(html.includes('#bookBotOverlay [data-rs-bot-fab="1"] :is(label, button, a, [risu-trigger], [risu-btn]),'));
+        assert.ok(html.includes('#bookBotOverlay [data-rs-bot-panel="1"],'));
+        assert.ok(html.includes('checked|hover|focus'));
+
+        // 2) Script compilation & VM DOM behavior test
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch);
+        new vm.Script(scriptMatch[1], { filename: 'webapp-cw-menu-regression.js' });
+
+        const hashMatch = scriptMatch[1].match(/function hashStr[\s\S]*?\n  \}/);
+        const fixedMatch = scriptMatch[1].match(/const BOT_FIXED_CLASS_SEL[\s\S]*?function syncBotBackground/);
+        const hoistMatch = scriptMatch[1].match(/let lastBotOverlaySig[\s\S]*?function isInteractiveBookTarget/);
+        assert.ok(hashMatch && fixedMatch && hoistMatch);
+
+        const makeDomEl = (tag, { id = '', cls = '', style = '', type = '', checked = false, text = '', attrs: initAttrs = {} } = {}) => {
+            const attrs = { ...initAttrs };
+            if (id) attrs.id = id;
+            if (cls) attrs.class = cls;
+            if (style) attrs.style = style;
+            if (type) attrs.type = type;
+            const classes = new Set(String(cls || '').split(/\s+/).filter(Boolean));
+            const el = {
+                nodeType: 1,
+                tagName: tag.toUpperCase(),
+                id,
+                type,
+                checked: Boolean(checked),
+                defaultChecked: Boolean(checked),
+                textContent: text,
+                offsetWidth: 50,
+                children: [],
+                parentElement: null,
+                style: {
+                    setProperty() {},
+                    removeProperty() {},
+                },
+                get className() { return Array.from(classes).join(' '); },
+                set className(v) {
+                    classes.clear();
+                    String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+                    attrs.class = Array.from(classes).join(' ');
+                },
+                classList: {
+                    add(c) { classes.add(c); attrs.class = Array.from(classes).join(' '); },
+                    remove(c) { classes.delete(c); attrs.class = Array.from(classes).join(' '); },
+                    contains(c) { return classes.has(c); },
+                    toggle(c, force) {
+                        const on = force === undefined ? !classes.has(c) : Boolean(force);
+                        if (on) classes.add(c); else classes.delete(c);
+                        attrs.class = Array.from(classes).join(' ');
+                        return on;
+                    },
+                },
+                set innerHTML(v) {
+                    if (v === '') {
+                        this.children.forEach((c) => { c.parentElement = null; });
+                        this.children = [];
+                    }
+                },
+                get innerHTML() { return ''; },
+                setAttribute(k, v) {
+                    attrs[k] = String(v);
+                    if (k === 'id') this.id = String(v);
+                    if (k === 'class') this.className = String(v);
+                },
+                getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+                cloneNode() {
+                    const copy = makeDomEl(tag, { id: el.id, cls: el.className, style: attrs.style || '', type: el.type, checked: el.checked, text: el.textContent, attrs });
+                    return copy;
+                },
+                appendChild(c) {
+                    if (c.parentElement) c.parentElement.children = c.parentElement.children.filter((x) => x !== c);
+                    c.parentElement = this;
+                    this.children.push(c);
+                    return c;
+                },
+                remove() {
+                    if (this.parentElement) {
+                        this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+                        this.parentElement = null;
+                    }
+                },
+                contains(node) {
+                    let cur = node;
+                    while (cur) {
+                        if (cur === this) return true;
+                        cur = cur.parentElement;
+                    }
+                    return false;
+                },
+                closest(sel) {
+                    const parts = sel.split(',').map((s) => s.trim());
+                    let cur = this;
+                    while (cur) {
+                        if (parts.some((p) => matchSimple(cur, p))) return cur;
+                        cur = cur.parentElement;
+                    }
+                    return null;
+                },
+                querySelectorAll(sel) {
+                    const out = [];
+                    const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+                    const walk = (node) => {
+                        for (const c of node.children) {
+                            if (parts.some((p) => matchComplex(c, p))) out.push(c);
+                            walk(c);
+                        }
+                    };
+                    walk(this);
+                    return out;
+                },
+                querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+            };
+            const matchSimple = (node, s) => {
+                if (!node || node.nodeType !== 1 || !s) return false;
+                if (s === '*') return true;
+                if (s === '.floating') return node.classList.contains('floating');
+                if (/^\[([a-zA-Z0-9_-]+)="([^"]*)"\]$/.test(s)) {
+                    const [, k, v] = s.match(/^\[([a-zA-Z0-9_-]+)="([^"]*)"\]$/);
+                    return node.getAttribute(k) === v;
+                }
+                if (/^\[class\*="([^"]+)"/i.test(s)) {
+                    const m = s.match(/^\[class\*="([^"]+)"/i);
+                    return node.className.toLowerCase().includes(m[1].toLowerCase());
+                }
+                if (s === '[style*="fixed" i]') {
+                    return /fixed/i.test(node.getAttribute('style') || '');
+                }
+                const parts = s.split(/(?=[.#[])/);
+                for (const p of parts) {
+                    if (!p) continue;
+                    if (p.startsWith('#')) {
+                        if (node.id !== p.slice(1)) return false;
+                    } else if (p.startsWith('.')) {
+                        if (!node.classList.contains(p.slice(1))) return false;
+                    } else if (p.startsWith('[')) {
+                        const eq = p.match(/^\[([a-zA-Z0-9_-]+)="([^"]*)"(?: i)?\]$/);
+                        if (eq) {
+                            if (node.getAttribute(eq[1]) !== eq[2]) return false;
+                        } else {
+                            const attrOnly = p.slice(1, -1);
+                            if (attrOnly === 'id') {
+                                if (!node.id) return false;
+                            } else if (node.getAttribute(attrOnly) === null) return false;
+                        }
+                    } else if (node.tagName !== p.toUpperCase()) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            const matchComplex = (node, sel) => {
+                if (sel.includes('~')) {
+                    const segs = sel.split('~').map((x) => x.trim());
+                    return matchSimple(node, segs[segs.length - 1]);
+                }
+                if (/\s+/.test(sel)) {
+                    const segs = sel.split(/\s+/);
+                    return matchSimple(node, segs[segs.length - 1]);
+                }
+                return matchSimple(node, sel);
+            };
+            return el;
+        };
+
+        const overlayEl = makeDomEl('div', { id: 'bookBotOverlay', cls: 'bot-menu-collapsed' });
+        const bgHostEl = makeDomEl('div', { id: 'botBgHost' });
+        const styleHostEl = makeDomEl('div', { id: 'chatBotStyleHost' });
+        const fabEl = makeDomEl('button', { id: 'botMenuFab' });
+        const rootEl = makeDomEl('div', { id: 'tab-chat' });
+
+        // Duplicate input #t2 in #botBgHost (mimics backgroundHtml duplicate before overlay)
+        bgHostEl.appendChild(makeDomEl('input', { id: 't2', type: 'checkbox' }));
+
+        // Cheongwon-style container with hoisted CSS in #chatBotStyleHost
+        styleHostEl.appendChild(makeDomEl('style', {
+            text: '.rs-bot-html .buttons-container { position: fixed; right: 12px; }' +
+                  '.rs-bot-html .side-panel { position: fixed; right: -400px; }' +
+                  '.rs-bot-html #t1:checked ~ .side-panel { right: 0; }' +
+                  '.rs-bot-html #t2:checked ~ .calendar-panel { position: fixed; display: block; }' +
+                  '.rs-bot-html .achievement-panel { position: fixed; right: -400px; }',
+        }));
+
+        const botHtml = rootEl.appendChild(makeDomEl('div', { cls: 'rs-bot-html' }));
+        const btns = botHtml.appendChild(makeDomEl('div', { cls: 'buttons-container' }));
+        for (let i = 1; i <= 5; i++) {
+            btns.appendChild(makeDomEl('label', { attrs: { for: 't' + i }, text: 'M' + i }));
+            botHtml.appendChild(makeDomEl('input', { id: 't' + i, type: 'checkbox' }));
+        }
+        const affectionPanel = botHtml.appendChild(makeDomEl('div', { cls: 'side-panel' }));
+        affectionPanel.appendChild(makeDomEl('div', { attrs: { 'risu-trigger': 'aff_hy' }, text: '정하윤' }));
+        const calendarPanel = botHtml.appendChild(makeDomEl('div', { cls: 'calendar-panel', text: '달력(읽기전용)' }));
+        const achievementPanel = botHtml.appendChild(makeDomEl('div', { cls: 'achievement-panel', text: '업적(읽기전용)' }));
+        const menuOverlay = botHtml.appendChild(makeDomEl('div', { cls: 'menu-overlay' }));
+
+        const ctx = {
+            currentTab: 'chat',
+            botMenuExpanded: false,
+            lastChatRenderSig: 'sig-cw-1',
+            uiPref: { richHtml: true },
+            lastState: { snapshot: { charIndex: 0, chatIndex: 0 } },
+            document: {
+                createElement(tag) { return makeDomEl(tag); },
+                getElementById(id) {
+                    if (id === 'bookBotOverlay') return overlayEl;
+                    if (id === 'botBgHost') return bgHostEl;
+                    if (id === 'chatBotStyleHost') return styleHostEl;
+                    if (id === 'botMenuFab') return fabEl;
+                    return null;
+                },
+            },
+        };
+        vm.runInNewContext(
+            hashMatch[0] + '\n' +
+            fixedMatch[0].replace(/function syncBotBackground$/, '') + '\n' +
+            hoistMatch[0].replace(/function isInteractiveBookTarget$/, ''),
+            ctx
+        );
+
+        // 1) extractFixedMenuSelectorsFromStyles finds :checked ~ .calendar-panel and .side-panel/.achievement-panel
+        const fixedSet = ctx.extractFixedMenuSelectorsFromStyles(botHtml);
+        assert.ok(fixedSet.has(affectionPanel));
+        assert.ok(fixedSet.has(calendarPanel), 'must match #t2:checked ~ .calendar-panel fixed rule');
+        assert.ok(fixedSet.has(achievementPanel));
+
+        // 2) hoistBotFixedWidgets hoists all 5 checkboxes, FAB, all panels (including read-only ones), and menuOverlay
+        ctx.hoistBotFixedWidgets(rootEl);
+        for (let i = 1; i <= 5; i++) {
+            assert.ok(overlayEl.querySelector('#t' + i), 'checkbox #t' + i + ' must be in #bookBotOverlay');
+            assert.equal(bgHostEl.querySelector('#t' + i), null, 'duplicate #' + 't' + i + ' in #botBgHost must be removed');
+            assert.equal(rootEl.querySelector('#t' + i), null, 'duplicate #' + 't' + i + ' in #tab-chat must be removed');
+        }
+        const fabEls = overlayEl.querySelectorAll('[data-rs-bot-fab="1"]');
+        assert.deepEqual(fabEls, [btns], 'ONLY .buttons-container may receive data-rs-bot-fab="1"');
+        assert.equal(affectionPanel.getAttribute('data-rs-bot-fab'), null);
+        assert.equal(affectionPanel.getAttribute('data-rs-bot-panel'), '1');
+        assert.equal(calendarPanel.getAttribute('data-rs-bot-fab'), null);
+        assert.equal(calendarPanel.getAttribute('data-rs-bot-panel'), '1');
+        assert.equal(achievementPanel.getAttribute('data-rs-bot-fab'), null);
+        assert.equal(achievementPanel.getAttribute('data-rs-bot-panel'), '1');
+        assert.equal(menuOverlay.getAttribute('data-rs-bot-fab'), null);
+        assert.equal(menuOverlay.getAttribute('data-rs-bot-panel'), '1');
+        assert.ok(overlayEl.contains(calendarPanel) && overlayEl.contains(achievementPanel));
+        assert.equal(ctx.botMenuExpanded, false, 'Cheongwon closed panels must not force botMenuExpanded=true');
+    } finally {
+        await new Promise((r) => server.close(r));
+    }
+});
+
+test('Live GUI modal never stays stuck in #chatPinnedPluginCtrl/#chatEndPluginCtrl across polls or close', async () => {
+    const server = relay.createRelayServer({ token: 'live-gui-sticky-token' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+        const res = await requestHttp(port, { path: '/' });
+        assert.equal(res.status, 200);
+        const html = res.body;
+
+        assert.ok(html.includes('prevWidgets.filter((w) => w && w.fromIdleInclude)'));
+        assert.ok(html.includes('const closingPlugin = pluginGuiState.pluginName;'));
+        assert.ok(html.includes('latestPluginFloatingUi = res.pluginFloatingUi;') && html.includes('renderChatFloatingControls(true);'));
+
+        const src = fs.readFileSync(path.join(REPO, 'risustand-relay-server.js'), 'utf8');
+        assert.ok(src.includes("pathname === '/api/plugins/live-gui-close'") && src.includes('pluginAdapter.getFloatingUiState()'));
+
+        // Compile inline script cleanly
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch);
+        new vm.Script(scriptMatch[1], { filename: 'webapp-live-gui-sticky.js' });
     } finally {
         await new Promise((r) => server.close(r));
     }

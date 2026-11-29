@@ -7547,6 +7547,8 @@ function renderWebApp() {
   html body:not(.tab-chat-active) #bookBotOverlay { display:none !important; }
   :where(
     #bookBotOverlay [data-rs-bot-fab="1"],
+    #bookBotOverlay [data-rs-bot-fab="1"] :is(label, button, a, [risu-trigger], [risu-btn]),
+    #bookBotOverlay [data-rs-bot-panel="1"],
     #bookBotOverlay > .rs-bot-html > [data-rs-bot-fixed="1"],
     #bookBotOverlay > .rs-bot-html > .side-panel,
     #bookBotOverlay > .rs-bot-html > .floating,
@@ -7562,7 +7564,7 @@ function renderWebApp() {
   ) { pointer-events:auto; }
   #bookBotOverlay:empty { display:none; }
   #bookBotOverlay [data-rs-bot-fab="1"]:not([data-rs-bot-custom-pos="1"]) {
-    position:fixed !important; top:106px !important; right:12px !important; z-index:25 !important;
+    position:fixed !important; top:106px !important; right:12px !important; z-index:10001 !important;
     display:flex !important; flex-direction:column !important; align-items:center !important; gap:10px !important;
     margin:0 !important; padding:0 !important;
     transition: transform 0.11s cubic-bezier(0.2, 0.9, 0.3, 1), opacity 0.09s ease;
@@ -7603,7 +7605,7 @@ function renderWebApp() {
   @media (max-width: 768px) {
     #botMenuFab { right:12px; top:60px; height:32px; min-height:32px; }
     #botMenuFab.expanded { width:var(--bot-fab-w, 44px); min-width:var(--bot-fab-w, 44px); height:32px; padding:0 3px; border-radius:12px; font-size:10.5px; }
-    #bookBotOverlay [data-rs-bot-fab="1"] { top:100px !important; right:12px !important; gap:8px !important; }
+    #bookBotOverlay [data-rs-bot-fab="1"]:not([data-rs-bot-custom-pos="1"]) { top:100px !important; right:12px !important; gap:8px !important; }
   }
   .msg-swipe-grp { display:inline-flex; align-items:center; gap:2px; background:var(--surface); border:1px solid var(--border); border-radius:999px; padding:1px 4px; margin-right:2px; }
   .msg-swipe-cnt { font-size:11px; color:var(--sub); font-weight:700; padding:0 4px; font-variant-numeric:tabular-nums; }
@@ -9824,7 +9826,10 @@ function renderWebApp() {
       const ov = document.getElementById('bookBotOverlay');
       const insideFab = fab && fab.contains(e.target);
       const insideOv = ov && ov.contains(e.target);
-      const hasOpenPanel = ov && ov.querySelector('input[type="checkbox"]:checked');
+      const hasOpenPanel = ov && (
+        ov.querySelector('input[type="checkbox"]:checked') ||
+        Array.from(ov.querySelectorAll('input[type="radio"]:checked')).some((r) => !r.defaultChecked)
+      );
       if (!insideFab && !insideOv && !hasOpenPanel) {
         botMenuExpanded = false;
         syncBotMenuVisibility();
@@ -10399,7 +10404,7 @@ function renderWebApp() {
         for (const rawPart of rawHdr.split(',')) {
           let sel = rawPart.trim()
             .replace(/^(?:\\.rs-bot-html|#botBgHost|#bookBotOverlay)\\s+/i, '')
-            .replace(/:+(?:hover|focus|focus-within|focus-visible|active|visited|before|after)\\b/gi, '')
+            .replace(/:+(?:checked|hover|focus|focus-within|focus-visible|active|visited|before|after)\\b/gi, '')
             .trim();
           if (!sel || sel === '*' || /^(?:html|body|:root)(?:[\\s.:#[>+~]|$)/i.test(sel)) continue;
           try {
@@ -10486,7 +10491,7 @@ function renderWebApp() {
         const cls = typeof ch.className === 'string' ? ch.className : '';
         if (tag === 'input' && (ch.type === 'checkbox' || ch.type === 'radio')) {
           ch.remove();
-        } else if (/overlay/i.test(cls) || (/drawer|panel|modal/i.test(cls) && hasInteractiveDescendantOrSelf(ch))) {
+        } else if (/(?:overlay|backdrop|drawer|panel|modal|sheet|popup|dialog)/i.test(cls)) {
           ch.remove();
         }
       }
@@ -11341,8 +11346,11 @@ function renderWebApp() {
       const prevWidgets = (latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.rootWidgets)) ? latestPluginFloatingUi.rootWidgets : [];
       const nextWidgets = Array.isArray(nextFloating.rootWidgets) ? nextFloating.rootWidgets : [];
       const nextBtns = Array.isArray(nextFloating.buttons) ? nextFloating.buttons : [];
-      if ((modalOpenNow || uiPref.floatingOnChat) && !nextWidgets.length && prevWidgets.length && nextBtns.length) {
-        latestPluginFloatingUi = { ...nextFloating, rootWidgets: prevWidgets, rev: (latestPluginFloatingUi && latestPluginFloatingUi.rev) || nextFloating.rev };
+      const preservedIdleWidgets = (!nextWidgets.length && prevWidgets.length && nextBtns.length && (modalOpenNow || uiPref.floatingOnChat))
+        ? prevWidgets.filter((w) => w && w.fromIdleInclude)
+        : [];
+      if (preservedIdleWidgets.length) {
+        latestPluginFloatingUi = { ...nextFloating, rootWidgets: preservedIdleWidgets, rev: (latestPluginFloatingUi && latestPluginFloatingUi.rev) || nextFloating.rev };
       } else {
         latestPluginFloatingUi = nextFloating;
       }
@@ -12667,7 +12675,7 @@ function renderWebApp() {
       if (el.id) ids.push(el.id);
     });
     if (botMenuExpanded) {
-      document.querySelectorAll('#bookBotOverlay .rs-bot-html input[type="checkbox"]:checked').forEach((el) => {
+      document.querySelectorAll('#bookBotOverlay .rs-bot-html input[type="checkbox"]:checked, #bookBotOverlay .rs-bot-html input[type="radio"]:checked').forEach((el) => {
         if (el.id) ids.push(el.id);
       });
     }
@@ -12678,7 +12686,7 @@ function renderWebApp() {
     if (!ids || !ids.length) return;
     for (const id of ids) {
       const el = document.getElementById(id);
-      if (el && el.type === 'checkbox') el.checked = true;
+      if (el && (el.type === 'checkbox' || el.type === 'radio')) el.checked = true;
     }
   }
 
@@ -12700,7 +12708,7 @@ function renderWebApp() {
     const overlay = document.getElementById('bookBotOverlay');
     const fab = document.getElementById('botMenuFab');
     if (!overlay || !fab) return;
-    const fabCol = overlay.querySelector('[data-rs-bot-fab="1"]');
+    const fabCol = overlay.querySelector('[data-rs-bot-fab="1"]:not([data-rs-bot-custom-pos="1"])') || overlay.querySelector('[data-rs-bot-fab="1"]');
     if (!fabCol || currentTab !== 'chat') {
       fab.style.display = 'none';
       overlay.classList.add('bot-menu-collapsed');
@@ -12786,24 +12794,31 @@ function renderWebApp() {
           });
           return inlineFixed;
         };
+        const PANEL_OR_OVERLAY_RE = /(?:side-panel|drawer|panel|modal|sheet|popup|dialog|overlay|backdrop)/i;
         const tagWrapperFixedKids = (wrapper) => {
           for (const sub of Array.from(wrapper.querySelectorAll('*') || [])) {
+            if (sub.closest && sub.closest('[data-rs-bot-panel="1"]')) continue;
             const subCls = typeof sub.className === 'string' ? sub.className : '';
             const subTag = (sub.tagName || '').toLowerCase();
-            if (/backdrop|overlay/i.test(subCls)) continue;
+            if (/backdrop|overlay/i.test(subCls)) {
+              sub.setAttribute('data-rs-bot-fixed', '1');
+              sub.setAttribute('data-rs-bot-panel', '1');
+              continue;
+            }
             if (subTag === 'button' || subTag === 'label' || sub.getAttribute('risu-btn') || sub.getAttribute('risu-trigger')) {
               sub.setAttribute('data-rs-bot-fixed', '1');
             }
-            const isPanelOrDrawer = /(?:side-panel|drawer|panel|modal|sheet)/i.test(subCls);
+            const isPanelOrDrawer = /(?:side-panel|drawer|panel|modal|sheet|popup|dialog)/i.test(subCls);
             if (isPanelOrDrawer) {
               sub.setAttribute('data-rs-bot-fixed', '1');
+              sub.setAttribute('data-rs-bot-panel', '1');
               if (/(?:^|\\s)(?:hy-open|open|is-open)(?:\\s|$)/i.test(subCls)) {
                 sub.setAttribute('data-rs-bot-custom-pos', '1');
                 botMenuExpanded = true;
               }
               continue;
             }
-            if (!hasFabAttr && (styleFixedSet.has(sub) || /(?:buttons-container|floating)/i.test(subCls) || /position\\s*:\\s*fixed/i.test(sub.getAttribute('style') || ''))) {
+            if (styleFixedSet.has(sub) || /(?:buttons-container|floating)/i.test(subCls) || /position\\s*:\\s*fixed/i.test(sub.getAttribute('style') || '')) {
               sub.setAttribute('data-rs-bot-fab', '1');
               sub.setAttribute('data-rs-bot-fixed', '1');
               if (!/(?:buttons-container|floating)/i.test(subCls)) sub.setAttribute('data-rs-bot-custom-pos', '1');
@@ -12826,11 +12841,15 @@ function renderWebApp() {
               moved = true;
             } else if (isBotFixedMenuElement(ch, styleFixedSet)) {
               const isNamedFab = /(?:buttons-container|floating)/i.test(cls);
+              const isOverlayOrPanel = PANEL_OR_OVERLAY_RE.test(cls);
               ch.setAttribute('data-rs-bot-fixed', '1');
+              if (isOverlayOrPanel) {
+                ch.setAttribute('data-rs-bot-panel', '1');
+              }
               if (isNamedFab) {
                 ch.setAttribute('data-rs-bot-fab', '1');
                 hasFabAttr = true;
-              } else if (styleFixedSet.has(ch) || (/position\\s*:\\s*fixed/i.test(ch.getAttribute('style') || '') && !/(?:side-panel|drawer|modal|overlay)/i.test(cls))) {
+              } else if (!isOverlayOrPanel && (styleFixedSet.has(ch) || /position\\s*:\\s*fixed/i.test(ch.getAttribute('style') || ''))) {
                 ch.setAttribute('data-rs-bot-fab', '1');
                 ch.setAttribute('data-rs-bot-custom-pos', '1');
                 hasFabAttr = true;
@@ -12839,8 +12858,9 @@ function renderWebApp() {
               moved = true;
             } else if (containsFixedTarget(ch)) {
               collectFromParent(ch);
-            } else if (/overlay|drawer|panel|modal/i.test(cls) && hasInteractiveDescendantOrSelf(ch)) {
+            } else if (PANEL_OR_OVERLAY_RE.test(cls)) {
               ch.setAttribute('data-rs-bot-fixed', '1');
+              ch.setAttribute('data-rs-bot-panel', '1');
               hostWrap.appendChild(ch);
               moved = true;
             }
@@ -12882,6 +12902,18 @@ function renderWebApp() {
       stripBotFixedMenuNodes(c);
     }
     stripBotFixedMenuNodes(document.getElementById('botBgHost'));
+    const hoistedInputIds = new Set();
+    overlay.querySelectorAll('input[type="checkbox"][id], input[type="radio"][id]').forEach((inp) => {
+      if (inp.id) hoistedInputIds.add(inp.id);
+    });
+    if (hoistedInputIds.size > 0) {
+      for (const dupRoot of [bgHostEl, rootEl]) {
+        if (!dupRoot || !dupRoot.querySelectorAll) continue;
+        dupRoot.querySelectorAll('input[type="checkbox"][id], input[type="radio"][id]').forEach((inp) => {
+          if (inp.id && hoistedInputIds.has(inp.id)) inp.remove();
+        });
+      }
+    }
 
     const fixedStyleEls = rootEl.querySelectorAll('.rs-bot-html [style*="fixed" i]');
     if (fixedStyleEls.length && typeof window.getComputedStyle === 'function') {
@@ -19123,11 +19155,25 @@ function renderWebApp() {
   let liveGuiEventChain = Promise.resolve();
 
   function closePluginGuiModal() {
-    if (pluginGuiState.liveOpened && pluginGuiState.pluginName) {
+    const closingPlugin = pluginGuiState.pluginName;
+    if (pluginGuiState.liveOpened && closingPlugin) {
       void api('/api/plugins/live-gui-close', {
         method: 'POST',
-        body: JSON.stringify({ pluginName: pluginGuiState.pluginName }),
+        body: JSON.stringify({ pluginName: closingPlugin }),
+      }).then((res) => {
+        if (res && res.pluginFloatingUi) {
+          latestPluginFloatingUi = res.pluginFloatingUi;
+          if (typeof renderRsMiniBar === 'function') renderRsMiniBar(false);
+          if (typeof renderChatFloatingControls === 'function') renderChatFloatingControls(true);
+        }
       }).catch(() => {});
+    }
+    if (closingPlugin && latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.rootWidgets)) {
+      const nextRw = latestPluginFloatingUi.rootWidgets.filter((w) => !(w && w.pluginName === closingPlugin && !w.fromIdleInclude));
+      if (nextRw.length !== latestPluginFloatingUi.rootWidgets.length) {
+        latestPluginFloatingUi = { ...latestPluginFloatingUi, rootWidgets: nextRw };
+        if (typeof renderChatFloatingControls === 'function') renderChatFloatingControls(true);
+      }
     }
     pluginGuiState.open = false;
     pluginGuiState.pluginName = '';
@@ -23420,7 +23466,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             try {
                 const body = JSON.parse((await readBody(req)) || '{}');
                 const out = pluginAdapter.closeLiveBackendGui(body.pluginName);
-                return sendJson(res, 200, out, req);
+                const rawUi = typeof pluginAdapter.getFloatingUiState === 'function' ? pluginAdapter.getFloatingUiState() : null;
+                const pluginFloatingUi = rawUi ? await resolvePluginUiAssets(rawUi, pluginAdapter, state.baseSnapshot) : null;
+                return sendJson(res, 200, { ...out, ...(pluginFloatingUi ? { pluginFloatingUi } : {}) }, req);
             } catch (e) {
                 return sendJson(res, 400, { error: e && e.message ? e.message : String(e) }, req);
             }

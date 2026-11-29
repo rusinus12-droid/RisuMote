@@ -1563,6 +1563,7 @@ test('prepareFloatingPopupWidgets includes idle x-am-count-visible=false widgets
         const openState = await adapter.prepareFloatingPopupWidgets({ charIndex: 0, chatIndex: 0 });
         assert.equal(openState.rootWidgets.length, 1);
         assert.equal(openState.rootWidgets[0].pluginName, 'idle_am_plugin');
+        assert.equal(openState.rootWidgets[0].fromIdleInclude, true);
         assert.ok(openState.rootWidgets[0].html.includes('x-risu-am-generation-count'));
     } finally {
         await adapter.dispose();
@@ -1724,6 +1725,7 @@ test('inline floating toolbar toggle does not trigger activeOverlay while explic
 
         const uiState = adapter.getFloatingUiState({ includeIdleWidgets: true });
         assert.ok(uiState.rootWidgets.length >= 1);
+        assert.equal(uiState.rootWidgets[0].fromIdleInclude, false);
         const modals = uiState.rootWidgets[0].modals || [];
         assert.ok(modals.some((m) => m.key === 'floating-bar' && m.autoPopup === false));
         assert.ok(modals.some((m) => m.key === 'am-inspector-modal' && m.autoPopup === true));
@@ -2554,6 +2556,15 @@ test('live Backend VM GUI projection exposes in-memory plugin state across turns
         const evDet = JSON.parse(evDetRes.body);
         assert.ok(/<details[^>]*\bopen=/.test(evDet.html), 'Clicking <summary> must toggle details[open]');
 
+        // While live GUI is open, /api/state pluginFloatingUi.rootWidgets must NOT leak live GUI modal to chat screens
+        const openStateRes = await requestHttp(port, { path: '/api/state', headers: authHeaders });
+        assert.equal(openStateRes.status, 200);
+        const openStateBody = JSON.parse(openStateRes.body);
+        const leakedLiveWidgets = (openStateBody.pluginFloatingUi && Array.isArray(openStateBody.pluginFloatingUi.rootWidgets))
+            ? openStateBody.pluginFloatingUi.rootWidgets.filter((w) => w && w.pluginName === 'live_memory_gui_test')
+            : [];
+        assert.equal(leakedLiveWidgets.length, 0, 'Open Live GUI modal must not leak into pluginFloatingUi.rootWidgets');
+
         // 8) Close live GUI (preserving VM RAM state), run Turn 2, re-open -> shows Turn 2 RAM draft
         const closeRes = await requestHttp(port, {
             method: 'POST',
@@ -2562,6 +2573,10 @@ test('live Backend VM GUI projection exposes in-memory plugin state across turns
             body: JSON.stringify({ pluginName: 'live_memory_gui_test' }),
         });
         assert.equal(closeRes.status, 200);
+        const closeBody = JSON.parse(closeRes.body);
+        assert.equal(closeBody.ok, true);
+        assert.ok(closeBody.pluginFloatingUi && Array.isArray(closeBody.pluginFloatingUi.rootWidgets));
+        assert.equal(closeBody.pluginFloatingUi.rootWidgets.some((w) => w && w.pluginName === 'live_memory_gui_test'), false);
 
         const send2 = await requestHttp(port, {
             method: 'POST',

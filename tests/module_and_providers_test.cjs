@@ -2965,7 +2965,7 @@ test('Scene control drawer thumbnails open enlarged lightbox with X close button
 });
 
 test('diffPluginPromptInjection & /api/plugins/runtime-recall attribute recalled memories per plugin and serve GUI recall viewer', async () => {
-    const { diffPluginPromptInjection } = require('../risustand-plugin-adapter.cjs');
+    const { diffPluginPromptInjection, resolveLastUserPreview } = require('../risustand-plugin-adapter.cjs');
 
     // 1. Unit tests for diffPluginPromptInjection
     const baseMsgs = [
@@ -3020,6 +3020,54 @@ test('diffPluginPromptInjection & /api/plugins/runtime-recall attribute recalled
     assert.ok(strippedNoiseDiff.injectedBlocks.every((b) => b.addedChars > 0 && b.text.trim().length > 0));
     assert.ok(strippedNoiseDiff.injectedBlocks[0].text.includes('[HAYAKU MEMORY]'));
     assert.ok(strippedNoiseDiff.injectedBlocks[1].text.includes('[CHAR STATUS]'));
+
+    // ARAYA scenario: stripping <!-- ARAYA_PKT --> + newline collapse across multiple assistant turns
+    // must count as strippedCount (NOT injectedBlocks), and replacing [ARAYA.memory] extracts only <ARAYA_MEMORY>.
+    const arayaBefore = [
+        { role: 'system', content: 'Core Guide\n\n[ARAYA.memory]\n' },
+        { role: 'assistant', content: '\n“도와주신 건 고맙고요.”\n\n\n<statusdata>\n📖 Leave HUD\n</statusdata>\n\n<!-- ARAYA_PKT\nS: 턴 1\n-->\n' },
+        { role: 'assistant', content: '\n계산대로 향하는 혜연.\n\n\n<statusdata>\n📖 Leave HUD 2\n</statusdata>\n<!-- ARAYA_PKT\nS: 턴 2\n-->\n' },
+        { role: 'assistant', content: '\n출입구 계단 아래.\n\n<statusdata>\n📖 Leave HUD 3\n</statusdata><!-- ARAYA_PKT\nS: 턴 3\n-->' },
+        { role: 'user', content: '닉네임을 바꾸고 혜연이 도움을 요청하는 다른 글에 답글을 적는다.', memo: 'chat' },
+        { role: 'user', content: '[Hyeyeon KakaoTalk since the last scene] [{"text":"언제 다시 만날 수 있을까요?","read":true,"from":"user"}]', memo: 'postEverything' },
+    ];
+    const arayaAfter = [
+        { role: 'system', content: 'Core Guide\n\n<ARAYA_MEMORY>\n[ACTIVE SCENE]\nLOC: 카페 앞\n</ARAYA_MEMORY>' },
+        { role: 'assistant', content: '“도와주신 건 고맙고요.”\n\n<statusdata>\n📖 Leave HUD\n</statusdata>' },
+        { role: 'assistant', content: '계산대로 향하는 혜연.\n\n<statusdata>\n📖 Leave HUD 2\n</statusdata>' },
+        { role: 'assistant', content: '출입구 계단 아래.\n\n<statusdata>\n📖 Leave HUD 3\n</statusdata>' },
+        { role: 'user', content: '닉네임을 바꾸고 혜연이 도움을 요청하는 다른 글에 답글을 적는다.', memo: 'chat' },
+        { role: 'user', content: '[Hyeyeon KakaoTalk since the last scene] [{"text":"언제 다시 만날 수 있을까요?","read":true,"from":"user"}]', memo: 'postEverything' },
+    ];
+    const arayaDiff = diffPluginPromptInjection(arayaBefore, arayaAfter);
+    assert.equal(arayaDiff.injectedCount, 1);
+    assert.equal(arayaDiff.strippedCount, 3);
+    assert.ok(arayaDiff.injectedBlocks[0].text.includes('<ARAYA_MEMORY>') && arayaDiff.injectedBlocks[0].text.includes('LOC: 카페 앞'));
+    assert.ok(!arayaDiff.injectedBlocks[0].text.includes('Core Guide'));
+    assert.ok(!arayaDiff.injectedBlocks[0].text.includes('도와주신 건 고맙고요'));
+
+    // resolveLastUserPreview prioritizes real chat user message over bot-injected role:'user' blocks
+    assert.equal(
+        resolveLastUserPreview(arayaBefore, {
+            message: [
+                { role: 'user', data: '이전 입력' },
+                { role: 'char', data: '이전 응답' },
+                { role: 'user', data: '닉네임을 바꾸고 혜연이 도움을 요청하는 다른 글에 답글을 적는다.' },
+            ],
+        }),
+        '닉네임을 바꾸고 혜연이 도움을 요청하는 다른 글에 답글을 적는다.'
+    );
+    assert.equal(
+        resolveLastUserPreview(arayaBefore, null),
+        '닉네임을 바꾸고 혜연이 도움을 요청하는 다른 글에 답글을 적는다.'
+    );
+    assert.equal(
+        resolveLastUserPreview([
+            { role: 'user', content: '닉네임을 바꾸고 혜연이 도움을 요청하는 다른 글에 답글을 적는다.' },
+            { role: 'user', content: '[Hyeyeon KakaoTalk since the last scene] [{"text":"언제 다시 만날 수 있을까요?"}]' },
+        ], null),
+        '닉네임을 바꾸고 혜연이 도움을 요청하는 다른 글에 답글을 적는다.'
+    );
 
     // 2. End-to-end relay integration with 2 plugins + mock LLM
     const mockLLM = http.createServer(async (req, res) => {

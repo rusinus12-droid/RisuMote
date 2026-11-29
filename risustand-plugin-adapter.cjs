@@ -3792,6 +3792,121 @@ function diffPluginPromptInjection(beforeMsgs, afterMsgs) {
         return { p, s };
     };
 
+    const isLineSubsequenceMatch = (pTrim, nTrim) => {
+        if (!nTrim) return true;
+        if (pTrim === nTrim) return true;
+        const pNorm = pTrim.replace(/\s+/g, ' ');
+        const nNorm = nTrim.replace(/\s+/g, ' ');
+        return Boolean(nNorm && pNorm.includes(nNorm));
+    };
+
+    const extractModifiedInsertion = (prevText, nextText) => {
+        const prevLines = String(prevText || '').split(/\r?\n/);
+        const nextLines = String(nextText || '').split(/\r?\n/);
+        const pNonEmpty = prevLines.map((l) => l.trim()).filter(Boolean);
+        const nNonEmpty = nextLines.map((l) => l.trim()).filter(Boolean);
+
+        // Fast check: if every non-empty target line already existed in order, only removals/whitespace cleanup occurred.
+        if (!nNonEmpty.length) {
+            return { inserted: '', removedChars: Math.max(0, prevText.length - nextText.length) };
+        }
+        let piCheck = 0;
+        let allMatched = true;
+        for (let ni = 0; ni < nNonEmpty.length; ni += 1) {
+            const nTrim = nNonEmpty[ni];
+            while (piCheck < pNonEmpty.length && !isLineSubsequenceMatch(pNonEmpty[piCheck], nTrim)) {
+                piCheck += 1;
+            }
+            if (piCheck >= pNonEmpty.length) {
+                allMatched = false;
+                break;
+            }
+            piCheck += 1;
+        }
+        if (allMatched) {
+            return { inserted: '', removedChars: Math.max(0, prevText.length - nextText.length) };
+        }
+
+        const pLen = prevLines.length;
+        const nLen = nextLines.length;
+        if (pLen * nLen > 160000) {
+            const pTrimmed = prevText.trim();
+            const nTrimmed = nextText.trim();
+            const { p, s } = commonEdges(pTrimmed, nTrimmed);
+            return {
+                inserted: nTrimmed.slice(p, nTrimmed.length - s),
+                removedChars: Math.max(0, pTrimmed.slice(p, pTrimmed.length - s).length),
+            };
+        }
+
+        const pTrims = prevLines.map((l) => l.trim());
+        const nTrims = nextLines.map((l) => l.trim());
+        const cols = nLen + 1;
+        const dp = new Int32Array((pLen + 1) * cols);
+        for (let i = pLen - 1; i >= 0; i -= 1) {
+            const rowOff = i * cols;
+            const nextOff = (i + 1) * cols;
+            for (let j = nLen - 1; j >= 0; j -= 1) {
+                if (pTrims[i] === nTrims[j]) {
+                    dp[rowOff + j] = 1 + dp[nextOff + j + 1];
+                } else {
+                    const down = dp[nextOff + j];
+                    const right = dp[rowOff + j + 1];
+                    dp[rowOff + j] = down >= right ? down : right;
+                }
+            }
+        }
+
+        const matchedLinePairs = [];
+        let li = 0;
+        let lj = 0;
+        while (li < pLen && lj < nLen) {
+            if (pTrims[li] === nTrims[lj]) {
+                matchedLinePairs.push([li, lj]);
+                li += 1;
+                lj += 1;
+            } else if (dp[(li + 1) * cols + lj] >= dp[li * cols + lj + 1]) {
+                li += 1;
+            } else {
+                lj += 1;
+            }
+        }
+
+        const lineAnchors = [[-1, -1], ...matchedLinePairs, [pLen, nLen]];
+        const addedChunks = [];
+        let totalRemoved = 0;
+        for (let aIdx = 0; aIdx < lineAnchors.length - 1; aIdx += 1) {
+            const [pi0, ni0] = lineAnchors[aIdx];
+            const [pi1, ni1] = lineAnchors[aIdx + 1];
+            const pGap = prevLines.slice(pi0 + 1, pi1);
+            const nGap = nextLines.slice(ni0 + 1, ni1);
+            const pGapNonEmpty = pGap.filter((l) => l.trim().length > 0);
+            const nGapNonEmpty = nGap.filter((l) => l.trim().length > 0);
+            if (pGapNonEmpty.length === 1 && nGapNonEmpty.length === 1) {
+                const pSingle = pGapNonEmpty[0];
+                const nSingle = nGapNonEmpty[0];
+                if (isLineSubsequenceMatch(pSingle.trim(), nSingle.trim())) {
+                    totalRemoved += Math.max(0, pSingle.length - nSingle.length);
+                    continue;
+                }
+                const { p, s } = commonEdges(pSingle, nSingle);
+                const lineIns = nSingle.slice(p, nSingle.length - s);
+                const lineRem = pSingle.slice(p, pSingle.length - s);
+                totalRemoved += lineRem.length;
+                if (lineIns.trim()) addedChunks.push(lineIns);
+                continue;
+            }
+            for (const pLine of pGapNonEmpty) totalRemoved += pLine.length;
+            for (const nLine of nGapNonEmpty) addedChunks.push(nLine);
+        }
+
+        const inserted = addedChunks.join('\n').trim();
+        const removedChars = totalRemoved > 0
+            ? totalRemoved
+            : (!inserted ? Math.max(0, prevText.length - nextText.length) : 0);
+        return { inserted, removedChars };
+    };
+
     const MAX_BLOCK_CHARS = 48000;
     const MAX_BLOCKS = 32;
     const injectedBlocks = [];
@@ -3814,14 +3929,31 @@ function diffPluginPromptInjection(beforeMsgs, afterMsgs) {
         const usedA = new Set();
         const usedB = new Set();
 
+        const scoreMessagePair = (bContent, aContent) => {
+            const bTrim = String(bContent || '').trim();
+            const aTrim = String(aContent || '').trim();
+            if (!bTrim || !aTrim) return 0;
+            const { p, s } = commonEdges(bTrim, aTrim);
+            let score = p + s;
+            const bLines = new Set(bTrim.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length >= 6));
+            if (bLines.size > 0) {
+                let lineOverlap = 0;
+                for (const line of aTrim.split(/\r?\n/)) {
+                    const t = line.trim();
+                    if (t.length >= 6 && bLines.has(t)) lineOverlap += t.length;
+                }
+                if (lineOverlap > score) score = lineOverlap;
+            }
+            return score;
+        };
+
         for (const bi of bGap) {
             let bestAi = -1;
-            let bestScore = 0;
+            let bestScore = 5;
             for (const ai of aGap) {
                 if (usedA.has(ai)) continue;
                 if (before[bi].role !== after[ai].role) continue;
-                const { p, s } = commonEdges(before[bi].content, after[ai].content);
-                const score = p + s;
+                const score = scoreMessagePair(before[bi].content, after[ai].content);
                 if (score > bestScore) {
                     bestScore = score;
                     bestAi = ai;
@@ -3865,18 +3997,17 @@ function diffPluginPromptInjection(beforeMsgs, afterMsgs) {
                 const prevText = before[matchedBi].content;
                 const nextText = afterMsg.content;
                 if (prevText === nextText) continue;
-                const { p, s } = commonEdges(prevText, nextText);
-                const inserted = nextText.slice(p, nextText.length - s);
-                const removed = prevText.slice(p, prevText.length - s);
-                if (!inserted && !removed) continue;
+                const { inserted, removedChars } = extractModifiedInsertion(prevText, nextText);
+                if (!inserted && !removedChars) continue;
                 if (!inserted.trim()) {
+                    const effectiveRemoved = removedChars || Math.max(0, prevText.length - nextText.length);
                     strippedCount += 1;
-                    totalRemovedChars += removed.length;
+                    totalRemovedChars += effectiveRemoved;
                     if (strippedBlocks.length < MAX_BLOCKS) {
                         strippedBlocks.push({
                             role: afterMsg.role,
                             index: ai,
-                            removedChars: removed.length,
+                            removedChars: effectiveRemoved,
                         });
                     }
                     continue;
@@ -3886,7 +4017,7 @@ function diffPluginPromptInjection(beforeMsgs, afterMsgs) {
                     role: afterMsg.role,
                     index: ai,
                     addedChars: inserted.length,
-                    removedChars: removed.length,
+                    removedChars,
                     text: inserted.slice(0, MAX_BLOCK_CHARS),
                     truncated: inserted.length > MAX_BLOCK_CHARS,
                 });
@@ -3906,6 +4037,65 @@ function diffPluginPromptInjection(beforeMsgs, afterMsgs) {
         strippedBlocks,
         changed: injectedBlocks.length > 0 || strippedCount > 0,
     };
+}
+
+/**
+ * Resolves the latest real user input preview from chat ground truth (`chatObj.message`),
+ * message provenance (`chatId`/`isChatMessage`/`memo`), or non-synthetic prompt messages.
+ */
+function resolveLastUserPreview(msgs, chatObj = null) {
+    const normPreview = (raw) => String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 140);
+    const hasChatProvenance = (m) => {
+        if (!m || typeof m !== 'object') return false;
+        if (m.isChatMessage === true) return true;
+        if (typeof m.chatId === 'string' && m.chatId.trim()) return true;
+        if (typeof m.memo === 'string' && m.memo.trim()) {
+            return !/^(?:lorebook|posteverything|authornote|system|globalnote|memory|plugin)\b/i.test(m.memo.trim());
+        }
+        return false;
+    };
+    const isSyntheticUserContext = (text) => {
+        const t = String(text ?? '');
+        if (/^\s*\[[^\]]{3,80}\]\s*(?:\[\s*\{|\{)/.test(t)) return true;
+        if (/^\s*\[(?:HAYAKU|ARAYA|SYSTEM|LORE|STATUS|OOC)\b/i.test(t)) return true;
+        if (/^\s*<(?:ARAYA_MEMORY|statusdata|system|lore)\b/i.test(t)) return true;
+        return false;
+    };
+
+    const chatMsgs = (chatObj && Array.isArray(chatObj.message)) ? chatObj.message : [];
+    for (let i = chatMsgs.length - 1; i >= 0; i -= 1) {
+        const cm = chatMsgs[i];
+        if (!cm || String(cm.role || '').toLowerCase() !== 'user') continue;
+        const raw = extractMessageText(cm) || (typeof cm.data === 'string' ? cm.data : '');
+        const clean = normPreview(raw);
+        if (clean) return clean;
+    }
+
+    const list = Array.isArray(msgs) ? msgs : [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i];
+        if (!m || String(m.role || '').toLowerCase() !== 'user') continue;
+        if (!hasChatProvenance(m)) continue;
+        const clean = normPreview(extractMessageText(m));
+        if (clean) return clean;
+    }
+
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i];
+        if (!m || String(m.role || '').toLowerCase() !== 'user') continue;
+        const raw = extractMessageText(m);
+        if (isSyntheticUserContext(raw)) continue;
+        const clean = normPreview(raw);
+        if (clean) return clean;
+    }
+
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i];
+        if (!m || String(m.role || '').toLowerCase() !== 'user') continue;
+        const clean = normPreview(extractMessageText(m));
+        if (clean) return clean;
+    }
+    return '';
 }
 
 /**
@@ -5375,15 +5565,8 @@ function createPluginAdapter({
         if (f.logs.length < 20) f.logs.push(clean);
     }
 
-    function extractLastUserPreview(msgs) {
-        if (!Array.isArray(msgs)) return '';
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-            const msg = msgs[i];
-            if (!msg || String(msg.role || '').toLowerCase() !== 'user') continue;
-            const clean = String(msg.content ?? '').replace(/\s+/g, ' ').trim();
-            if (clean) return clean.slice(0, 140);
-        }
-        return '';
+    function extractLastUserPreview(msgs, chatObj = null) {
+        return resolveLastUserPreview(msgs, chatObj || (turnCache.active ? turnCache.chatObj : null));
     }
 
     function getPluginDisplayName(pluginName) {
@@ -8154,7 +8337,7 @@ function createPluginAdapter({
                         chatUuid: String((turnCache.chatObj && turnCache.chatObj.id) || ''),
                         charName: String((turnCache.charObj && turnCache.charObj.name) || ''),
                         chatName: String((turnCache.chatObj && turnCache.chatObj.name) || ''),
-                        userPreview: extractLastUserPreview(beforeSnap),
+                        userPreview: extractLastUserPreview(beforeSnap, turnCache.chatObj),
                         beforeCount: diff.beforeCount,
                         afterCount: diff.afterCount,
                         injectedCount: 0,
@@ -8304,7 +8487,7 @@ function createPluginAdapter({
                             chatUuid: activeChatUuid,
                             charName: String((turnCache.charObj && turnCache.charObj.name) || ''),
                             chatName: String((turnCache.chatObj && turnCache.chatObj.name) || ''),
-                            userPreview: extractLastUserPreview(beforeBodyMsgs),
+                            userPreview: extractLastUserPreview(beforeBodyMsgs, turnCache.chatObj),
                             beforeCount: diff.beforeCount,
                             afterCount: diff.afterCount,
                             injectedCount: diff.injectedCount,
@@ -9072,8 +9255,11 @@ function createPluginAdapter({
 
             const mockDom = pluginDoms.get(entry.name);
             if (mockDom && (mockDom.body || mockDom.documentElement)) {
+                const liveGui = inst.record && inst.record.liveGui;
                 const styles = collectMockDomStyles(mockDom);
                 const blocks = [];
+                let nonIdleBlockCount = 0;
+                let idleOnlyBlockCount = 0;
                 const topNodes = [];
                 const seenNodes = new Set();
                 for (const ch of (mockDom.body ? mockDom.body.children : [])) {
@@ -9088,6 +9274,16 @@ function createPluginAdapter({
                     if (!ch || ch === mockDom.chatScreen || ch.tagName === 'STYLE' || ch.tagName === 'SCRIPT') continue;
                     if (isNodeVisiblyHidden(ch)) continue;
                     if (typeof ch.hasAttribute === 'function' && ch.hasAttribute('data-plugin-chat-panel')) continue;
+                    if (liveGui && liveGui.open) {
+                        const isAmWidget = typeof ch.hasAttribute === 'function' && (
+                            ch.hasAttribute('data-am-floating-viewport') ||
+                            ch.hasAttribute('data-am-count-region') ||
+                            ch.hasAttribute('data-am-toast-region')
+                        );
+                        if (!isAmWidget && (!liveGui.preOpenNodes.has(ch) || liveGui.preOpenStates.has(ch))) {
+                            continue;
+                        }
+                    }
                     if (typeof ch.hasAttribute === 'function' && ch.hasAttribute('data-am-floating-viewport')) {
                         const subBlocks = [];
                         for (const sub of ch.children || []) {
@@ -9095,16 +9291,24 @@ function createPluginAdapter({
                             if (!hasVisibleContent(sub)) continue;
                             subBlocks.push(sub.outerHTML);
                         }
-                        if (subBlocks.length) blocks.push(...subBlocks);
+                        if (subBlocks.length) {
+                            blocks.push(...subBlocks);
+                            nonIdleBlockCount += subBlocks.length;
+                        }
                         continue;
                     }
                     const countReg = typeof ch.querySelector === 'function' ? ch.querySelector('[data-am-count-region]') : null;
-                    if (!includeIdleWidgets && countReg && countReg.getAttribute('x-am-count-visible') === 'false') {
-                        const toastReg = typeof ch.querySelector === 'function' ? ch.querySelector('[data-am-toast-region]') : null;
-                        if (!toastReg || !(toastReg.innerHTML || '').trim()) continue;
-                    }
+                    const toastReg = typeof ch.querySelector === 'function' ? ch.querySelector('[data-am-toast-region]') : null;
+                    const isIdleAmCount = Boolean(
+                        countReg &&
+                        countReg.getAttribute('x-am-count-visible') === 'false' &&
+                        (!toastReg || !(toastReg.innerHTML || '').trim())
+                    );
+                    if (!includeIdleWidgets && isIdleAmCount) continue;
                     if (!hasVisibleContent(ch)) continue;
                     blocks.push(ch.outerHTML);
+                    if (isIdleAmCount) idleOnlyBlockCount += 1;
+                    else nonIdleBlockCount += 1;
                 }
                 if (blocks.length) {
                     recordPluginModalCatalog(entry.name, mockDom);
@@ -9114,6 +9318,7 @@ function createPluginAdapter({
                         styles,
                         html: blocks.join('\n'),
                         modals: getKnownModalsList(entry.name),
+                        fromIdleInclude: Boolean(includeIdleWidgets && idleOnlyBlockCount > 0 && nonIdleBlockCount === 0),
                     });
                 }
             }
@@ -9915,6 +10120,7 @@ module.exports = {
     URL_BLACKLIST,
     parsePluginHeader,
     diffPluginPromptInjection,
+    resolveLastUserPreview,
     pickPreferredPluginGuiEntry,
     createSyncWebStorage,
     buildLiveGuiViewerSrcdoc,
