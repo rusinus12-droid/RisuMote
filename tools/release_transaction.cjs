@@ -13,12 +13,13 @@ function parseReleaseCommitSubject(subject) {
   return m ? `v${m.slice(1).join('.')}` : null;
 }
 
-function determineReleaseState({ headSubject, currentVersion, parentVersion }) {
+function determineReleaseState({ headSubject, currentVersion, parentVersion, headTagExists = false }) {
   const releaseTag = parseReleaseCommitSubject(headSubject);
   if (!releaseTag) return { phase: 'prepare', previousVersion: String(currentVersion).trim(), targetVersion: null, releaseTag: null };
   const targetVersion = releaseTag.slice(1);
   if (String(currentVersion).trim() !== targetVersion) throw new Error(`release_commit_version_mismatch:${targetVersion}:${currentVersion}`);
   if (parentVersion != null && String(parentVersion).trim() === targetVersion) throw new Error(`release_commit_parent_version_not_advanced:${targetVersion}`);
+  if (headTagExists) return { phase: 'prepare', previousVersion: targetVersion, targetVersion: null, releaseTag: null };
   return { phase: 'resume', previousVersion: parentVersion == null ? null : String(parentVersion).trim(), targetVersion, releaseTag };
 }
 
@@ -27,8 +28,10 @@ function resolveReleaseTarget({ state, currentVersion, requestedVersion = '' }) 
   const requested = String(requestedVersion || '').trim().replace(/^v/i, '');
   if (requested && !SEMVER.test(requested)) throw new Error(`release_requested_version_invalid:${requested}`);
   if (state?.phase === 'resume') {
-    if (requested && requested !== state.targetVersion) throw new Error(`release_requested_version_conflicts_with_release_commit:${requested}:${state.targetVersion}`);
-    return state;
+    if (!requested || requested === state.targetVersion) return state;
+    const order = compareVersions(requested, state.targetVersion);
+    if (order < 0) throw new Error(`release_requested_version_below_current:${requested}:${state.targetVersion}`);
+    return { ...state, phase: 'prepare', previousVersion: current, targetVersion: requested, releaseTag: null };
   }
   if (!requested) return { ...state, phase: 'prepare', previousVersion: current, targetVersion: nextPatchVersion(current) };
   const order = compareVersions(requested, current);

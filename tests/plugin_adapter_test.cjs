@@ -726,6 +726,8 @@ test('end-to-end PC bridge + relay server + backend plugin adapter direct storag
         assert.ok(!upMsgs3.includes('[BODY_INTERCEPTED:'));
 
         // 8) Upload custom .js plugin & delete it (never writes .risustand-plugins.json under configOverride)
+        const repoPluginsPath = path.join(REPO, '.risustand-plugins.json');
+        const repoPluginsBefore = fs.existsSync(repoPluginsPath) ? fs.readFileSync(repoPluginsPath, 'utf8') : null;
         const customScript = `
 //@name custom_uploaded_test
 //@display-name Custom Uploaded
@@ -744,7 +746,11 @@ globalThis.risuai.addRisuReplacer('afterRequest', async (c) => c + ' [CUSTOM]');
         assert.ok(uploadedPlugin);
         assert.equal(uploadedPlugin.source, 'custom');
         assert.equal(uploadedPlugin.loaded, true);
-        assert.equal(fs.existsSync(path.join(REPO, '.risustand-plugins.json')), false);
+        if (repoPluginsBefore === null) {
+            assert.equal(fs.existsSync(repoPluginsPath), false);
+        } else {
+            assert.equal(fs.readFileSync(repoPluginsPath, 'utf8'), repoPluginsBefore);
+        }
 
         const delRes = await requestHttp(relayPort, {
             method: 'DELETE',
@@ -3381,16 +3387,16 @@ document.body.appendChild(modal);
 
 test('Plugin adapter parseRisuChat, CBS-safe editprocess, and real ARAYA v0.3.0 VM lifecycle work end-to-end', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-araya-vm-'));
-    const mkLong = (tag, chars) => `${tag}: ` + '서사 기록 문장입니다. '.repeat(Math.ceil(chars / 12)).slice(0, chars);
+    const mkLong = (tag, chars, phrase = '서사 기록 문장입니다. ') => `${tag}: ` + phrase.repeat(Math.ceil(chars / phrase.length)).slice(0, chars);
     const chatState = {
         id: 'chat-araya-1',
         name: 'ARAYA Test Chat',
         scriptstate: {},
         message: [
-            { chatId: 'm0', role: 'user', data: mkLong('U0', 6000) },
-            { chatId: 'm1', role: 'char', data: mkLong('A0', 6000) + '\n<!-- ARAYA_PKT\nS: 0번째 턴 요약.\nLOC: 도서관 | TIME: 오후 | CAST: 유저, 아린\nN: 서고 | 금서 열쇠를 받았다\n-->' },
-            { chatId: 'm2', role: 'user', data: mkLong('U1', 6000) },
-            { chatId: 'm3', role: 'char', data: mkLong('A1', 6000) + '\n<!-- ARAYA_PKT\nS: 1번째 턴 요약.\nLOC: 서고 | TIME: 저녁 | CAST: 유저, 아린\nE: 아린 | 경계심이 누그러짐\n-->' },
+            { chatId: 'm0', role: 'user', data: mkLong('U0', 6000, '도서관 열람실 문헌 탐색. ') },
+            { chatId: 'm1', role: 'char', data: mkLong('A0', 6000, '고대 서적 보존실 안내 기록. ') + '\n<!-- ARAYA_PKT\nS: 0번째 턴 요약.\nLOC: 도서관 | TIME: 오후 | CAST: 유저, 아린\nN: 서고 | 금서 열쇠를 받았다\n-->' },
+            { chatId: 'm2', role: 'user', data: mkLong('U1', 6000, '야간 순찰 복도 점검 보고. ') },
+            { chatId: 'm3', role: 'char', data: mkLong('A1', 6000, '아린과 대화 나눈 관찰 일지. ') + '\n<!-- ARAYA_PKT\nS: 1번째 턴 요약.\nLOC: 서고 | TIME: 저녁 | CAST: 유저, 아린\nE: 아린 | 경계심이 누그러짐\n-->' },
             { chatId: 'm4', role: 'user', data: '아까 서고에서 받은 금서 열쇠는 어디에 두었지?' },
         ],
     };

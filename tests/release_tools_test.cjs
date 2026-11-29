@@ -54,9 +54,20 @@ test('release transaction: prepare / current / resume', () => {
     const resume = rt.determineReleaseState({ headSubject: 'chore(release): v1.2.4', currentVersion: '1.2.4', parentVersion: '1.2.3' });
     assert.equal(resume.phase, 'resume');
     assert.equal(rt.resolveReleaseTarget({ state: resume, currentVersion: '1.2.4' }).targetVersion, '1.2.4');
-    assert.throws(() => rt.resolveReleaseTarget({ state: resume, currentVersion: '1.2.4', requestedVersion: '1.3.0' }), /conflicts/);
+    assert.equal(rt.resolveReleaseTarget({ state: resume, currentVersion: '1.2.4', requestedVersion: '1.2.4' }).phase, 'resume');
+    const bumpFromResume = rt.resolveReleaseTarget({ state: resume, currentVersion: '1.2.4', requestedVersion: '1.3.0' });
+    assert.equal(bumpFromResume.phase, 'prepare');
+    assert.equal(bumpFromResume.previousVersion, '1.2.4');
+    assert.equal(bumpFromResume.targetVersion, '1.3.0');
+    assert.throws(() => rt.resolveReleaseTarget({ state: resume, currentVersion: '1.2.4', requestedVersion: '1.2.3' }), /below_current/);
     assert.throws(() => rt.determineReleaseState({ headSubject: 'chore(release): v1.2.4', currentVersion: '1.2.3' }), /mismatch/);
     assert.throws(() => rt.verifyReleaseShaFence({ expectedSha: 'a', currentMainSha: 'b' }), /main changed/);
+
+    const taggedBase = rt.determineReleaseState({ headSubject: 'chore(release): v1.2.4', currentVersion: '1.2.4', parentVersion: '1.2.3', headTagExists: true });
+    assert.equal(taggedBase.phase, 'prepare');
+    assert.equal(rt.resolveReleaseTarget({ state: taggedBase, currentVersion: '1.2.4' }).targetVersion, '1.2.5');
+    assert.equal(rt.resolveReleaseTarget({ state: taggedBase, currentVersion: '1.2.4', requestedVersion: '1.2.4' }).phase, 'current');
+    assert.equal(rt.resolveReleaseTarget({ state: taggedBase, currentVersion: '1.2.4', requestedVersion: '1.3.0' }).targetVersion, '1.3.0');
 });
 
 test('builder output is reproducible and accepted by the shipped updater', () => {
@@ -140,6 +151,12 @@ test('extracted release ZIP boots standalone relay server, Leave preset, and Lua
         const smokeScript = [
             "const relay = require('./risustand-relay-server.js');",
             "const mod = require('./risustand-module-adapter.cjs');",
+            "const plug = require('./risustand-plugin-adapter.cjs');",
+            "const tts = require('./risustand-tts-provider.cjs');",
+            "const img = require('./risustand-image-provider.cjs');",
+            "const admin = require('./risustand-admin.cjs');",
+            "if (typeof plug.createPluginAdapter !== 'function' || typeof tts.createTtsProvider !== 'function' || typeof tts.normalizeVoiceProfiles !== 'function' || typeof img.createImageProvider !== 'function' || typeof admin.rotateToken !== 'function') throw new Error('missing_runtime_exports');",
+            "if (typeof relay.restoreSlidingStrippedAssistantTags !== 'function' || typeof relay.normalizePostChatBotInjections !== 'function' || typeof relay.pruneStaleArayaPendingHooks !== 'function') throw new Error('missing_prompt_cache_exports');",
             "(async () => {",
             "  const srv = relay.createRelayServer({ token: 'smoke-test-token-1234' });",
             "  await new Promise((r) => srv.listen(0, '127.0.0.1', r));",
@@ -152,6 +169,10 @@ test('extracted release ZIP boots standalone relay server, Leave preset, and Lua
             "    headers: { 'X-RisuStand-Token': 'smoke-test-token-1234' },",
             "  }).then((r) => r.json());",
             "  if (!leave || leave.ok !== true || leave.filename !== 'Leave_RisuAI_Preset.risup') throw new Error('leave_preset_unavailable');",
+            "  const ttsScripts = await fetch('http://127.0.0.1:' + port + '/api/tts/scripts', {",
+            "    headers: { 'X-RisuStand-Token': 'smoke-test-token-1234' },",
+            "  }).then((r) => r.json());",
+            "  if (!ttsScripts || ttsScripts.ok !== true || !Array.isArray(ttsScripts.scripts)) throw new Error('tts_scripts_unavailable');",
             "  const ma = mod.createModuleAdapter({ hostRpc: null });",
             "  await ma.prepareTurn({ charIndex: 0, chatIndex: 0, charObj: { name: 'Bot', triggerscript: [{ effect: [{ type: 'triggerlua', code: 'function onStart() return true end' }] }] }, chatObj: { message: [] } });",
             "  await ma.runTriggerMode('start');",
@@ -164,4 +185,13 @@ test('extracted release ZIP boots standalone relay server, Leave preset, and Lua
     } finally {
         fs.rmSync(appDir, { recursive: true, force: true });
     }
+});
+
+test('manual-release workflow uses Node 24 actions and RUNNER_TEMP metadata path', () => {
+    const wf = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'manual-release.yml'), 'utf8');
+    assert.ok(wf.includes('uses: actions/checkout@v7'));
+    assert.ok(wf.includes('uses: actions/setup-node@v7'));
+    assert.ok(wf.includes('uses: actions/upload-artifact@v7'));
+    assert.ok(wf.includes('node-version: 24'));
+    assert.ok(!wf.includes('/tmp/risustand-release.json'));
 });

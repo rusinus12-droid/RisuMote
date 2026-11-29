@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version x.y.z. Empty: next patch. Equal to VERSION: publish the current commit as-is. Higher: bump to it.'
+        description: 'Release version x.y.z. Empty: resume untagged release commit or bump next patch. Equal to VERSION: publish current commit as-is. Higher: bump to it.'
         required: false
         default: ''
         type: string
@@ -24,14 +24,14 @@ jobs:
       contents: write
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Resolve release transaction state (Fence #1)
         id: state
@@ -59,15 +59,21 @@ jobs:
           verifyReleaseShaFence({ expectedSha: process.env.EXPECTED_RELEASE_SHA, currentMainSha: process.env.CURRENT_MAIN_SHA, stage: "fence1" });
           const currentVersion = fs.readFileSync("VERSION", "utf8").trim();
           const headSubject = execFileSync("git", ["log", "-1", "--pretty=%s"], { encoding: "utf8" }).trim();
-          const parentVersion = headSubject.startsWith("chore(release):")
-            ? execFileSync("git", ["show", "HEAD^:VERSION"], { encoding: "utf8" }).trim()
-            : null;
-          const state = resolveReleaseTarget({ state: determineReleaseState({ headSubject, currentVersion, parentVersion }),
+          let parentVersion = null;
+          if (headSubject.startsWith("chore(release):")) {
+            try { parentVersion = execFileSync("git", ["show", "HEAD^:VERSION"], { encoding: "utf8" }).trim(); } catch (_) { parentVersion = null; }
+          }
+          let headTagExists = false;
+          try {
+            const tagSha = execFileSync("git", ["rev-list", "-n", "1", `refs/tags/v${currentVersion}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+            headTagExists = Boolean(tagSha && tagSha === process.env.CURRENT_MAIN_SHA);
+          } catch (_) {}
+          const state = resolveReleaseTarget({ state: determineReleaseState({ headSubject, currentVersion, parentVersion, headTagExists }),
             currentVersion, requestedVersion: process.env.REQUESTED_VERSION || "" });
           const seedRef = state.phase === "resume" ? "HEAD^" : "HEAD";
           const seedCommit = execFileSync("git", ["rev-parse", seedRef], { encoding: "utf8" }).trim();
           const generatedAt = execFileSync("git", ["show", "-s", "--format=%cI", seedRef], { encoding: "utf8" }).trim();
-          console.log(JSON.stringify({ ...state, commit: process.env.CURRENT_MAIN_SHA, seedCommit, seedRef }));
+          console.log(JSON.stringify({ ...state, commit: process.env.CURRENT_MAIN_SHA, seedCommit, seedRef, headTagExists }));
           fs.appendFileSync(process.env.GITHUB_ENV,
             `EXPECTED_RELEASE_SHA=${process.env.EXPECTED_RELEASE_SHA}\n` +
             `CURRENT_VERSION=${currentVersion}\nPREVIOUS_VERSION=${state.previousVersion || currentVersion}\nNEXT_VERSION=${state.targetVersion}\n` +
@@ -77,12 +83,11 @@ jobs:
           '
 
       - name: Guard against duplicate version transaction
-        if: env.RELEASE_PHASE == 'prepare' || env.RELEASE_PHASE == 'current'
         run: |
           if git rev-parse -q --verify "refs/tags/v${NEXT_VERSION}" >/dev/null; then
-            # A "current" release that stopped after tagging may resume only on the same commit.
-            if [[ "$RELEASE_PHASE" == "current" && "$(git rev-list -n 1 "v${NEXT_VERSION}")" == "$RELEASE_COMMIT_SHA" ]]; then
-              echo "Tag v${NEXT_VERSION} already marks ${RELEASE_COMMIT_SHA}; resuming the current-version release."
+            # A "current" or "resume" release that stopped after tagging may resume only on the same commit.
+            if [[ ("$RELEASE_PHASE" == "current" || "$RELEASE_PHASE" == "resume") && "$(git rev-list -n 1 "v${NEXT_VERSION}")" == "$RELEASE_COMMIT_SHA" ]]; then
+              echo "Tag v${NEXT_VERSION} already marks ${RELEASE_COMMIT_SHA}; resuming the ${RELEASE_PHASE} release."
               exit 0
             fi
             echo "Error: Tag v${NEXT_VERSION} already exists. Aborting release without modification."
@@ -216,18 +221,19 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           OUT="$RUNNER_TEMP/risustand-release"
+          META="$RUNNER_TEMP/risustand-release-meta.json"
           ASSETS=("$OUT/RisuStand-${NEXT_VERSION}.zip" "$OUT/RisuStand-${NEXT_VERSION}.build-report.json")
           TAG="v${NEXT_VERSION}"
           mkdir -p "$RUNNER_TEMP/risustand-release-existing"
-          if gh release view "$TAG" --json tagName,url,assets >/tmp/risustand-release.json 2>/dev/null; then
-            RELEASE_URL=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("/tmp/risustand-release.json", "utf8")).url)')
-            RELEASE_TAG=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("/tmp/risustand-release.json", "utf8")).tagName)')
+          if gh release view "$TAG" --json tagName,url,assets >"$META" 2>/dev/null; then
+            RELEASE_URL=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/risustand-release-meta.json", "utf8")).url)')
+            RELEASE_TAG=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/risustand-release-meta.json", "utf8")).tagName)')
             [[ "$RELEASE_TAG" == "$TAG" ]] || { echo "Existing GitHub Release has unexpected tag ${RELEASE_TAG}."; exit 1; }
             missing=()
             for f in "${ASSETS[@]}"; do
               name=$(basename "$f")
               exists=$(node -e '
-                const r = JSON.parse(require("fs").readFileSync("/tmp/risustand-release.json", "utf8"));
+                const r = JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/risustand-release-meta.json", "utf8"));
                 process.stdout.write((r.assets || []).some(a => a.name === process.argv[1]) ? "true" : "false");
               ' "$name")
               if [[ "$exists" == "true" ]]; then
@@ -262,7 +268,7 @@ jobs:
 
       - name: Upload release build artifacts
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: risustand-release-v${{ env.NEXT_VERSION }}
           path: |
