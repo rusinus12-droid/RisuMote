@@ -2559,7 +2559,7 @@ function detectAuxiliaryOrSubRequest({ source, endpoint, ok, status, rawBodyObj,
         ? segs.map((s) => s.text.slice(0, 2500)).join('\n')
         : segs.map((s) => s.text.slice(0, 400)).join('\n');
     const probeText = sysProbe + '\n' + shortTurnProbe;
-    const startsWithAuxDirective = /^(?:\s|[\r\n])*(?:\[?\s*hayaku\b|<hayaku\b|##\s*hayaku|FLASHBACK\s*Memory|\[?\s*flashback\b|<flashback\b|\[LBDATA|<lb-|\[StatusPanel\]|AssetMaid)/i.test(sysProbe);
+    const startsWithAuxDirective = /^(?:\s|[\r\n])*(?:\[?\s*hayaku\b|<hayaku\b|##\s*hayaku|FLASHBACK\s*Memory|\[?\s*flashback\b|<flashback\b|You are a (?:precise|macro) narrative memory archivist|\[LBDATA|<lb-|\[StatusPanel\]|AssetMaid)/i.test(sysProbe);
     const looksMultiTurnMainChat = chatSegs.length >= 4 && !startsWithAuxDirective;
 
     if (!looksMultiTurnMainChat) {
@@ -2585,6 +2585,17 @@ function detectAuxiliaryOrSubRequest({ source, endpoint, ok, status, rawBodyObj,
                 eligible: false,
                 excludedReason: 'flashback',
                 excludedLabel: '플래시백 / 기억 검색 요청',
+            };
+        }
+
+        // 2-B) ARAYA standalone long-term memory analysis / episode resummary requests
+        if (
+            /(?:You are a (?:precise|macro) narrative memory archivist|consolidating a multi-turn episode into ONE concise episode memory|\[PREVIOUS SCENE ANCHOR\]|\[EPISODE LOG\]|\[TURN SPAN:\s*T\d+~T\d+)/i.test(probeText)
+        ) {
+            return {
+                eligible: false,
+                excludedReason: 'araya',
+                excludedLabel: '아라야 기억 분석/재요약 요청',
             };
         }
 
@@ -4880,7 +4891,21 @@ function evalPresetCbs(input, ctx = {}, depth = 0) {
         } else if (cmd === 'module_assetlist' || cmd === 'moduleassetlist') {
             const ns = String(args.join('::') || '').trim();
             const mMap = (ctx && ctx.moduleAssetMap && typeof ctx.moduleAssetMap === 'object') ? ctx.moduleAssetMap : {};
-            const list = Array.isArray(mMap[ns]) ? mMap[ns] : (Array.isArray(mMap[ns.toLowerCase()]) ? mMap[ns.toLowerCase()] : []);
+            let list = [];
+            if (ns) {
+                list = Array.isArray(mMap[ns]) ? mMap[ns] : (Array.isArray(mMap[ns.toLowerCase()]) ? mMap[ns.toLowerCase()] : []);
+            } else {
+                const seen = new Set();
+                for (const arr of Object.values(mMap)) {
+                    if (!Array.isArray(arr)) continue;
+                    for (const item of arr) {
+                        if (!seen.has(item)) {
+                            seen.add(item);
+                            list.push(item);
+                        }
+                    }
+                }
+            }
             replaced = JSON.stringify(list);
         } else if (cmd === 'previous_chat_log' || cmd === 'previouschatlog') {
             const idx = Number((args[0] || '').trim());
@@ -5437,6 +5462,7 @@ function stripAuxBlocksForLoreScan(text) {
         .replace(/<statusdata\b[^>]*>[\s\S]*?<\/statusdata>/gi, '')
         .replace(/<!--\s*HAYAKU_STATE_PACKET_START[\s\S]*?HAYAKU_STATE_PACKET_END\s*-->/gi, '')
         .replace(/HAYAKU_STATE_PACKET_START[\s\S]*?HAYAKU_STATE_PACKET_END/gi, '')
+        .replace(/(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*```)?/gi, '')
         .replace(/<(?:thinking|Thoughts|think|thought|reasoning)\b[^>]*>[\s\S]*?<\/(?:thinking|Thoughts|think|thought|reasoning)>/gi, '');
 }
 
@@ -5743,6 +5769,7 @@ function stripAuxBlocksFromProse(text) {
         .replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, '')
         .replace(/<statusdata>[\s\S]*?<\/statusdata>/gi, '')
         .replace(/(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)/gi, '')
+        .replace(/(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*```)?/gi, '')
         .replace(/^\s*◈CG\b[\s\S]*?^\s*◈\s*$/gm, '')
         .replace(/^\s*\[[☀️🌤️⛅🌥️🌦️🌧️⛈️🌩️❄️🌫️🌙✨][^\n]*\]\s*$/gm, '')
         .replace(/\n{3,}/g, '\n\n')
@@ -5758,9 +5785,9 @@ function dedupeTrailingStatusLines(text) {
         /^◈CG\b[^\n]*$/.test(trimmed)
     );
 
-    const hayakuMatch = src.match(/\n*\s*(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*$/);
-    const body = hayakuMatch ? src.slice(0, hayakuMatch.index) : src;
-    const hayakuTail = hayakuMatch ? hayakuMatch[0] : '';
+    const packetTailMatch = src.match(/\n*\s*(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?|(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b)[\s\S]*$/i);
+    const body = packetTailMatch ? src.slice(0, packetTailMatch.index) : src;
+    const packetTail = packetTailMatch ? packetTailMatch[0] : '';
 
     const lastCloseIdx = body.toLowerCase().lastIndexOf('</statusdata>');
     const lines = body.split('\n');
@@ -5801,8 +5828,8 @@ function dedupeTrailingStatusLines(text) {
     const mergedTail = cleanedTail.join('\n').replace(/^\s+/, '').replace(/\s+$/, '');
     const mergedHead = headLines.join('\n').replace(/\s+$/, '');
     const combinedBody = mergedTail ? (mergedHead ? `${mergedHead}\n\n${mergedTail}` : mergedTail) : mergedHead;
-    if (!hayakuTail) return combinedBody;
-    return `${combinedBody}\n\n${hayakuTail.replace(/^\s+/, '')}`;
+    if (!packetTail) return combinedBody;
+    return `${combinedBody}\n\n${packetTail.replace(/^\s+/, '')}`;
 }
 
 function extractTerminalSceneTail(historyMessages, maxChars = 2400) {
@@ -5918,7 +5945,7 @@ function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', 
     if (hudIdx >= 0 && cardStatusIdx >= 0 && cardStatusIdx < hudIdx) {
         issues.push({
             code: 'footer_order_violation',
-            message: 'Footer order violation: Character-Card Status Line appeared before <statusdata>. Always output Prose -> <statusdata> -> Card Status Line -> HAYAKU packet.',
+            message: 'Footer order violation: Character-Card Status Line appeared before <statusdata>. Always output Prose -> <statusdata> -> Card Status Line -> External Memory Packet (HAYAKU / ARAYA).',
         });
     }
 
@@ -5938,10 +5965,13 @@ function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', 
     // 7) Intimate asset SFW fallback guard when sub_intimacy_asset is enabled during active sexual beats
     if (intimateAssetMode) {
         const imgCmds = [];
-        const cmdRe = /<img\b[^>]*\bcmd\s*=\s*["']([^"']+)["']/gi;
+        const cmdRe = /<img\b[^>]*\b(?:cmd|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
         let cm;
         while ((cm = cmdRe.exec(visibleDraft)) !== null) {
-            if (cm[1]) imgCmds.push(String(cm[1]).trim());
+            const val = String(cm[1] || cm[2] || cm[3] || '').trim();
+            if (val && !/^(?:https?:|data:|blob:|\/api\/)/i.test(val)) {
+                imgCmds.push(val);
+            }
         }
         if (imgCmds.length > 0) {
             const hasActiveSexProse = /(?:삽입|질내|질\s*안|질구|애널|후배위|기승위|정상위|대면좌위|입위|펠라|커닐링구스|파이즈리|수음|핸드잡|풋잡|자위|딜도|바이브|진동기|애널비즈|스팽킹|유두|가슴.{0,8}(?:주무|만지|움켜|빨)|손가락.{0,8}(?:넣|찔|문질|자극)|허리를\s*(?:밀|움직|흔들|쳐올)|사정|절정|정액|자지|보지|성기|애무|blowjob|handjob|footjob|paizuri|cunnilingus|penetration|cowgirl|doggy|missionary|analsex|fingering|dildo|vibrator|analbeads|spanking|masturbat|tribadism|ejaculat|orgasm|thrusting)/i.test(visibleDraft);
@@ -5969,10 +5999,15 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
         if (!m || m.role !== 'system') continue;
         const txt = String(m.content || '');
         if (!txt) continue;
-        if (/\[LEAVE FINAL EXECUTION CHECK\b|<statusdata>|HAYAKU SIDE-WRITE FINAL REMINDER|HAYAKU_STATE_PACKET_START/i.test(txt)) {
+        const cleanSysTxt = txt
+            .replace(/\[ARAYA_PACKET_GUIDE\][\s\S]*?\[\/ARAYA_PACKET_GUIDE\]/gi, '')
+            .replace(/(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*```)?/gi, '')
+            .trim();
+        if (!cleanSysTxt) continue;
+        if (/\[LEAVE FINAL EXECUTION CHECK\b|<statusdata>|HAYAKU SIDE-WRITE FINAL REMINDER|HAYAKU_STATE_PACKET_START/i.test(cleanSysTxt)) {
             continue;
         }
-        compactSys.push(txt.slice(0, 6000));
+        compactSys.push(cleanSysTxt.slice(0, 6000));
     }
     const sysPrompt = [
         `[TWO-PASS DRAFT ENGINE — PASS 1 (IN-WORLD SCENE DRAFT)]`,
@@ -6124,6 +6159,9 @@ function buildDirectPromptMessages({
         chatIndex: chatList.length > 0 ? chatList.length - 1 : 0,
         ptPositions: {},
         charName: String(rawCtx.name || s.charName || 'Character'),
+        charAssetNames: Array.isArray(rawCtx.charAssetNames) ? rawCtx.charAssetNames : [],
+        emotionNames: Array.isArray(rawCtx.emotionNames) ? rawCtx.emotionNames : [],
+        moduleAssetMap: (rawCtx.moduleAssetMap && typeof rawCtx.moduleAssetMap === 'object') ? rawCtx.moduleAssetMap : {},
         personaName: String(rawCtx.personaName || 'User'),
         personaPrompt: '',
         desc: '',
@@ -6955,7 +6993,7 @@ function renderWebApp() {
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
     margin:0; padding:0; height:100%; overflow:hidden;
-    background: var(--bg-grad), var(--bg); background-attachment: fixed;
+    background: var(--bg-grad), var(--bg);
     color: var(--text); font-family: var(--ui-font); -webkit-font-smoothing: antialiased;
     transition: background-color 0.25s ease, color 0.25s ease;
   }
@@ -7102,6 +7140,9 @@ function renderWebApp() {
 
   /* ===== Chat Messages ===== */
   #tab-chat { gap:18px; z-index:auto; isolation:auto; }
+  body:not(.book-mode) #tab-chat { touch-action: pan-y; overflow-x: hidden; }
+  body.book-mode .book-frame { touch-action: manipulation; }
+  #tab-chat > .msg-wrap { contain: style; }
   .msg-wrap { display:flex; flex-direction:column; max-width:88%; }
   .msg-wrap.user { align-self:flex-end; align-items:flex-end; }
   .msg-wrap.char { align-self:flex-start; align-items:flex-start; width:100%; max-width:100%; }
@@ -8494,6 +8535,29 @@ function renderWebApp() {
   @media (pointer: coarse) {
     .f-inp, .search-inp, .composer textarea, #readBar select { font-size:16px; }
   }
+  /* Mobile GPU compositing: eliminate expensive backdrop blur readbacks and offscreen card animations during touch scroll */
+  @media (pointer: coarse), (max-width: 900px) {
+    header,
+    nav.tabbar,
+    .live-gen-bar,
+    #botMenuFab,
+    #rsMiniBar,
+    #ttsPlayerBar,
+    .read-bar,
+    [data-theme="midnight-glass"] .msg-bubble,
+    [data-theme="midnight-glass"] .card,
+    [data-theme="midnight-glass"] .bot-item,
+    .rs-bot-html * {
+      -webkit-backdrop-filter: none !important;
+      backdrop-filter: none !important;
+    }
+    #tab-chat > .msg-wrap:not(:last-child) .rs-bot-html *,
+    #tab-chat > .msg-wrap:not(:last-child) .rs-bot-html *::before,
+    #tab-chat > .msg-wrap:not(:last-child) .rs-bot-html *::after {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
   /* Korean keep-all + justify leaves wide gaps on narrow columns */
   @media (max-width: 600px) {
     .book-columns, [data-theme^="epub-1p"] .msg-wrap.char .msg-bubble { text-align:left !important; }
@@ -8636,6 +8700,7 @@ function renderWebApp() {
   <div class="tts-bar-preview" id="ttsBarPreview">...</div>
 </div>
 <div id="pluginSurfaceStyleHost" style="display:none;"></div>
+<div id="chatBotStyleHost" style="display:none;"></div>
 <div id="botBgHost" class="rs-bg-host rs-bot-html"></div>
 <div id="bookBotOverlay" class="bot-menu-collapsed"></div>
 <div id="rsMiniBar" class="minimized" style="display:none;" aria-label="리스스탠드 플로팅 미니바"></div>
@@ -10060,7 +10125,7 @@ function renderWebApp() {
     return out;
   }
 
-  function sanitizeBotNode(node, scopeSel = '.rs-bot-html', allowForms = false) {
+  function sanitizeBotNode(node, scopeSel = '.rs-bot-html', allowForms = false, collectedStyles = null) {
     const kids = Array.from(node.childNodes || []);
     for (const ch of kids) {
       if (ch.nodeType === 8) {
@@ -10080,7 +10145,15 @@ function renderWebApp() {
         ch.removeAttribute('enctype');
       }
       if (tag === 'style') {
-        ch.textContent = scopeBotCss(sanitizeBotCss(ch.textContent || ''), scopeSel);
+        const scoped = scopeBotCss(sanitizeBotCss(ch.textContent || ''), scopeSel);
+        if (collectedStyles && typeof collectedStyles.set === 'function') {
+          if (scoped.trim()) {
+            collectedStyles.set(hashStr(scoped), scoped);
+          }
+          node.removeChild(ch);
+        } else {
+          ch.textContent = scoped;
+        }
         continue;
       }
       const attrs = Array.from(ch.attributes || []);
@@ -10119,7 +10192,7 @@ function renderWebApp() {
           }
         }
       }
-      sanitizeBotNode(ch, scopeSel, allowForms);
+      sanitizeBotNode(ch, scopeSel, allowForms, collectedStyles);
     }
   }
 
@@ -10204,15 +10277,16 @@ function renderWebApp() {
     flushBuf();
   }
 
-  function renderBotRichHtml(rawHtml, assetMap) {
-    const withAssets = resolveAssetTokens(rawHtml || '', assetMap);
+  function renderBotRichHtml(rawHtml, assetMap, collectedStyles = null) {
+    const cleanedHtml = String(rawHtml || '').replace(/(?:\\x60{3}[a-z0-9_-]*\\s*)?<!--\\s*ARAYA_PKT\\b[\\s\\S]*?(?:-->|$)(?:\\s*\\x60{3})?/gi, '').trimEnd();
+    const withAssets = resolveAssetTokens(cleanedHtml, assetMap);
     if (!withAssets) return '';
     try {
       const parser = new DOMParser();
       const doc = parser.parseFromString('<div id="__rs_root">' + withAssets + '</div>', 'text/html');
       const root = doc.getElementById('__rs_root');
       if (!root) return esc(withAssets);
-      sanitizeBotNode(root);
+      sanitizeBotNode(root, '.rs-bot-html', false, collectedStyles);
       for (const ch of Array.from(root.childNodes)) {
         if (ch.nodeType === 3) {
           const collapsed = (ch.textContent || '')
@@ -10397,16 +10471,20 @@ function renderWebApp() {
     return false;
   }
 
-  function syncBotBackground(bgHtml, assetMap) {
+  let lastBgFastKey = '';
+  function syncBotBackground(bgHtml, assetMap, snapVer) {
     const host = document.getElementById('botBgHost');
     if (!host) return;
+    const fastKey = (typeof snapVer === 'number') ? (snapVer + ':' + (uiPref.richHtml ? 1 : 0)) : '';
+    if (lastBgHtmlSig && fastKey && fastKey === lastBgFastKey) return;
     const raw = uiPref.richHtml ? String(bgHtml || '') : '';
     const sig = raw ? (hashStr(raw) + ':' + hashStr(JSON.stringify(assetMap || {}))) : '';
     if (sig !== lastBgHtmlSig) {
       lastBgHtmlSig = sig;
       host.innerHTML = raw ? renderBotRichHtml(raw, assetMap) : '';
+      stripBotFixedMenuNodes(host);
     }
-    stripBotFixedMenuNodes(host);
+    if (fastKey) lastBgFastKey = fastKey;
   }
 
   let activeModalKeyHandler = null;
@@ -10553,7 +10631,8 @@ function renderWebApp() {
       return safeImgSrc(s);
     };
     const used = new Set();
-    let html = esc(text || '').replace(/\\[\\[RSIMG:(\\d+)\\]\\]/g, (_, nStr) => {
+    const cleanedText = String(text || '').replace(/(?:\\x60{3}[a-z0-9_-]*\\s*)?<!--\\s*ARAYA_PKT\\b[\\s\\S]*?(?:-->|$)(?:\\s*\\x60{3})?/gi, '').trimEnd();
+    let html = esc(cleanedText).replace(/\\[\\[RSIMG:(\\d+)\\]\\]/g, (_, nStr) => {
       const idx = Number(nStr);
       const src = imgs[idx] ? resolveImg(imgs[idx]) : '';
       if (src) {
@@ -10814,6 +10893,8 @@ function renderWebApp() {
     const elapsedText = (elapsedMs / 1000).toFixed(1) + 's';
     return { tokText, rateText, elapsedText };
   }
+  let lastLiveGenBarHtml = '';
+  let lastLiveGenBarCls = '';
   function renderLiveGenBar() {
     const el = document.getElementById('liveGenBar');
     if (!el) return;
@@ -10821,8 +10902,12 @@ function renderWebApp() {
     const gen = lastActivityPayload.generation;
     const nativeBusy = Boolean(lastState && lastState.generating && !gen);
     if (!active.length && !gen && !nativeBusy) {
-      el.innerHTML = '';
-      el.classList.remove('is-done', 'is-err');
+      if (lastLiveGenBarHtml !== '' || lastLiveGenBarCls !== '') {
+        lastLiveGenBarHtml = '';
+        lastLiveGenBarCls = '';
+        el.innerHTML = '';
+        el.classList.remove('is-done', 'is-err');
+      }
       return;
     }
     const rows = [];
@@ -10871,9 +10956,16 @@ function renderWebApp() {
     } else {
       nativeGenStartedAt = 0;
     }
-    el.classList.toggle('is-done', barStateCls === 'is-done');
-    el.classList.toggle('is-err', barStateCls === 'is-err');
-    el.innerHTML = rows.join('');
+    const nextHtml = rows.join('');
+    if (barStateCls !== lastLiveGenBarCls) {
+      lastLiveGenBarCls = barStateCls;
+      el.classList.toggle('is-done', barStateCls === 'is-done');
+      el.classList.toggle('is-err', barStateCls === 'is-err');
+    }
+    if (nextHtml !== lastLiveGenBarHtml) {
+      lastLiveGenBarHtml = nextHtml;
+      el.innerHTML = nextHtml;
+    }
   }
   function syncLiveGenTicker() {
     const hasRunning = Boolean(
@@ -11058,15 +11150,64 @@ function renderWebApp() {
     document.body.classList.toggle('hide-leave-hud', String(effective) === '2');
   }
 
+  let lastChatFastKey = '';
+  let chatTouchActive = false;
+  let chatScrollQuietUntil = 0;
+  let deferredChatRenderState = null;
+  let deferredChatRenderTimer = null;
+
+  function isUserActivelyScrollingChat() {
+    return Boolean(chatTouchActive || Date.now() < chatScrollQuietUntil);
+  }
+
+  function scheduleDeferredChatRender(st) {
+    deferredChatRenderState = st;
+    if (deferredChatRenderTimer) return;
+    const waitMs = Math.max(60, Math.min(400, chatScrollQuietUntil - Date.now() + 20));
+    deferredChatRenderTimer = setTimeout(() => {
+      deferredChatRenderTimer = null;
+      const nextSt = deferredChatRenderState;
+      if (!nextSt || currentTab !== 'chat') {
+        deferredChatRenderState = null;
+        return;
+      }
+      if (!isBookMode() && isUserActivelyScrollingChat() && !pendingScrollToLastUser) {
+        scheduleDeferredChatRender(nextSt);
+        return;
+      }
+      deferredChatRenderState = null;
+      syncChatRender(nextSt);
+    }, waitMs);
+  }
+
   function syncChatRender(st) {
     const snap = (st && st.snapshot) || {};
     const msgs = snap.messages || [];
+    const snapVer = (st && typeof st.snapshotVersion === 'number') ? st.snapshotVersion : null;
+    const fastKey = snapVer !== null
+      ? [snapVer, snap.charIndex, snap.chatIndex, snap.fmIndex, snap.firstMessageCount, msgs.length, uiPref.theme, uiPref.assetMode, uiPref.richHtml, localTranslations.size, shownTranslations.size].join('|')
+      : '';
+    if (lastChatRenderSig && fastKey && fastKey === lastChatFastKey) {
+      return;
+    }
     const msgDigest = hashStr(msgs.map((m) => m.index + ':' + (m.text || '') + ':' + (m.html || '') + ':' + (m.pluginFooterHtml || '') + ':' + (m.swipeCount || 1) + ':' + (m.swipeIndex || 0) + ':' + (m.images ? m.images.length : 0)).join('\\x01'));
     const sig = JSON.stringify([snap.charIndex, snap.chatIndex, snap.fmIndex, snap.firstMessageCount, snap.greetingControls || [], snap.backgroundHtml || '', hashStr(snap.botWidgetHtml || ''), hashStr(JSON.stringify(snap.assetMap || {})), msgs.length, msgDigest, uiPref.theme, uiPref.assetMode, uiPref.richHtml]);
     if (sig !== lastChatRenderSig) {
+      if (!isBookMode() && isUserActivelyScrollingChat() && !pendingScrollToLastUser) {
+        scheduleDeferredChatRender(st);
+        return;
+      }
+      if (deferredChatRenderTimer) {
+        clearTimeout(deferredChatRenderTimer);
+        deferredChatRenderTimer = null;
+      }
+      deferredChatRenderState = null;
       lastChatRenderSig = sig;
+      if (fastKey) lastChatFastKey = fastKey;
       try { renderChat(); }
       catch (err) { console.error('[RisuStand UI] chat render failed:', err); }
+    } else if (fastKey) {
+      lastChatFastKey = fastKey;
     }
   }
 
@@ -11081,6 +11222,17 @@ function renderWebApp() {
     if (!list.length) { host.innerHTML = ''; return; }
     const scopeSel = ':is(#tab-chat, #bookBotOverlay) .rs-bot-html';
     host.innerHTML = list.map((s) => '<style>' + scopeBotCss(sanitizeBotCss(s), scopeSel) + '</style>').join('');
+  }
+
+  let lastChatBotStyleSig = '';
+  function syncChatBotStyles(collectedStyles) {
+    const host = document.getElementById('chatBotStyleHost');
+    if (!host) return;
+    const combined = (collectedStyles && collectedStyles.size > 0) ? Array.from(collectedStyles.values()).join('\\n') : '';
+    const sig = combined ? hashStr(combined) : '';
+    if (sig === lastChatBotStyleSig) return;
+    lastChatBotStyleSig = sig;
+    host.innerHTML = combined ? ('<style>' + combined + '</style>') : '';
   }
 
   function applyState(st) {
@@ -11112,7 +11264,9 @@ function renderWebApp() {
     }
     syncPluginSurfaceStyles(snap.pluginSurfaceStyles || []);
     syncLeaveHudVisibility(snap);
-    document.getElementById('pcDot').className = 'dot' + (st.pcConnected ? ' on' : '');
+    const pcDotEl = document.getElementById('pcDot');
+    const nextDotCls = 'dot' + (st.pcConnected ? ' on' : '');
+    if (pcDotEl && pcDotEl.className !== nextDotCls) pcDotEl.className = nextDotCls;
     const hdrAvEl = document.getElementById('hdrAvatar');
     if (hdrAvEl) {
       const chars = (st.catalog && Array.isArray(st.catalog.characters)) ? st.catalog.characters : [];
@@ -11134,7 +11288,9 @@ function renderWebApp() {
         hdrAvEl.style.display = 'none';
       }
     }
-    document.getElementById('hdrChar').textContent = displayBotName(snap.charName || 'PC 연결 대기');
+    const hdrCharEl = document.getElementById('hdrChar');
+    const nextHdrChar = displayBotName(snap.charName || 'PC 연결 대기');
+    if (hdrCharEl && hdrCharEl.textContent !== nextHdrChar) hdrCharEl.textContent = nextHdrChar;
     const modeTag = snap.isPcActive ? 'PC 활성' : '원격 라우팅';
     const isBusy = Boolean(st.generating || st.directGenerating);
     if (isBusy) {
@@ -11155,9 +11311,15 @@ function renderWebApp() {
       lastActivityPayload.generation
     );
     const genTag = (isBusy && !hasRichLiveIndicator) ? ' · ✨ 생성 중...' : '';
-    document.getElementById('hdrSub').textContent = (uiPref.assetMode === 'hide' ? '대화' : (snap.chatName || '채팅방')) + ' · ' + modeTag + genTag;
+    const hdrSubEl = document.getElementById('hdrSub');
+    const nextHdrSub = (uiPref.assetMode === 'hide' ? '대화' : (snap.chatName || '채팅방')) + ' · ' + modeTag + genTag;
+    if (hdrSubEl && hdrSubEl.textContent !== nextHdrSub) hdrSubEl.textContent = nextHdrSub;
     document.querySelector('.tab-btn[data-tab="modules"]').classList.toggle('has-update', Boolean(st.updateAvailable));
-    if (st.pluginVersion) document.getElementById('updPlugin').textContent = 'v' + st.pluginVersion;
+    const updPluginEl = document.getElementById('updPlugin');
+    if (st.pluginVersion && updPluginEl) {
+      const nextUpdVer = 'v' + st.pluginVersion;
+      if (updPluginEl.textContent !== nextUpdVer) updPluginEl.textContent = nextUpdVer;
+    }
     if (st.lastDirectError && st.lastDirectError.at && st.lastDirectError.at > lastDirectErrAt) {
       lastDirectErrAt = st.lastDirectError.at;
       localRequestPending = false;
@@ -11178,7 +11340,7 @@ function renderWebApp() {
     }
     syncComposerBusy(Boolean(isBusy || localRequestPending));
 
-    try { syncBotBackground(snap.backgroundHtml || '', snap.assetMap || {}); }
+    try { syncBotBackground(snap.backgroundHtml || '', snap.assetMap || {}, st.snapshotVersion); }
     catch (err) { console.error('[RisuStand UI] background render failed:', err); }
 
     const msgs = snap.messages || [];
@@ -11396,7 +11558,7 @@ function renderWebApp() {
     };
   }
 
-  function renderBookContent(msgs, snap) {
+  function renderBookContent(msgs, snap, collectedStyles = null) {
     if (!msgs || !msgs.length) return '<div style="color:var(--sub); font-size:13px; text-align:center; margin-top:30px;">대화가 비어 있습니다.</div>';
     const lastIdx = Number(snap.totalMessages || 0) - 1;
     const fallbackTurns = computeUATurnStats(msgs);
@@ -11411,7 +11573,7 @@ function renderWebApp() {
       const useRich = uiPref.richHtml && m.html;
       const bodyHtml = (showTr && trText)
         ? esc(trText)
-        : (useRich ? '<div class="rs-bot-html">' + renderBotRichHtml(m.html, snap.assetMap) + '</div>' : renderInlineBody(m.text, m.images));
+        : (useRich ? '<div class="rs-bot-html">' + renderBotRichHtml(m.html, snap.assetMap, collectedStyles) + '</div>' : renderInlineBody(m.text, m.images));
       const isLatestChar = m.index >= 0 && !isUser && (m.index === lastIdx || (lastIdx < 0 && mi === msgs.length - 1));
       const turnTagLabel = isUser
         ? ('나' + (turnNum > 0 ? ' · Turn ' + turnNum : ''))
@@ -11556,6 +11718,9 @@ function renderWebApp() {
     const ignoreSel = 'button, a, summary, input, select, textarea, label, [risu-trigger], [risu-btn], [data-am-proxy], .am-image, .x-risu-am-image, .am-generated-image, .x-risu-am-generated-image, .am-illustration-projection, .x-risu-am-illustration-projection, .rs-am-footer-host, .rs-plugin-bubble-bar, .msg-actions, .leave-hud-card, .leave-thought-box, .hy-scene, .hy-ui, .hy-sb';
     const interactiveSel = 'button, input, select, textarea, [risu-trigger], [risu-btn]';
 
+    const toMarkImg = [];
+    const toMarkBox = [];
+    const toMarkBg = [];
     const evaluateImg = (imgEl) => {
       if (!imgEl || !imgEl.isConnected || imgEl.closest(ignoreSel)) return;
       const botRoot = imgEl.closest('.rs-bot-html');
@@ -11600,16 +11765,22 @@ function renderWebApp() {
       const checkRect = clipBox ? clipRect : imgRect;
       if (Math.max(checkRect.width, checkRect.height) < 88) return;
       if (imgEl.complete && Math.min(checkRect.width, checkRect.height) < 40 && !clipBox) return;
-      imgEl.setAttribute('data-rs-asset-fit-img', '1');
-      if (clipBox) clipBox.setAttribute('data-rs-asset-fit-box', '1');
+      return { imgEl, clipBox };
+    };
+
+    const applyImgMark = (m) => {
+      if (!m) return;
+      m.imgEl.setAttribute('data-rs-asset-fit-img', '1');
+      if (m.clipBox) m.clipBox.setAttribute('data-rs-asset-fit-box', '1');
     };
 
     rootEl.querySelectorAll('.rs-bot-html img').forEach((img) => {
       if (img.closest(ignoreSel)) return;
-      evaluateImg(img);
+      const mark = evaluateImg(img);
+      if (mark) toMarkImg.push(mark);
       if (!img.complete) {
         img.addEventListener('load', () => {
-          evaluateImg(img);
+          applyImgMark(evaluateImg(img));
           if (isBookMode() && typeof scheduleBookRelayout === 'function') scheduleBookRelayout();
         }, { once: true });
       }
@@ -11626,7 +11797,7 @@ function renderWebApp() {
       const r = el.getBoundingClientRect();
       if (r.width < 88 || r.height < 44) return;
       if ((cs && cs.backgroundSize === 'cover') || el.classList.contains('image-container') || el.getAttribute('data-rs-bg-img') === '1') {
-        el.setAttribute('data-rs-asset-fit-bg', '1');
+        toMarkBg.push(el);
         ensureBotAssetRatio(bgUrl, (ratio) => {
           if (ratio && ratio.w > 0 && ratio.h > 0 && el.isConnected && uiPref.assetFit !== 'original') {
             el.style.setProperty('--rs-fit-ar', ratio.w + ' / ' + ratio.h);
@@ -11635,6 +11806,13 @@ function renderWebApp() {
         });
       }
     });
+
+    for (const m of toMarkImg) {
+      m.imgEl.setAttribute('data-rs-asset-fit-img', '1');
+      if (m.clipBox) toMarkBox.push(m.clipBox);
+    }
+    for (const boxEl of toMarkBox) boxEl.setAttribute('data-rs-asset-fit-box', '1');
+    for (const el of toMarkBg) el.setAttribute('data-rs-asset-fit-bg', '1');
   }
 
   function findExpandableBotAsset(target, rootEl) {
@@ -11830,6 +12008,9 @@ function renderWebApp() {
   const scrollImgPreviewState = { el: null, info: null, hoverTimer: null, closeTimer: null };
 
   function closeScrollImgPreview(immediate = false) {
+    if (!scrollImgPreviewState.el && !scrollImgPreviewState.hoverTimer && !scrollImgPreviewState.closeTimer) {
+      return;
+    }
     if (scrollImgPreviewState.hoverTimer) {
       clearTimeout(scrollImgPreviewState.hoverTimer);
       scrollImgPreviewState.hoverTimer = null;
@@ -12612,21 +12793,25 @@ function renderWebApp() {
     const checkedBotIds = captureCheckedBotIds();
 
     if (typeof snap.charIndex !== 'number' || snap.charIndex < 0) {
+      syncChatBotStyles(null);
       box.innerHTML = '<div class="empty-hint"><span class="big">🏠</span>열려 있는 채팅방이 없습니다.<br>홈에서 봇과 채팅방을 골라 주세요.<div style="margin-top:14px;"><button type="button" class="btn" onclick="switchTab(&#39;home&#39;)">🏠 홈으로 가기</button></div></div>';
       return;
     }
 
+    const collectedBotStyles = new Map();
     if (isBookMode()) {
       const singleInit = window.innerWidth < 700;
       lastBookLayoutSig = '';
       cachedBookFrameRect = null;
+      const bookInnerHtml = renderBookContent(msgs, snap, collectedBotStyles);
+      syncChatBotStyles(collectedBotStyles);
       box.innerHTML =
         '<div class="book-shell">' +
           '<div class="book-frame' + (singleInit ? ' single-page' : '') + '" id="bookFrame">' +
             '<div class="book-tap-zone book-tap-left" id="bookTapPrev" aria-label="이전 페이지"></div>' +
             '<div class="book-tap-zone book-tap-right" id="bookTapNext" aria-label="다음 페이지"></div>' +
             '<div class="book-viewport" id="bookViewport">' +
-              '<div class="book-columns" id="bookColumns">' + renderBookContent(msgs, snap) + '</div>' +
+              '<div class="book-columns" id="bookColumns">' + bookInnerHtml + '</div>' +
             '</div>' +
             '<div class="book-img-preview" id="bookImgPreview"></div>' +
             '<div class="epub-flip-leaf" id="flipLeaf"></div>' +
@@ -12799,15 +12984,18 @@ function renderWebApp() {
         else if (relX >= rect.width - zoneW) flipBook(1);
       });
       let sx = 0, sy = 0;
-      frame.ontouchstart = (e) => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; };
-      frame.ontouchend = (e) => {
+      frame.addEventListener('touchstart', (e) => {
+        if (e.touches && e.touches[0]) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }
+      }, { passive: true });
+      frame.addEventListener('touchend', (e) => {
+        if (!e.changedTouches || !e.changedTouches[0]) return;
         const dx = e.changedTouches[0].clientX - sx;
         const dy = e.changedTouches[0].clientY - sy;
         if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.3) {
           if (dx < 0) flipBook(1);
           else flipBook(-1);
         }
-      };
+      }, { passive: true });
       vp.onwheel = (e) => {
         const ax = Math.abs(e.deltaX || 0);
         const ay = Math.abs(e.deltaY || 0);
@@ -12822,7 +13010,7 @@ function renderWebApp() {
         if (bookWheelTimer) clearTimeout(bookWheelTimer);
         bookWheelTimer = setTimeout(() => { bookWheelTimer = null; bookWheelLock = false; }, 180);
       };
-      vp.onscroll = () => {
+      vp.addEventListener('scroll', () => {
         if (bookScrollGuardLock || bookSpreadIdx < 0) return;
         const maxScroll = Math.max(0, (vp.scrollWidth || 0) - (vp.clientWidth || 0));
         const expected = Math.min(maxScroll, getBookSpreadScrollLeft(bookSpreadIdx));
@@ -12835,7 +13023,7 @@ function renderWebApp() {
           const exp2 = Math.min(max2, getBookSpreadScrollLeft(bookSpreadIdx));
           if (Math.abs(vp.scrollLeft - exp2) > 2) setBookViewportScrollLeft(vp, exp2);
         }, 40);
-      };
+      }, { passive: true });
       frame.querySelectorAll('img').forEach((img) => {
         if (!img.complete) {
           img.addEventListener('load', scheduleBookRelayout, { once: true });
@@ -12895,7 +13083,7 @@ function renderWebApp() {
         const showTr = shownTranslations.has(key) || (autoTr && !isUser && trText);
         const useRich = uiPref.richHtml && m.html;
         const bodyHtml = useRich
-          ? '<div class="rs-bot-html">' + renderBotRichHtml(m.html, snap.assetMap) + '</div>'
+          ? '<div class="rs-bot-html">' + renderBotRichHtml(m.html, snap.assetMap, collectedBotStyles) + '</div>'
           : renderInlineBody(m.text, m.images);
         const isLatestChar = m.index >= 0 && !isUser && (m.index === lastIdx || (lastIdx < 0 && mi === msgs.length - 1));
         const roleLabel = isUser
@@ -12910,6 +13098,7 @@ function renderWebApp() {
         if (autoTr && !isUser && m.text && !localTranslations.has(key)) autoFetchTranslation(key, m.text);
       }
     }
+    syncChatBotStyles(collectedBotStyles);
     box.innerHTML = html;
     hoistBotFixedWidgets(box);
     applyCompactBotAssetFit(box);
@@ -13356,7 +13545,22 @@ function renderWebApp() {
       }
     });
     if (tabChatEl) {
-      tabChatEl.addEventListener('scroll', () => closeScrollImgPreview(true));
+      tabChatEl.addEventListener('touchstart', () => {
+        chatTouchActive = true;
+        chatScrollQuietUntil = Date.now() + 300;
+      }, { passive: true });
+      const endChatTouch = () => {
+        chatTouchActive = false;
+        chatScrollQuietUntil = Date.now() + 220;
+      };
+      tabChatEl.addEventListener('touchend', endChatTouch, { passive: true });
+      tabChatEl.addEventListener('touchcancel', endChatTouch, { passive: true });
+      tabChatEl.addEventListener('scroll', () => {
+        chatScrollQuietUntil = Date.now() + 180;
+        if (scrollImgPreviewState.el || scrollImgPreviewState.hoverTimer || scrollImgPreviewState.closeTimer) {
+          closeScrollImgPreview(true);
+        }
+      }, { passive: true });
       if (window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
         tabChatEl.addEventListener('mouseover', (e) => {
           if (isBookMode()) return;
@@ -19368,6 +19572,7 @@ function renderWebApp() {
     const el = document.getElementById('rsMiniBar');
     if (!el) return;
     if (!uiPref.zenMode) {
+      if (!force && lastRsMiniBarSig === 'off') return;
       clearRsMiniBarTimer();
       el.style.display = 'none';
       lastRsMiniBarSig = 'off';
@@ -19389,11 +19594,10 @@ function renderWebApp() {
     const shortIc = brand.split(' ')[0] || '✦';
     const rwCount = (latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.rootWidgets)) ? latestPluginFloatingUi.rootWidgets.length : 0;
     const sig = JSON.stringify([rsMiniBarMinimized, uiPref.theme, uiPref.assetMode, uiPref.zenMode, rwCount]);
-    el.style.display = 'inline-flex';
     if (!force && sig === lastRsMiniBarSig) {
-      applyRsMiniBarPos(el);
       return;
     }
+    el.style.display = 'inline-flex';
     lastRsMiniBarSig = sig;
     if (rsMiniBarMinimized) {
       el.className = 'minimized';
@@ -19444,7 +19648,7 @@ function renderWebApp() {
       el.style.left = Math.max(8, Math.min(vw - el.offsetWidth - 8, rsMiniBarDrag.origLeft + dx)) + 'px';
       el.style.top = Math.max(8, Math.min(vh - el.offsetHeight - 8, rsMiniBarDrag.origTop + dy)) + 'px';
       el.style.transform = 'none';
-    });
+    }, { passive: true });
     const endDrag = (e) => {
       if (!rsMiniBarDrag || e.pointerId !== rsMiniBarDrag.pid) return;
       if (rsMiniBarDrag.moved) {
@@ -19455,8 +19659,8 @@ function renderWebApp() {
       }
       rsMiniBarDrag = null;
     };
-    window.addEventListener('pointerup', endDrag);
-    window.addEventListener('pointercancel', endDrag);
+    window.addEventListener('pointerup', endDrag, { passive: true });
+    window.addEventListener('pointercancel', endDrag, { passive: true });
     el.addEventListener('click', (e) => {
       if (Date.now() < suppressTapUntil) { e.preventDefault(); e.stopPropagation(); return; }
       if (rsMiniBarMinimized) {
@@ -19646,7 +19850,10 @@ function renderWebApp() {
     const pinnedEl = document.getElementById('chatPinnedPluginCtrl');
     const oldInline = document.getElementById('chatEndPluginCtrl');
     if (!canShow || !widgets.length) {
-      if (pinnedEl) { pinnedEl.style.display = 'none'; pinnedEl.innerHTML = ''; }
+      if (pinnedEl && (pinnedEl.style.display !== 'none' || pinnedEl.innerHTML !== '')) {
+        pinnedEl.style.display = 'none';
+        pinnedEl.innerHTML = '';
+      }
       if (oldInline) oldInline.remove();
       lastChatFloatingSig = '';
       return;
@@ -19657,15 +19864,12 @@ function renderWebApp() {
     const ox = Math.max(-240, Math.min(240, Number(uiPref.floatingOffsetX) || 0));
     const oy = Math.max(-240, Math.min(240, Number(uiPref.floatingOffsetY) || 0));
     const tf = (ox || oy) ? ('translate(' + ox + 'px, ' + oy + 'px)') : '';
-    const innerHtml = widgets.map((w, idx) => (
-      '<div class="rs-chat-float-row">' +
-        buildPluginRootStageHtml(w, snap) +
-        (idx === 0 ? '<button type="button" class="pill rs-chat-float-cfg-btn" data-chat-float-cfg="1" title="플로팅 컨트롤 노출 · 위치 설정">🎛️</button>' : '') +
-      '</div>'
-    )).join('');
 
     if (place === 'chat-end') {
-      if (pinnedEl) { pinnedEl.style.display = 'none'; pinnedEl.innerHTML = ''; }
+      if (pinnedEl && (pinnedEl.style.display !== 'none' || pinnedEl.innerHTML !== '')) {
+        pinnedEl.style.display = 'none';
+        pinnedEl.innerHTML = '';
+      }
       const hostEl = isBookMode() ? document.getElementById('bookColumns') : document.getElementById('tab-chat');
       if (!hostEl) return;
       const sig = JSON.stringify([latestPluginFloatingUi.rev || '', widgets.length, uiPref.assetMode, place, align, ox, oy, isBookMode() ? 1 : 0]);
@@ -19673,6 +19877,12 @@ function renderWebApp() {
         return;
       }
       lastChatFloatingSig = sig;
+      const innerHtml = widgets.map((w, idx) => (
+        '<div class="rs-chat-float-row">' +
+          buildPluginRootStageHtml(w, snap) +
+          (idx === 0 ? '<button type="button" class="pill rs-chat-float-cfg-btn" data-chat-float-cfg="1" title="플로팅 컨트롤 노출 · 위치 설정">🎛️</button>' : '') +
+        '</div>'
+      )).join('');
       const el = oldInline || document.createElement('div');
       el.id = 'chatEndPluginCtrl';
       el.className = 'rs-chat-end-float align-' + align;
@@ -19692,6 +19902,12 @@ function renderWebApp() {
     const sig = JSON.stringify([latestPluginFloatingUi.rev || '', widgets.length, uiPref.assetMode, place, align, ox, oy]);
     if (!force && sig === lastChatFloatingSig && pinnedEl.style.display === 'flex') return;
     lastChatFloatingSig = sig;
+    const innerHtml = widgets.map((w, idx) => (
+      '<div class="rs-chat-float-row">' +
+        buildPluginRootStageHtml(w, snap) +
+        (idx === 0 ? '<button type="button" class="pill rs-chat-float-cfg-btn" data-chat-float-cfg="1" title="플로팅 컨트롤 노출 · 위치 설정">🎛️</button>' : '') +
+      '</div>'
+    )).join('');
     pinnedEl.className = 'rs-chat-pinned-float place-' + place;
     pinnedEl.style.transform = tf;
     pinnedEl.innerHTML = innerHtml;
@@ -20812,6 +21028,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
         hostRpc,
         getFallbackSnapshot: () => state.baseSnapshot || state.snapshot,
         runLLM: (req, pluginName, customProviders) => runUnifiedBackendLLM(req, `plugin:${pluginName}`, customProviders),
+        evalCbs: (src, ctx) => evalPresetCbs(String(src ?? ''), ctx),
         onActivity: (info) => recordActivity(info),
         onSurfaceMutated: () => scheduleSurfaceSnapshotRefresh(60),
         onDbMutated: ({ charIndex, chatIndex, charObj, chatObj } = {}) => {
@@ -23543,9 +23760,12 @@ module.exports = {
     detectLeaveModelAdapterCode,
     reconcileLeaveHayakuFooterContract,
     stripReasoningTagsFromHistory,
+    stripAuxBlocksForLoreScan,
+    stripAuxBlocksFromProse,
     dedupeTrailingStatusLines,
     extractTerminalSceneTail,
     auditDraftWithDeterministicGuards,
+    buildTwoPassDraftMessages,
     buildDirectPromptMessages,
     loadBundledLeavePreset,
     syncBundledLeavePresetToggles,

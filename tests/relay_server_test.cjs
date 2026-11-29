@@ -288,10 +288,11 @@ test('bundled Leave preset & AI provider model loader APIs (including 22 Ollama 
         assert.notEqual(dl.buf[0], 0x7b, 'Downloaded preset must be binary .risup, not raw JSON');
         const decodedPreset = relay.decodeRisupPreset(dl.buf);
         assert.equal(decodedPreset.name, 'Leave — Wandering Librarian Engine r1.1');
-        assert.equal(decodedPreset.promptTemplate.length, 21);
+        assert.equal(decodedPreset.promptTemplate.length, 22);
         assert.ok(decodedPreset.promptTemplate[8].text.includes('BIANCA WRITING DISCIPLINE — PROSE CRAFT, EDITORIAL CHECKS & MATURE REGISTER ONLY'));
         assert.ok(decodedPreset.promptTemplate[8].text.includes('BIANCA WORKSPACE PERSONA — this module governs prose voice'));
-        assert.ok(decodedPreset.promptTemplate[20].text.includes('STEP 3 — CHARACTER-CARD STATUS LINE'));
+        assert.ok(decodedPreset.promptTemplate[16].name.includes('ARAYA 장기기억 슬롯'));
+        assert.ok(decodedPreset.promptTemplate[21].text.includes('STEP 3 — CHARACTER-CARD STATUS LINE'));
 
         const guide = await requestHttp(port, { path: '/api/presets/leave/guide', headers: authHdr });
         assert.equal(guide.status, 200);
@@ -1099,7 +1100,7 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     assert.equal(nested, 'Hello Bob & Alice! ANY_OK NSFW_ON');
 
     const leave = relay.loadBundledLeavePreset();
-    assert.ok(leave && leave.promptTemplate.length === 21);
+    assert.ok(leave && leave.promptTemplate.length === 22);
 
     const baseSnap = {
         charName: 'Cheongwon High School',
@@ -4390,4 +4391,234 @@ test('extractTerminalSceneTail strips single-comment HAYAKU & CG status blocks, 
         await new Promise((r) => srv.close(r));
         await new Promise((r) => mockLlm.close(r));
     }
+});
+
+test('ARAYA relay integration: packet stripping, footer dedup, two-pass, cache guard, and Leave backend=3 slot/OOC', async () => {
+    // 1) stripAuxBlocksForLoreScan & stripAuxBlocksFromProse strip plain and fenced ARAYA packets
+    const rawTurn = [
+        '차가운 밤바람이 창문을 스쳤다.',
+        '<statusdata>',
+        '• 장면: 밤 | 서고 | 유저, 아린',
+        '</statusdata>',
+        '<!-- ARAYA_PKT',
+        'S: 유저와 아린이 금서고에서 단서를 찾았다.',
+        'LOC: 금서고 | TIME: 밤 | CAST: 유저, 아린',
+        '-->',
+    ].join('\n');
+    const fencedTurn = '본문 문장.\n```html\n<!-- ARAYA_PKT\nS: 요약\n-->\n```';
+    assert.equal(relay.stripAuxBlocksForLoreScan(rawTurn).trim(), '차가운 밤바람이 창문을 스쳤다.');
+    assert.equal(relay.stripAuxBlocksForLoreScan(fencedTurn).trim(), '본문 문장.');
+    assert.equal(relay.stripAuxBlocksFromProse(rawTurn), '차가운 밤바람이 창문을 스쳤다.');
+    assert.equal(relay.stripAuxBlocksFromProse(fencedTurn), '본문 문장.');
+
+    // 2) dedupeTrailingStatusLines preserves trailing ARAYA packet at the very bottom
+    const withDupStatusAndAraya = [
+        '대사 한 줄.',
+        '<statusdata>',
+        '장면: 도서관',
+        '</statusdata>',
+        '[☀️][12°C][2026.11.29][PM 09:00][도서관][탐색]',
+        '[☀️][12°C][2026.11.29][PM 09:00][도서관][탐색]',
+        '<!-- ARAYA_PKT',
+        'S: 단서를 찾았다.',
+        'LOC: 도서관 | TIME: PM 09:00 | CAST: 유저',
+        '-->',
+    ].join('\n');
+    const deduped = relay.dedupeTrailingStatusLines(withDupStatusAndAraya);
+    assert.equal(deduped.match(/\[☀️\]\[12°C\]/g).length, 1, 'duplicate card status lines must collapse to 1');
+    assert.match(deduped, /\[☀️\]\[12°C\][\s\S]*<!-- ARAYA_PKT[\s\S]*-->$/, 'ARAYA_PKT must stay at the very bottom after status line');
+
+    // 3) buildTwoPassDraftMessages strips [ARAYA_PACKET_GUIDE] while preserving <ARAYA_MEMORY>
+    const builtWithCombinedAraya = [
+        { role: 'system', content: 'STATIC_SYS_RULE' },
+        {
+            role: 'system',
+            content: '<ARAYA_MEMORY>\n[ACTIVE SCENE]\nS: 중요한 약속\n</ARAYA_MEMORY>\n\n[ARAYA_PACKET_GUIDE]\n<!-- ARAYA_PKT\nS: summary\n-->\n[/ARAYA_PACKET_GUIDE]',
+        },
+        { role: 'user', content: '다음 행동을 취한다.' },
+    ];
+    const pass1Msgs = relay.buildTwoPassDraftMessages({
+        builtMessages: builtWithCombinedAraya,
+        historyMessages: [{ role: 'assistant', raw: '직전 응답\n<!-- ARAYA_PKT\nS: 직전\n-->' }],
+        terminalTail: '직전 응답',
+        userText: '다음 행동을 취한다.',
+        charName: 'Arin',
+        personaName: '유저',
+    });
+    const pass1Sys = pass1Msgs[0].content;
+    assert.ok(pass1Sys.includes('<ARAYA_MEMORY>') && pass1Sys.includes('중요한 약속'), 'Pass 1 must keep <ARAYA_MEMORY>');
+    assert.ok(!pass1Sys.includes('[ARAYA_PACKET_GUIDE]') && !pass1Sys.includes('ARAYA_PKT'), 'Pass 1 must strip [ARAYA_PACKET_GUIDE]');
+
+    // 4) Cache Guard detectAuxiliaryOrSubRequest classifies ARAYA LLM requests cleanly
+    const arayaTurnReq = relay.detectAuxiliaryOrSubRequest({
+        source: 'proxy',
+        endpoint: '/v1/chat/completions',
+        ok: true,
+        status: 200,
+        segments: [
+            { kind: 'system', text: 'You are a precise narrative memory archivist.\nExtract ONLY facts directly grounded in the provided turn.' },
+            { kind: 'chat', text: '[PREVIOUS SCENE ANCHOR]\n...\n[USER INPUT]\n안녕\n[ASSISTANT RESPONSE]\n안녕' },
+        ],
+    });
+    assert.equal(arayaTurnReq.eligible, false);
+    assert.equal(arayaTurnReq.excludedReason, 'araya');
+
+    const arayaEpReq = relay.detectAuxiliaryOrSubRequest({
+        source: 'proxy',
+        endpoint: '/v1/chat/completions',
+        ok: true,
+        status: 200,
+        segments: [
+            { kind: 'system', text: 'You are a macro narrative archivist consolidating a multi-turn episode into ONE concise episode memory.' },
+            { kind: 'chat', text: '[TURN SPAN: T1~T8]\n[EPISODE LOG]\n[T1] S: 시작' },
+        ],
+    });
+    assert.equal(arayaEpReq.eligible, false);
+    assert.equal(arayaEpReq.excludedReason, 'araya');
+
+    // 5) Leave preset memory_backend=3 places [ARAYA.memory] after cachePoint & switches guides/OOC
+    const leavePreset = relay.loadBundledLeavePreset();
+    const baseSnap = {
+        charName: 'Arin',
+        charContext: { name: 'Arin', personaName: '유저', desc: 'Library setting.' },
+    };
+    const defaultMsgs = relay.buildDirectPromptMessages({
+        preset: leavePreset,
+        snap: baseSnap,
+        historyMessages: [{ role: 'user', raw: '과거 대화' }, { role: 'assistant', raw: '과거 응답' }],
+        userText: '현재 입력',
+        remoteToggleValues: { toggle_memory_backend: '0' },
+    });
+    assert.ok(defaultMsgs.some((m) => m.content.includes('LIBRA · HAYAKU · FLASHBACK GUIDE')), 'backend=0 emits LIB guide');
+    assert.ok(!defaultMsgs.some((m) => m.content.includes('[ARAYA.memory]')), 'backend=0 suppresses [ARAYA.memory]');
+
+    const arayaMsgs = relay.buildDirectPromptMessages({
+        preset: leavePreset,
+        snap: baseSnap,
+        historyMessages: [{ role: 'user', raw: '과거 대화' }, { role: 'assistant', raw: '과거 응답' }],
+        userText: '현재 입력',
+        remoteToggleValues: { toggle_memory_backend: '3' },
+    });
+    const cachePointIdx = arayaMsgs.findIndex((m) => m._cachePoint === true);
+    const secondCacheIdx = arayaMsgs.map((m, idx) => (m._cachePoint ? idx : -1)).filter((i) => i >= 0).pop();
+    const arayaSlotIdx = arayaMsgs.findIndex((m) => m.content.includes('[ARAYA.memory]'));
+    const lastUserIdx = arayaMsgs.length - 2; // last user before postEverything/commitment lock
+    assert.ok(cachePointIdx >= 0 && arayaSlotIdx > secondCacheIdx, '[ARAYA.memory] must sit after the prompt cache boundary');
+    assert.ok(arayaSlotIdx < lastUserIdx, '[ARAYA.memory] must appear before latest user turn');
+    const arayaSysJoined = arayaMsgs.map((m) => m.content).join('\n');
+    assert.ok(arayaSysJoined.includes('ARAYA STANDALONE MEMORY GUIDE'), 'backend=3 emits ARAYA guide');
+    assert.ok(arayaSysJoined.includes('ARAYA MEMORY PACKET CONTRACT'), 'backend=3 emits ARAYA packet contract');
+    assert.ok(!arayaSysJoined.includes('LIBRA · HAYAKU · FLASHBACK GUIDE'), 'backend=3 omits LIB guide');
+
+    const arayaOocMsgs = relay.buildDirectPromptMessages({
+        preset: leavePreset,
+        snap: baseSnap,
+        historyMessages: [],
+        userText: '@아라야 지난 에피소드 확인',
+        remoteToggleValues: { toggle_memory_backend: '3', toggle_ooc_mode: '1' },
+    });
+    const oocJoined = arayaOocMsgs.map((m) => m.content).join('\n');
+    assert.ok(oocJoined.includes('[LIBRARIAN_OOC_MODE:ACTIVE]'));
+    assert.ok(oocJoined.includes('<ARAYA_MEMORY>') && oocJoined.includes('@아라야'));
+
+    // 6) Rendered relay UI HTML inline script compiles cleanly with zero SyntaxError
+    const uiSrv = relay.createRelayServer({
+        config: {
+            token: 'tok-html-check',
+            activeProfileId: '',
+            profiles: [],
+        },
+    });
+    await new Promise((r) => uiSrv.listen(0, '127.0.0.1', r));
+    try {
+        const htmlRes = await requestHttp(uiSrv.address().port, { path: '/' });
+        assert.equal(htmlRes.status, 200);
+        const scripts = [...htmlRes.body.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]).filter((s) => s.trim());
+        assert.ok(scripts.length >= 1);
+        for (const sc of scripts) {
+            new Function(sc);
+        }
+
+        // 7) Mobile touch-scroll & iOS Safari compositing optimizations
+        assert.ok(!htmlRes.body.includes('background-attachment: fixed'), 'background-attachment: fixed must be removed');
+        assert.ok(!htmlRes.body.includes('content-visibility: auto'), 'content-visibility: auto must not be applied to variable-height chat turns on mobile Safari');
+        assert.ok(htmlRes.body.includes('body:not(.book-mode) #tab-chat { touch-action: pan-y; overflow-x: hidden; }'));
+        assert.ok(htmlRes.body.includes('@media (pointer: coarse), (max-width: 900px)'));
+        assert.ok(htmlRes.body.includes('#botMenuFab') && htmlRes.body.includes('#rsMiniBar') && htmlRes.body.includes('#ttsPlayerBar') && htmlRes.body.includes('.rs-bot-html *'));
+        assert.ok(htmlRes.body.includes('backdrop-filter: none !important;'));
+        assert.ok(htmlRes.body.includes('#tab-chat > .msg-wrap:not(:last-child) .rs-bot-html *'));
+        assert.ok(htmlRes.body.includes('id="chatBotStyleHost"') && htmlRes.body.includes('function syncChatBotStyles'));
+        assert.ok(htmlRes.body.includes('lastLiveGenBarHtml') && htmlRes.body.includes('lastChatFastKey') && htmlRes.body.includes('isUserActivelyScrollingChat'));
+        assert.ok(htmlRes.body.includes("frame.addEventListener('touchstart'") && htmlRes.body.includes("vp.addEventListener('scroll'"));
+        assert.ok(htmlRes.body.includes("tabChatEl.addEventListener('touchstart'") && htmlRes.body.includes("window.addEventListener('pointermove'"));
+    } finally {
+        await new Promise((r) => uiSrv.close(r));
+    }
+});
+
+test('buildDirectPromptMessages resolves module_assetlist/assetlist and intimateAssetMode checks <img src=...>', async () => {
+    const msgs = relay.buildDirectPromptMessages({
+        preset: {
+            id: 'test-preset',
+            promptTemplate: [
+                { type: 'lorebook', role: 'system' },
+                { type: 'chat', rangeStart: 0, rangeEnd: 'end' },
+            ],
+        },
+        snap: {
+            charName: 'Cheongwon High School',
+            charContext: {
+                name: 'Cheongwon High School',
+                personaName: '푸딩',
+                charAssetNames: ['char_bg.png'],
+                moduleAssetMap: {
+                    CWHA: ['sieun_uniform_neutral.png', 'sieun_nude_doggysex.png'],
+                    cwha: ['sieun_uniform_neutral.png', 'sieun_nude_doggysex.png'],
+                },
+                loreEntries: [
+                    {
+                        uid: 'module:cwha-assets',
+                        source: 'module',
+                        sourceName: 'CWHA',
+                        comment: '에셋 목록',
+                        key: '',
+                        alwaysActive: true,
+                        insertorder: 100,
+                        content: 'MOD={{module_assetlist::CWHA}} CHAR={{assetlist}} ALL={{module_assetlist}}',
+                    },
+                ],
+            },
+        },
+        enabledModuleLoreUids: ['module:cwha-assets'],
+        userText: '계속한다.',
+    });
+    const sysJoined = msgs.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+    assert.ok(sysJoined.includes('MOD=["sieun_uniform_neutral.png","sieun_nude_doggysex.png"]'));
+    assert.ok(sysJoined.includes('CHAR=["char_bg.png"]'));
+    assert.ok(sysJoined.includes('ALL=["sieun_uniform_neutral.png","sieun_nude_doggysex.png"]'));
+
+    const sexProse = '허리를 잡고 뒤로 삽입했다. 질내로 밀려들며 마찰이 이어졌다.';
+    const unquotedSfw = relay.auditDraftWithDeterministicGuards(
+        `${sexProse}\n<img src=sieun_uniform_frustrated>`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+    );
+    assert.ok(unquotedSfw.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'));
+
+    const quotedSfw = relay.auditDraftWithDeterministicGuards(
+        `${sexProse}\n<img src="sieun_uniform_tired">`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+    );
+    assert.ok(quotedSfw.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'));
+
+    const nsfwSrc = relay.auditDraftWithDeterministicGuards(
+        `${sexProse}\n<img src=sieun_nude_doggysex>`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+    );
+    assert.ok(!nsfwSrc.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'));
+
+    const urlImg = relay.auditDraftWithDeterministicGuards(
+        `${sexProse}\n<img src="https://example.com/pic.png">`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+    );
+    assert.ok(!urlImg.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'));
 });

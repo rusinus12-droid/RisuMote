@@ -3363,3 +3363,205 @@ document.body.appendChild(modal);
         await adapter.dispose();
     }
 });
+
+test('Plugin adapter parseRisuChat, CBS-safe editprocess, and real ARAYA v0.3.0 VM lifecycle work end-to-end', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-araya-vm-'));
+    const mkLong = (tag, chars) => `${tag}: ` + '서사 기록 문장입니다. '.repeat(Math.ceil(chars / 12)).slice(0, chars);
+    const chatState = {
+        id: 'chat-araya-1',
+        name: 'ARAYA Test Chat',
+        scriptstate: {},
+        message: [
+            { chatId: 'm0', role: 'user', data: mkLong('U0', 6000) },
+            { chatId: 'm1', role: 'char', data: mkLong('A0', 6000) + '\n<!-- ARAYA_PKT\nS: 0번째 턴 요약.\nLOC: 도서관 | TIME: 오후 | CAST: 유저, 아린\nN: 서고 | 금서 열쇠를 받았다\n-->' },
+            { chatId: 'm2', role: 'user', data: mkLong('U1', 6000) },
+            { chatId: 'm3', role: 'char', data: mkLong('A1', 6000) + '\n<!-- ARAYA_PKT\nS: 1번째 턴 요약.\nLOC: 서고 | TIME: 저녁 | CAST: 유저, 아린\nE: 아린 | 경계심이 누그러짐\n-->' },
+            { chatId: 'm4', role: 'user', data: '아까 서고에서 받은 금서 열쇠는 어디에 두었지?' },
+        ],
+    };
+    const charObj = {
+        chaId: 'char-araya-arin',
+        name: 'Arin',
+        chats: [chatState],
+    };
+    const storageMem = new Map();
+    const localStorageMem = new Map();
+    const makeRpcStorage = (m, prefix) => ({
+        [`${prefix}.getItem`]: ([k]) => (m.has(k) ? m.get(k) : null),
+        [`${prefix}.getMany`]: ([ks]) => {
+            const out = {};
+            for (const k of ks || []) if (m.has(k)) out[k] = m.get(k);
+            return out;
+        },
+        [`${prefix}.setItem`]: ([k, v]) => { m.set(k, v); return true; },
+        [`${prefix}.removeItem`]: ([k]) => { m.delete(k); return true; },
+        [`${prefix}.keys`]: () => [...m.keys()],
+        [`${prefix}.key`]: ([i]) => ([...m.keys()][Number(i)] ?? null),
+        [`${prefix}.length`]: () => m.size,
+        [`${prefix}.clear`]: () => { m.clear(); return true; },
+    });
+    const rpcHandlers = {
+        ...makeRpcStorage(storageMem, 'pluginStorage'),
+        ...makeRpcStorage(localStorageMem, 'localPluginStorage'),
+        ...makeRpcStorage(new Map(), 'safeLocalStorage'),
+        'db.getCurrentIndices': () => ({ charIndex: 0, chatIndex: 0, viewCharIndex: 0, viewChatIndex: 0 }),
+        'db.getCharacter': () => JSON.parse(JSON.stringify(charObj)),
+        'db.getChat': () => JSON.parse(JSON.stringify(chatState)),
+        'db.setChat': ([_ci, _chi, next]) => {
+            Object.assign(chatState, JSON.parse(JSON.stringify(next)));
+            charObj.chats[0] = chatState;
+            return true;
+        },
+        'db.getDatabase': () => ({
+            characters: [JSON.parse(JSON.stringify(charObj))],
+            modules: [],
+            enabledModules: [],
+            plugins: [],
+        }),
+    };
+    const mockRpc = {
+        isConnected: () => true,
+        invoke: async (op, args = []) => {
+            if (!Object.prototype.hasOwnProperty.call(rpcHandlers, op)) {
+                throw new Error(`Unexpected RPC op: ${op}`);
+            }
+            return rpcHandlers[op](args);
+        },
+    };
+    const relayMod = require('../risustand-relay-server.js');
+    const adapter = adapterMod.createPluginAdapter({
+        pluginsPath: path.join(tmpDir, 'plugins.json'),
+        persistDisabled: true,
+        getBackendConfig: () => ({}),
+        saveBackendConfig: () => {},
+        hostRpc: mockRpc,
+        evalCbs: (src, ctx) => relayMod.evalPresetCbs(String(src ?? ''), ctx),
+        getFallbackSnapshot: () => ({ charIndex: 0, chatIndex: 0, charName: 'Arin', charContext: { name: 'Arin', personaName: '유저' } }),
+    });
+
+    try {
+        // 1) Synthetic parseRisuChat + CBS-safe editprocess test
+        await adapter.addCustomPlugin({
+            filename: 'cbs_cutter_unit.js',
+            enabled: true,
+            script: `//@name cbs_cutter_unit
+//@api 3.0
+(async () => {
+  globalThis.__cbsResults = {
+    probe: await risuai.parseRisuChat('{{getvar::__probe_unset}}'),
+    selfOk: (await risuai.parseRisuChat('{{#if {{or::{{equal::null::null}}::{{greater_equal::1::5}}}}}}Y{{/if}}')).includes('Y'),
+    selfFail: !(await risuai.parseRisuChat('{{#if {{or::{{equal::3::null}}::{{greater_equal::1::5}}}}}}Y{{/if}}')).includes('Y'),
+  };
+  await risuai.parseRisuChat('{{setvar::araya_cut::2}}', { runVar: true });
+  await risuai.addRisuScriptHandler('process', (txt) => {
+    const clean = String(txt || '').replace(/<!--[\\s\\S]*?ARAYA_PKT[\\s\\S]*?-->/g, '').trim();
+    return '{{#if {{or::{{equal::{{getvar::araya_cut}}::null}}::{{greater_equal::{{chat_index}}::{{getvar::araya_cut}}}}}}}}\\n' + clean + '\\n{{/if}}';
+  });
+})();
+`,
+        });
+        for (let w = 0; w < 50 && chatState.scriptstate.$araya_cut !== '2'; w += 1) {
+            await new Promise((r) => setTimeout(r, 10));
+        }
+        const vmHost = adapter._debug.pluginDoms.get('cbs_cutter_unit');
+        assert.ok(vmHost, 'cbs_cutter_unit loaded');
+        assert.equal(chatState.scriptstate.$araya_cut, '2', 'parseRisuChat runVar persists $araya_cut to scriptstate');
+
+        const guiProbe = await adapter.handleGuiRpc({
+            pluginName: 'cbs_cutter_unit',
+            method: 'parseRisuChat',
+            args: ['{{#if {{equal::{{getvar::araya_cut}}::2}}}}OK{{/if}}'],
+        });
+        assert.equal(guiProbe, 'OK');
+
+        await adapter.prepareTurn(0, 0);
+        const edited = await adapter.runBeforeRequest([
+            { role: 'system', content: 'SYSTEM_PROMPT_KEEP' },
+            { role: 'user', content: 'turn0-u', memo: 'm0' },
+            { role: 'assistant', content: 'turn0-a\n<!-- ARAYA_PKT\nS: x\n-->', memo: 'm1' },
+            { role: 'user', content: 'turn1-u', memo: 'm2' },
+            { role: 'assistant', content: 'turn1-a\n<!-- ARAYA_PKT\nS: y\n-->', memo: 'm3' },
+            { role: 'user', content: 'latest-u', memo: 'm4' },
+        ], 'model');
+        adapter.endTurn();
+
+        assert.equal(edited[0].role, 'system');
+        assert.equal(edited[0].content, 'SYSTEM_PROMPT_KEEP', 'system prompt must never be wrapped by editprocess');
+        assert.equal(edited.some((m) => m.memo === 'm0' || m.memo === 'm1'), false, 'chat_index < araya_cut must be dropped');
+        const surviving = edited.filter((m) => m.role !== 'system');
+        assert.deepEqual(surviving.map((m) => m.memo), ['m2', 'm3', 'm4']);
+        for (const m of surviving) {
+            assert.ok(!m.content.includes('{{#if'), 'CBS wrapper must not leak into surviving chat messages');
+            assert.ok(!m.content.includes('ARAYA_PKT'), 'ARAYA_PKT must be scrubbed from context');
+        }
+        await adapter.removePlugin('cbs_cutter_unit');
+
+        // 2) Real ARAYA.js VM integration test (when present on workspace host)
+        const arayaPath = 'C:\\Users\\rusin\\Desktop\\ARAYA\\ARAYA.js';
+        if (fs.existsSync(arayaPath)) {
+            chatState.scriptstate = {};
+            // Seed config BEFORE loading ARAYA so start() reads it cleanly without read-cache staleness
+            storageMem.set('araya:v1:cfg', {
+                enabled: true,
+                packetMode: 'inline',
+                contextCutterEnabled: true,
+                contextCutterMaxTokens: 4000,
+                contextCutterTrimPercent: 50,
+                contextCutterPreserveMessages: 2,
+                excludeRecentTurns: 0,
+            });
+            const arayaScript = fs.readFileSync(arayaPath, 'utf8');
+            await adapter.addCustomPlugin({
+                filename: 'ARAYA.js',
+                enabled: true,
+                script: arayaScript,
+            });
+            await new Promise((r) => setTimeout(r, 80));
+
+            const displayOut = await adapter.runEditDisplay('본문입니다.\n<!-- ARAYA_PKT\nS: 숨김\n-->');
+            assert.equal(displayOut.trim(), '본문입니다.', 'ARAYA display handler must hide ARAYA_PKT');
+
+            await adapter.prepareTurn(0, 0);
+            const turn1Msgs = await adapter.runBeforeRequest([
+                { role: 'system', content: 'CACHE_BOUNDARY\n[ARAYA.memory]' },
+                { role: 'user', content: chatState.message[0].data, memo: 'm0' },
+                { role: 'assistant', content: chatState.message[1].data, memo: 'm1' },
+                { role: 'user', content: chatState.message[2].data, memo: 'm2' },
+                { role: 'assistant', content: chatState.message[3].data, memo: 'm3' },
+                { role: 'user', content: chatState.message[4].data, memo: 'm4' },
+            ], 'model');
+            adapter.endTurn();
+
+            const memSys = turn1Msgs.find((m) => m.role === 'system' && m.content.includes('<ARAYA_MEMORY>'));
+            assert.ok(memSys, 'ARAYA must replace [ARAYA.memory] placeholder in place with <ARAYA_MEMORY>');
+            assert.ok(
+                memSys.content.includes('금서 열쇠를 받았다') || memSys.content.includes('경계심이 누그러짐'),
+                '<ARAYA_MEMORY> must surface parsed inline packet facts'
+            );
+            assert.ok(!turn1Msgs.some((m) => m.content.includes('[ARAYA.memory]')), '[ARAYA.memory] placeholder must be consumed');
+            assert.ok(turn1Msgs.some((m) => m.content.includes('[ARAYA_PACKET_GUIDE]')), 'normal turn must include [ARAYA_PACKET_GUIDE]');
+            assert.ok(Number(chatState.scriptstate.$araya_cut) > 0, 'ARAYA context cutter must write positive $araya_cut via parseRisuChat');
+
+            // Turn 2: Leave OOC marker + active cutIndex -> no raw {{#if}} leakage, packet guide suppressed, memory retained
+            await adapter.prepareTurn(0, 0);
+            const oocMsgs = await adapter.runBeforeRequest([
+                { role: 'system', content: '[LIBRARIAN_OOC_MODE:ACTIVE]\n[ARAYA.memory]' },
+                { role: 'user', content: chatState.message[0].data, memo: 'm0' },
+                { role: 'assistant', content: chatState.message[1].data, memo: 'm1' },
+                { role: 'user', content: chatState.message[2].data, memo: 'm2' },
+                { role: 'assistant', content: chatState.message[3].data, memo: 'm3' },
+                { role: 'user', content: '@아라야 금서 열쇠 언제 받았어?', memo: 'm4' },
+            ], 'model');
+            adapter.endTurn();
+
+            const oocJoined = oocMsgs.map((m) => m.content).join('\n');
+            assert.ok(oocJoined.includes('<ARAYA_MEMORY>'), 'Leave OOC turn must still keep <ARAYA_MEMORY>');
+            assert.ok(!oocJoined.includes('[ARAYA_PACKET_GUIDE]'), 'Leave OOC turn must suppress [ARAYA_PACKET_GUIDE]');
+            assert.ok(!oocJoined.includes('{{#if'), 'active context cutter via editprocess must NEVER leak raw {{#if CBS syntax');
+        }
+    } finally {
+        await adapter.dispose();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+

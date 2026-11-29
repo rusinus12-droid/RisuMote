@@ -6614,6 +6614,20 @@
 
             const loreEntries = collectStructuredLoreEntries(charObj, chatObj, enabledModules);
             const moduleLore = collectLorebookSummary(charObj, enabledModules, recent, chatObj);
+            const moduleAssetMap = {};
+            for (const m of enabledModules || []) {
+                if (!m || !Array.isArray(m.assets) || !m.assets.length) continue;
+                const names = m.assets
+                    .map((a) => (Array.isArray(a) ? String(a[0] || '').trim() : ''))
+                    .filter(Boolean);
+                if (!names.length) continue;
+                for (const rawKey of [m.namespace, m.name, m.id]) {
+                    const k = String(rawKey || '').trim();
+                    if (!k) continue;
+                    moduleAssetMap[k] = names;
+                    moduleAssetMap[k.toLowerCase()] = names;
+                }
+            }
             const loreSettings = (charObj && charObj.loreSettings && typeof charObj.loreSettings === 'object') ? charObj.loreSettings : {};
             const depthPromptObj = (charObj && charObj.depth_prompt && String(charObj.depth_prompt.prompt || '').trim())
                 ? { depth: Number(charObj.depth_prompt.depth || 0), prompt: String(charObj.depth_prompt.prompt) }
@@ -6670,6 +6684,7 @@
                         charImage,
                         charAssetNames: renderCtx.charAssetNames,
                         emotionNames: renderCtx.emotionNames,
+                        moduleAssetMap,
                         firstMessage: String(charObj.firstMessage || ''),
                     },
                 },

@@ -4803,6 +4803,7 @@ function buildPluginGuiSrcdoc({ plugin, entryId = '', theme = 'dark', webLocalSn
       return r;
     },
     runLLMModel: (req) => rpcCall('runLLMModel', [req || {}]),
+    parseRisuChat: (src, opts = {}) => rpcCall('parseRisuChat', [String(src ?? ''), opts && typeof opts === 'object' ? opts : {}]),
 
     addPluginChannelListener: async (ch, fn) => {
       if (typeof fn !== 'function') return false;
@@ -4900,8 +4901,14 @@ function buildPluginGuiSrcdoc({ plugin, entryId = '', theme = 'dark', webLocalSn
     alertError: async (msg) => { window.alert(String(msg || 'Error')); },
     log: (...a) => console.log(...a),
     onUnload: async () => {},
-    addRisuChatListener: async (fn) => { if (typeof fn === 'function') chatListeners.add(fn); },
-    removeRisuChatListener: async (fn) => { chatListeners.delete(fn); },
+    addRisuChatListener: async (modeOrFn, fn) => {
+      const listener = typeof modeOrFn === 'function' ? modeOrFn : fn;
+      if (typeof listener === 'function') chatListeners.add(listener);
+    },
+    removeRisuChatListener: async (modeOrFn, fn) => {
+      const listener = typeof modeOrFn === 'function' ? modeOrFn : fn;
+      if (typeof listener === 'function') chatListeners.delete(listener);
+    },
     addRisuReplacer: async () => {},
     removeRisuReplacer: async () => {},
     addRisuScriptHandler: async () => {},
@@ -5026,6 +5033,148 @@ function computePluginScriptSig(script) {
     return `${len}:${h1.toString(16)}`;
 }
 
+function fallbackFindMatchingCbsClose(str, openIdx) {
+    let depth = 0;
+    for (let i = openIdx; i < str.length - 1; i += 1) {
+        if (str[i] === '{' && str[i + 1] === '{') {
+            depth += 1;
+            i += 1;
+        } else if (str[i] === '}' && str[i + 1] === '}') {
+            depth -= 1;
+            if (depth === 0) return i;
+            i += 1;
+        }
+    }
+    return -1;
+}
+
+function fallbackEvalCbs(input, ctx = {}, depth = 0) {
+    const str = String(input ?? '');
+    if (!str.includes('{{') || depth > 120) return str;
+    if (ctx && typeof ctx === 'object') {
+        if (!ctx.chatVars) ctx.chatVars = {};
+        if (!ctx.globalVars) ctx.globalVars = {};
+    }
+    const isTruthy = (v) => {
+        const s = String(v ?? '').trim().toLowerCase();
+        return s !== '' && s !== '0' && s !== 'false' && s !== 'null' && s !== 'undefined';
+    };
+    const splitTop = (inner) => {
+        const parts = [];
+        let d = 0;
+        let start = 0;
+        for (let i = 0; i < inner.length; i += 1) {
+            if (inner[i] === '{' && inner[i + 1] === '{') { d += 1; i += 1; continue; }
+            if (inner[i] === '}' && inner[i + 1] === '}') { d = Math.max(0, d - 1); i += 1; continue; }
+            if (d === 0 && inner[i] === ':' && inner[i + 1] === ':') {
+                parts.push(inner.slice(start, i));
+                start = i + 2;
+                i += 1;
+            }
+        }
+        parts.push(inner.slice(start));
+        return parts;
+    };
+    let out = '';
+    let pos = 0;
+    while (pos < str.length) {
+        const openIdx = str.indexOf('{{', pos);
+        if (openIdx < 0) {
+            out += str.slice(pos);
+            break;
+        }
+        out += str.slice(pos, openIdx);
+        const closeIdx = fallbackFindMatchingCbsClose(str, openIdx);
+        if (closeIdx < 0) {
+            out += str.slice(openIdx);
+            break;
+        }
+        const inner = str.slice(openIdx + 2, closeIdx);
+        const trimmed = inner.trim();
+        const ifMatch = trimmed.match(/^#if(?:_pure)?(?:\s+([\s\S]*))?$/i);
+        if (ifMatch) {
+            let blockDepth = 1;
+            let cursor = closeIdx + 2;
+            let endStart = -1;
+            let endClose = -1;
+            while (cursor < str.length) {
+                const nOpen = str.indexOf('{{', cursor);
+                if (nOpen < 0) break;
+                const nClose = fallbackFindMatchingCbsClose(str, nOpen);
+                if (nClose < 0) break;
+                const nTrim = str.slice(nOpen + 2, nClose).trim();
+                if (/^#(?:if|when|each|func|pure|escape)\b/i.test(nTrim)) blockDepth += 1;
+                else if (/^\/(?:if|when|each|func|pure|escape)?\s*$/i.test(nTrim)) {
+                    blockDepth -= 1;
+                    if (blockDepth === 0) {
+                        endStart = nOpen;
+                        endClose = nClose;
+                        break;
+                    }
+                }
+                cursor = nClose + 2;
+            }
+            if (endStart >= 0) {
+                const cond = fallbackEvalCbs(ifMatch[1] || '', ctx, depth + 1);
+                if (isTruthy(cond)) {
+                    out += fallbackEvalCbs(str.slice(closeIdx + 2, endStart), ctx, depth + 1);
+                }
+                pos = endClose + 2;
+                continue;
+            }
+        }
+        const rawParts = splitTop(inner);
+        const cmd = String(rawParts[0] || '').trim().toLowerCase();
+        const args = rawParts.slice(1).map((a) => fallbackEvalCbs(a, ctx, depth + 1));
+        let rep = null;
+        if (cmd === 'getvar' || cmd === 'getchatvar' || cmd === 'var') {
+            const k = String(args[0] || '').trim();
+            if (Object.prototype.hasOwnProperty.call(ctx.chatVars, k)) rep = String(ctx.chatVars[k] ?? '');
+            else if (Object.prototype.hasOwnProperty.call(ctx.globalVars, k)) rep = String(ctx.globalVars[k] ?? '');
+            else rep = 'null';
+        } else if (cmd === 'setvar') {
+            const k = String(args[0] || '').trim();
+            if (k) ctx.chatVars[k] = String(args.slice(1).join('::'));
+            rep = '';
+        } else if (cmd === 'setdefaultvar') {
+            const k = String(args[0] || '').trim();
+            if (k && (!Object.prototype.hasOwnProperty.call(ctx.chatVars, k) || ctx.chatVars[k] === '' || ctx.chatVars[k] === 'null')) {
+                ctx.chatVars[k] = String(args.slice(1).join('::'));
+            }
+            rep = '';
+        } else if (cmd === 'chat_index' || cmd === 'chatindex' || cmd === 'chat_id') {
+            rep = String(ctx.chatIndex ?? 0);
+        } else if (cmd === 'lastmessageid') {
+            rep = String(ctx.lastMessageId ?? 0);
+        } else if (cmd === 'user') {
+            rep = String(ctx.personaName || 'User');
+        } else if (cmd === 'char') {
+            rep = String(ctx.charName || 'Character');
+        } else if (cmd === 'equal' || cmd === 'eq' || cmd === '==') {
+            rep = String(args[0] ?? '') === String(args[1] ?? '') ? '1' : '0';
+        } else if (cmd === 'notequal' || cmd === 'not_equal' || cmd === 'neq' || cmd === '!=') {
+            rep = String(args[0] ?? '') !== String(args[1] ?? '') ? '1' : '0';
+        } else if (cmd === 'greater_equal' || cmd === 'greaterequal' || cmd === 'gte' || cmd === '>=') {
+            rep = Number(args[0]) >= Number(args[1]) ? '1' : '0';
+        } else if (cmd === 'less_equal' || cmd === 'lessequal' || cmd === 'lte' || cmd === '<=') {
+            rep = Number(args[0]) <= Number(args[1]) ? '1' : '0';
+        } else if (cmd === 'greater' || cmd === 'gt' || cmd === '>') {
+            rep = Number(args[0]) > Number(args[1]) ? '1' : '0';
+        } else if (cmd === 'less' || cmd === 'lt' || cmd === '<') {
+            rep = Number(args[0]) < Number(args[1]) ? '1' : '0';
+        } else if (cmd === 'or' || cmd === 'any') {
+            rep = args.some(isTruthy) ? '1' : '0';
+        } else if (cmd === 'and' || cmd === 'all') {
+            rep = args.length > 0 && args.every(isTruthy) ? '1' : '0';
+        } else if (cmd === 'not') {
+            rep = isTruthy(args[0]) ? '0' : '1';
+        }
+        out += rep !== null ? rep : `{{${inner}}}`;
+        pos = closeIdx + 2;
+    }
+    return out;
+}
+
 function createPluginAdapter({
     pluginsPath,
     storagePath = '',
@@ -5036,6 +5185,7 @@ function createPluginAdapter({
     hostRpc = null,
     getFallbackSnapshot = () => null,
     runLLM = null,
+    evalCbs = null,
     onActivity = () => () => {},
     onSurfaceMutated = null,
     onDbMutated = null,
@@ -6115,6 +6265,81 @@ function createPluginAdapter({
         return out;
     }
 
+    function extractChatVarsFromChatObj(chatObj) {
+        const chatVars = {};
+        const rawState = (chatObj && chatObj.scriptstate && typeof chatObj.scriptstate === 'object')
+            ? chatObj.scriptstate
+            : {};
+        for (const [k, v] of Object.entries(rawState)) {
+            if (!k) continue;
+            chatVars[k.startsWith('$') ? k.slice(1) : k] = String(v ?? '');
+        }
+        return chatVars;
+    }
+
+    function runAdapterCbs(src, ctx) {
+        const str = String(src ?? '');
+        if (typeof evalCbs === 'function') {
+            return String(evalCbs(str, ctx) ?? '');
+        }
+        return String(fallbackEvalCbs(str, ctx) ?? '');
+    }
+
+    async function parseRisuChatForPlugin(src, opts = {}) {
+        const text = String(src ?? '');
+        const options = opts && typeof opts === 'object' ? opts : {};
+        const idx = await dbGetCurrentIndices();
+        const [charObj, chatObj] = await Promise.all([
+            dbGetCharacterFromIndex(idx.charIndex),
+            dbGetChatFromIndex(idx.charIndex, idx.chatIndex),
+        ]);
+        const chatVars = extractChatVarsFromChatObj(chatObj);
+        const beforeVars = { ...chatVars };
+        const msgArr = Array.isArray(chatObj && chatObj.message) ? chatObj.message : [];
+        const fallbackIdx = Math.max(0, msgArr.length - 1);
+        const parsedMsgIdx = Number(options.messageIndex);
+        const cbsCtx = {
+            globalVars: {},
+            chatVars,
+            tempVars: {},
+            slots: {},
+            functions: new Map(),
+            callArgs: null,
+            callStack: 0,
+            chatList: [],
+            lastMessageId: fallbackIdx,
+            chatIndex: Number.isFinite(parsedMsgIdx) ? parsedMsgIdx : fallbackIdx,
+            charName: String((charObj && charObj.name) || 'Character'),
+            personaName: 'User',
+        };
+        const snap = typeof getFallbackSnapshot === 'function' ? getFallbackSnapshot() : null;
+        if (snap && snap.charContext && snap.charContext.personaName) {
+            cbsCtx.personaName = String(snap.charContext.personaName);
+        }
+        const evaluated = runAdapterCbs(text, cbsCtx);
+        if (options.runVar && chatObj) {
+            let changed = false;
+            const targetState = (chatObj.scriptstate && typeof chatObj.scriptstate === 'object')
+                ? { ...chatObj.scriptstate }
+                : {};
+            for (const [k, v] of Object.entries(cbsCtx.chatVars || {})) {
+                if (beforeVars[k] !== v) {
+                    const stateKey = k.startsWith('$') ? k : `$${k}`;
+                    targetState[stateKey] = String(v ?? '');
+                    changed = true;
+                }
+            }
+            if (changed) {
+                chatObj.scriptstate = targetState;
+                if (turnCache.active && turnCache.charIndex === idx.charIndex && turnCache.chatIndex === idx.chatIndex && turnCache.chatObj) {
+                    turnCache.chatObj.scriptstate = { ...targetState };
+                }
+                await dbSetChatToIndex(idx.charIndex, idx.chatIndex, chatObj);
+            }
+        }
+        return evaluated;
+    }
+
     async function dbSetDatabase(method, patch) {
         invalidateReadCache('db');
         const safePatch = cloneJson(patch || {});
@@ -6812,6 +7037,7 @@ function createPluginAdapter({
             ['getChatFromIndex', wrapVmAsync((cIdx, chIdx) => trackPluginAsync(pluginName, () => dbGetChatFromIndex(cIdx, chIdx)))],
             ['setChatToIndex', wrapVmAsync((cIdx, chIdx, chat) => trackPluginAsync(pluginName, () => dbSetChatToIndex(cIdx, chIdx, chat)))],
             ['getDatabase', wrapVmAsync((keys) => trackPluginAsync(pluginName, () => dbGetDatabase(keys)))],
+            ['parseRisuChat', wrapVmAsync((src, opts) => trackPluginAsync(pluginName, () => parseRisuChatForPlugin(src, opts)))],
             ['setDatabaseLite', wrapVmAsync((patch) => trackPluginAsync(pluginName, () => dbSetDatabase('db.setDatabaseLite', patch)))],
             ['setDatabase', wrapVmAsync((patch) => trackPluginAsync(pluginName, () => dbSetDatabase('db.setDatabase', patch)))],
             ['loadPlugins', wrapVmAsync(async () => {
@@ -7842,10 +8068,61 @@ function createPluginAdapter({
                 let stepErr = '';
                 if (kind === 'editprocess') {
                     try {
-                        for (let i = 0; i < msgs.length; i += 1) {
-                            const res = await h.fn(String(msgs[i].content ?? ''));
-                            if (typeof res === 'string') msgs[i].content = res;
+                        const idx = await dbGetCurrentIndices();
+                        const [charObj, chatObj] = await Promise.all([
+                            dbGetCharacterFromIndex(idx.charIndex),
+                            dbGetChatFromIndex(idx.charIndex, idx.chatIndex),
+                        ]);
+                        const chatVars = extractChatVarsFromChatObj(chatObj);
+                        const chatMsgArr = Array.isArray(chatObj && chatObj.message) ? chatObj.message : [];
+                        const chatIdToIndex = new Map();
+                        for (let ci = 0; ci < chatMsgArr.length; ci += 1) {
+                            const cid = chatMsgArr[ci] && chatMsgArr[ci].chatId ? String(chatMsgArr[ci].chatId).trim() : '';
+                            if (cid) chatIdToIndex.set(cid, ci);
                         }
+                        const snap = typeof getFallbackSnapshot === 'function' ? getFallbackSnapshot() : null;
+                        const personaName = String((snap && snap.charContext && snap.charContext.personaName) || 'User');
+                        const charName = String((charObj && charObj.name) || 'Character');
+                        const nextMsgs = [];
+                        let seqChatIdx = 0;
+                        for (let i = 0; i < msgs.length; i += 1) {
+                            const msg = msgs[i];
+                            if (!msg || String(msg.role || '').toLowerCase() === 'system') {
+                                nextMsgs.push(msg);
+                                continue;
+                            }
+                            const memoKey = typeof msg.memo === 'string' ? msg.memo.trim() : '';
+                            const msgIdx = (memoKey && chatIdToIndex.has(memoKey)) ? chatIdToIndex.get(memoKey) : seqChatIdx;
+                            seqChatIdx += 1;
+                            const orig = String(msg.content ?? '');
+                            const res = await h.fn(orig);
+                            if (typeof res === 'string') {
+                                if (res !== orig && /\{\{(?:#if|#when|getvar::|getchatvar::|chat_index|greater_equal::|equal::)/i.test(res)) {
+                                    const evaluated = runAdapterCbs(res, {
+                                        globalVars: {},
+                                        chatVars: { ...chatVars },
+                                        tempVars: {},
+                                        slots: {},
+                                        functions: new Map(),
+                                        callArgs: null,
+                                        callStack: 0,
+                                        chatList: [],
+                                        lastMessageId: Math.max(0, chatMsgArr.length - 1),
+                                        chatIndex: msgIdx,
+                                        charName,
+                                        personaName,
+                                    });
+                                    if (!evaluated.trim()) {
+                                        continue;
+                                    }
+                                    msg.content = evaluated.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+                                } else {
+                                    msg.content = res;
+                                }
+                            }
+                            nextMsgs.push(msg);
+                        }
+                        msgs = nextMsgs;
                     } catch (e) {
                         stepErr = e && e.message ? e.message : String(e);
                         console.warn(`[Plugin:${h.pluginName}] editprocess error:`, stepErr);
@@ -9032,6 +9309,9 @@ function createPluginAdapter({
             if (typeof runLLM !== 'function') return { type: 'fail', result: 'No active model profile' };
             return await runLLM(a[0] || {}, pluginName, providers);
         }
+        if (method === 'parseRisuChat') {
+            return await parseRisuChatForPlugin(a[0], a[1]);
+        }
         if (method === 'ipc.post') {
             return await postIpcMessage(entry, a[0], a[1], a[2]);
         }
@@ -9042,14 +9322,16 @@ function createPluginAdapter({
         throw new Error(`Unsupported GUI RPC method: ${method}`);
     }
 
-    function isMutatingGuiRpcMethod(method) {
-        return /(?:^|\.)(?:set|remove|clear|save|create|reload|post|update|write)/i.test(String(method || ''));
+    function isMutatingGuiRpcMethod(method, args = []) {
+        const m = String(method || '');
+        if (m === 'parseRisuChat') return Boolean(args && args[1] && args[1].runVar);
+        return /(?:^|\.)(?:set|remove|clear|save|create|reload|post|update|write)/i.test(m);
     }
 
     async function handleGuiRpcBatch({ pluginName, calls = [] }) {
         if (!Array.isArray(calls) || !calls.length) return [];
         const slice = calls.slice(0, 64);
-        const hasMutation = slice.some((c) => isMutatingGuiRpcMethod(c && c.method));
+        const hasMutation = slice.some((c) => isMutatingGuiRpcMethod(c && c.method, c && c.args));
         const results = new Array(slice.length);
 
         if (!hasMutation && isRpcConnected()) {
