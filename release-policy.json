@@ -1,6 +1,6 @@
 {
   "schema": "risustand.release-policy.v1",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "channel": "stable",
   "updatePolicy": "program_only",
   "minimumSourceVersion": "1.2.0"
