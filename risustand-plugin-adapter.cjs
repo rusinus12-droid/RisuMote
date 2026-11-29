@@ -959,15 +959,6 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         return true;
     }
 
-    function matchSingleChain(el, chainStr, scopeRoot = null) {
-        const steps = tokenizeSelectorChain(chainStr).map((st) => ({
-            comb: st.comb,
-            sel: st.sel,
-            compiled: compileSimpleSelector(st.sel),
-        }));
-        return matchParsedChain(el, steps, scopeRoot);
-    }
-
     function matchesSelector(el, selectorList, scopeRoot = null) {
         if (!selectorList) return false;
         const chains = getParsedSelectorChains(selectorList);

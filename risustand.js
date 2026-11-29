@@ -6008,12 +6008,6 @@
             return { text: prose, html, images };
         }
 
-        async function extractInlineImages(rawMsg, findPath, allowImages, seasonSuffix = '') {
-            const collector = createAssetCollector(findPath, allowImages, seasonSuffix);
-            const res = await renderMessageHtmlAndText(rawMsg, collector);
-            return { text: res.text, images: res.images };
-        }
-
         function hashLoreUid(str) {
             let h = 2166136261;
             const s = String(str || '');

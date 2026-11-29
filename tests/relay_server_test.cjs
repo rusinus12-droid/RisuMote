@@ -4622,3 +4622,215 @@ test('buildDirectPromptMessages resolves module_assetlist/assetlist and intimate
     );
     assert.ok(!urlImg.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'));
 });
+
+test('collapsed #bookBotOverlay hides & isolates pointer events, resets panels, and scans #chatBotStyleHost', async () => {
+    const server = relay.createRelayServer({ token: 'bot-overlay-token' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+        const res = await requestHttp(port, { path: '/' });
+        assert.equal(res.status, 200);
+        const html = res.body;
+
+        // 1) Collapsed overlay completely removed from layout/compositing/hit-testing
+        assert.ok(html.includes('html body #bookBotOverlay.bot-menu-collapsed {\n    display:none !important;\n    pointer-events:none !important;\n    visibility:hidden !important;\n  }'));
+        assert.ok(html.includes('html body #bookBotOverlay.bot-menu-collapsed * {\n    pointer-events:none !important;\n  }'));
+
+        // 2) Zero-specificity :where(...) pointer-events:auto instead of high-specificity nested descendant overrides
+        assert.ok(html.includes(':where(\n    #bookBotOverlay [data-rs-bot-fab="1"],'));
+        assert.ok(!html.includes('html body #bookBotOverlay .side-panel,'));
+        assert.ok(!html.includes('html body #bookBotOverlay [risu-trigger],'));
+
+        // 3) Panel checkbox/radio reset on collapse and selectTarget
+        assert.ok(html.includes('function collapseBotOverlayPanels(overlay)'));
+        assert.ok(html.includes("if (botMenuExpanded) {\n      document.querySelectorAll('#bookBotOverlay .rs-bot-html input[type=\"checkbox\"]:checked')"));
+        const selectTargetMatch = html.match(/window\.selectTarget = async \(charIndex, chatIndex\) => \{[\s\S]*?\n  \};/);
+        assert.ok(selectTargetMatch && selectTargetMatch[0].includes('botMenuExpanded = false;') && selectTargetMatch[0].includes('syncBotMenuVisibility();'));
+
+        // 4) extractFixedMenuSelectorsFromStyles scans #chatBotStyleHost when styles were hoisted out of container
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch);
+        new vm.Script(scriptMatch[1], { filename: 'webapp-overlay-regression.js' });
+        const fixedMatch = scriptMatch[1].match(/const BOT_FIXED_CLASS_SEL[\s\S]*?function syncBotBackground/);
+        assert.ok(fixedMatch);
+
+        const makeEl = (tag, { cls = '', style = '', type = '', text = '' } = {}) => ({
+            nodeType: 1,
+            tagName: tag.toUpperCase(),
+            className: cls,
+            type,
+            textContent: text,
+            children: [],
+            parentElement: null,
+            getAttribute(k) { return k === 'style' ? style : (k === 'class' ? cls : null); },
+            appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+            remove() {
+                if (this.parentElement) {
+                    this.parentElement.children = this.parentElement.children.filter((x) => x !== this);
+                    this.parentElement = null;
+                }
+            },
+            querySelectorAll(sel) {
+                const out = [];
+                const parts = sel.split(',').map((s) => s.trim());
+                const matchesOne = (node, s) => {
+                    if (s === 'style') return node.tagName === 'STYLE';
+                    if (s.startsWith('.') && /^[\w-]+$/.test(s.slice(1))) return node.className.split(/\s+/).includes(s.slice(1));
+                    const attrMatch = s.match(/^\[class\*="([^"]+)"/i);
+                    if (attrMatch) return node.className.toLowerCase().includes(attrMatch[1].toLowerCase());
+                    const tagStyleMatch = s.match(/^([a-z]+)\[style\]$/i);
+                    if (tagStyleMatch) return node.tagName === tagStyleMatch[1].toUpperCase() && Boolean(node.getAttribute('style'));
+                    return false;
+                };
+                const walk = (node) => {
+                    for (const c of node.children) {
+                        if (parts.some((p) => matchesOne(c, p))) out.push(c);
+                        walk(c);
+                    }
+                };
+                walk(this);
+                return out;
+            },
+            querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+        });
+
+        const styleHostEl = makeEl('div');
+        styleHostEl.appendChild(makeEl('style', { text: '.rs-bot-html .custom-fixed-hud { position: fixed; right: 12px; }' }));
+        const fixedCtx = {
+            document: {
+                getElementById(id) { return id === 'chatBotStyleHost' ? styleHostEl : null; },
+            },
+        };
+        vm.runInNewContext(fixedMatch[0].replace(/function syncBotBackground$/, ''), fixedCtx);
+
+        const msgContainer = makeEl('div', { cls: 'rs-bot-html' });
+        const customHud = msgContainer.appendChild(makeEl('div', { cls: 'custom-fixed-hud' }));
+        customHud.appendChild(makeEl('button', { text: '메뉴' }));
+        const bodyCard = msgContainer.appendChild(makeEl('div', { cls: 'story-card', text: '본문' }));
+
+        const matched = fixedCtx.extractFixedMenuSelectorsFromStyles(msgContainer);
+        assert.ok(matched.has(customHud), 'must match fixed menu element styled via #chatBotStyleHost');
+        assert.equal(fixedCtx.containerHasBotFixedMenu(msgContainer), true);
+        fixedCtx.stripBotFixedMenuNodes(msgContainer);
+        assert.deepEqual(msgContainer.children, [bodyCard]);
+    } finally {
+        await new Promise((r) => server.close(r));
+    }
+});
+
+test('CSS lag patches: #botBgHost:empty hidden, conditional will-change, mobile blur/bg, memoized CSS, incremental syncChatBotStyles, and batched asset fit', async () => {
+    const server = relay.createRelayServer({ token: 'css-lag-token' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+        const res = await requestHttp(port, { path: '/' });
+        assert.equal(res.status, 200);
+        const html = res.body;
+
+        // 1) CSS compositing & mobile paint checks
+        assert.ok(html.includes('html body #botBgHost.rs-bg-host:empty,\n  html body:not(.tab-chat-active) #botBgHost.rs-bg-host { display:none !important; }'));
+        assert.ok(html.includes('.epub-flip-leaf.css-anim { will-change: transform, opacity; }'));
+        const flipLeafBaseMatch = html.match(/\.epub-flip-leaf \{[^}]*\}/);
+        assert.ok(flipLeafBaseMatch && !flipLeafBaseMatch[0].includes('will-change'));
+        assert.ok(!html.includes('transition:all 0.15s;'));
+        assert.ok(html.includes('transition:background-color 0.15s ease, height 0.15s ease;'));
+        assert.ok(html.includes('#triggerModal,') && html.includes('#msgEditModal,') && html.includes('#botBgHost,'));
+        assert.ok(html.includes('header, nav.tabbar {\n      background: var(--bg);\n    }'));
+        assert.ok(html.includes('function getCachedScopedBotCss(') && html.includes('botScopedCssCache'));
+        assert.ok(html.includes('data-rs-bot-imports="1"') && html.includes('data-rs-style-hash'));
+        assert.ok(html.includes('function scheduleCompactBotAssetFit(') && html.includes('scheduleCompactBotAssetFit(box);'));
+
+        // 2) Inline script compilation check
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch);
+        new vm.Script(scriptMatch[1], { filename: 'webapp-css-lag-regression.js' });
+
+        // 3) VM test of incremental syncChatBotStyles + @import separation
+        const hashMatch = scriptMatch[1].match(/function hashStr[\s\S]*?\n  \}/);
+        const syncMatch = scriptMatch[1].match(/let lastChatBotStyleSig[\s\S]*?function applyState/);
+        assert.ok(hashMatch && syncMatch);
+
+        const makeDomNode = (tag) => {
+            const attrs = {};
+            const el = {
+                tagName: tag.toUpperCase(),
+                children: [],
+                parentNode: null,
+                textContent: '',
+                get firstChild() { return this.children[0] || null; },
+                set innerHTML(v) {
+                    if (v === '') {
+                        this.children.forEach((c) => { c.parentNode = null; });
+                        this.children = [];
+                    }
+                },
+                get innerHTML() { return ''; },
+                setAttribute(k, v) { attrs[k] = String(v); },
+                getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+                appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+                insertBefore(c, ref) {
+                    c.parentNode = this;
+                    const idx = ref ? this.children.indexOf(ref) : -1;
+                    if (idx >= 0) this.children.splice(idx, 0, c);
+                    else this.children.push(c);
+                    return c;
+                },
+                remove() {
+                    if (this.parentNode) {
+                        this.parentNode.children = this.parentNode.children.filter((x) => x !== this);
+                        this.parentNode = null;
+                    }
+                },
+                querySelector(sel) {
+                    if (sel === '[data-rs-bot-imports="1"]') {
+                        return this.children.find((c) => c.getAttribute('data-rs-bot-imports') === '1') || null;
+                    }
+                    return null;
+                },
+                querySelectorAll(sel) {
+                    if (sel === 'style[data-rs-style-hash]') {
+                        return this.children.filter((c) => c.tagName === 'STYLE' && c.getAttribute('data-rs-style-hash') !== null);
+                    }
+                    return [];
+                },
+            };
+            return el;
+        };
+
+        const hostEl = makeDomNode('div');
+        const syncCtx = {
+            document: {
+                getElementById(id) { return id === 'chatBotStyleHost' ? hostEl : null; },
+                createElement(tag) { return makeDomNode(tag); },
+            },
+        };
+        vm.runInNewContext(hashMatch[0] + '\n' + syncMatch[0].replace(/function applyState$/, ''), syncCtx);
+
+        const m1 = new Map([
+            ['h1', '@import url(https://fonts.googleapis.com/css2?family=Noto+Sans+KR); .rs-bot-html .a { color: red; }'],
+        ]);
+        syncCtx.syncChatBotStyles(m1);
+        assert.equal(hostEl.children.length, 2);
+        const importNodeAfterTurn1 = hostEl.querySelector('[data-rs-bot-imports="1"]');
+        const h1NodeAfterTurn1 = hostEl.children.find((c) => c.getAttribute('data-rs-style-hash') === 'h1');
+        assert.ok(importNodeAfterTurn1 && importNodeAfterTurn1.textContent.includes('@import url(https://fonts.googleapis.com/css2?family=Noto+Sans+KR);'));
+        assert.ok(h1NodeAfterTurn1 && !h1NodeAfterTurn1.textContent.includes('@import'));
+
+        // Add second turn CSS block with same @import -> @import & h1 node references stay preserved!
+        const m2 = new Map([
+            ['h1', '@import url(https://fonts.googleapis.com/css2?family=Noto+Sans+KR); .rs-bot-html .a { color: red; }'],
+            ['h2', '@import url(https://fonts.googleapis.com/css2?family=Noto+Sans+KR); .rs-bot-html .b { color: blue; }'],
+        ]);
+        syncCtx.syncChatBotStyles(m2);
+        assert.equal(hostEl.children.length, 3);
+        assert.equal(hostEl.querySelector('[data-rs-bot-imports="1"]'), importNodeAfterTurn1, '@import <style> node must be preserved');
+        assert.equal(hostEl.children.find((c) => c.getAttribute('data-rs-style-hash') === 'h1'), h1NodeAfterTurn1, 'existing h1 <style> node must be preserved');
+        assert.ok(hostEl.children.find((c) => c.getAttribute('data-rs-style-hash') === 'h2'));
+
+        // Clearing styles removes nodes cleanly
+        syncCtx.syncChatBotStyles(null);
+        assert.equal(hostEl.children.length, 0);
+    } finally {
+        await new Promise((r) => server.close(r));
+    }
+});

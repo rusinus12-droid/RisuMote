@@ -58,7 +58,6 @@ const RELAY_VERSION = '1.2.0';
 const RS_LOGO_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="RisuStand"><defs><linearGradient id="rs-tile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#a86b38"/><stop offset="1" stop-color="#6a3c1a"/></linearGradient><linearGradient id="rs-page" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fffaf0"/><stop offset="1" stop-color="#f3e3c6"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#rs-tile)"/><g transform="translate(0 -2.5)"><g fill="none" stroke="#f6c66e" stroke-width="3" stroke-linecap="round"><path d="M27.76 20.26 A6 6 0 0 1 36.24 20.26"/><path d="M24.22 16.72 A11 11 0 0 1 39.78 16.72" opacity="0.7"/></g><path d="M32 27C25.5 23 18.5 22.4 13 23.2V41C18.5 40.4 25.5 41.2 32 45Z" fill="url(#rs-page)"/><path d="M32 27C38.5 23 45.5 22.4 51 23.2V41C45.5 40.4 38.5 41.2 32 45Z" fill="url(#rs-page)"/><path d="M32 27V45" stroke="#c99a63" stroke-width="1.4"/><g fill="none" stroke="#fffaf0" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 43.5L32 49L53.5 43.5"/><path d="M32 49V54"/><path d="M25 54H39"/></g></g></svg>';
 const RS_MARK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false" fill="currentColor"><g transform="translate(0 -2.5)"><g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M27.76 20.26 A6 6 0 0 1 36.24 20.26"/><path d="M24.22 16.72 A11 11 0 0 1 39.78 16.72" opacity="0.6"/></g><path d="M30.8 26.3C24.6 22.8 18.2 22.3 13 23.2V41C18.5 40.4 24.9 41.1 30.8 44.3Z"/><path d="M33.2 26.3C39.4 22.8 45.8 22.3 51 23.2V41C45.5 40.4 39.1 41.1 33.2 44.3Z"/><g fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 43.5L32 49L53.5 43.5"/><path d="M32 49V54"/><path d="M25 54H39"/></g></g></svg>';
 const ROOT_DIR = __dirname;
-const TOKEN_PATH = path.join(ROOT_DIR, '.risustand-token');
 const CONFIG_PATH = path.join(ROOT_DIR, '.risustand-config.json');
 const PRESETS_PATH = path.join(ROOT_DIR, '.risustand-presets.json');
 const TTS_SCRIPTS_PATH = path.join(ROOT_DIR, '.risustand-tts-scripts.json');
@@ -7222,9 +7221,6 @@ function renderWebApp() {
   .tg-cap { font-size:12px; color:var(--sub); line-height:1.5; margin:2px 0; }
   .tg-div { height:1px; background:var(--border); margin:4px 0; }
 
-  .greeting-top-bar { display:flex; align-items:center; flex-wrap:wrap; gap:6px; flex-shrink:0; padding:0 2px; }
-  body.book-mode .greeting-top-bar { padding:0 2px 8px; }
-
   /* ===== EPUB 2-Page Book Mode + 640ms 3D Paper Flip ===== */
   body.book-mode #tab-chat { --content-w: 1240px; padding-top:14px; padding-bottom:8px; }
   .book-shell { flex:1; display:flex; flex-direction:column; min-height:0; position:relative; }
@@ -7288,9 +7284,10 @@ function renderWebApp() {
     position:absolute; top:0; bottom:0; width:50%; pointer-events:none; opacity:0;
     background:var(--leaf-bg); z-index:15; backface-visibility:hidden;
     box-shadow:0 0 20px rgba(0,0,0,0.18);
-    will-change: transform, opacity; contain: strict; transform: translateZ(0);
+    contain: strict; transform: translateZ(0);
   }
   .book-frame.single-page .epub-flip-leaf { width:100%; }
+  .epub-flip-leaf.css-anim { will-change: transform, opacity; }
   .epub-flip-leaf.flip-next { right:0; transform-origin:left center; }
   .epub-flip-leaf.flip-prev { left:0; transform-origin:right center; }
   .epub-flip-leaf.flip-next.css-anim { animation: rsFlipNext 180ms cubic-bezier(0.22, 1, 0.36, 1) forwards; }
@@ -7312,7 +7309,7 @@ function renderWebApp() {
   .book-jump-row .f-inp { flex:1; min-width:0; min-height:34px; padding:6px 10px; font-size:13px; text-align:center; font-variant-numeric: tabular-nums; }
   .book-jump-row .btn, .book-jump-row .pill { min-height:34px; padding:0 11px; flex-shrink:0; font-size:12px; }
   .turn-ruler { display:flex; align-items:center; justify-content:center; gap:5px; padding:6px 8px 2px; overflow:hidden; flex-shrink:0; }
-  .ruler-tick { width:3px; height:10px; border-radius:2px; background:var(--border); cursor:pointer; transition:all 0.15s; }
+  .ruler-tick { width:3px; height:10px; border-radius:2px; background:var(--border); cursor:pointer; transition:background-color 0.15s ease, height 0.15s ease; }
   .ruler-tick:hover { background: var(--sub); }
   .ruler-tick.active { height:16px; width:4px; background:var(--accent); }
 
@@ -7323,7 +7320,8 @@ function renderWebApp() {
     z-index:0 !important; pointer-events:none !important; overflow:hidden !important;
     isolation:isolate !important; contain:layout paint !important; display:block !important;
   }
-  html body:not(.tab-chat-active) #botBgHost.rs-bg-host { visibility:hidden !important; }
+  html body #botBgHost.rs-bg-host:empty,
+  html body:not(.tab-chat-active) #botBgHost.rs-bg-host { display:none !important; }
   html body .msg-body .rs-bot-html,
   html body .book-columns .rs-bot-html {
     position:static !important; inset:auto !important; z-index:auto !important;
@@ -7547,32 +7545,38 @@ function renderWebApp() {
     pointer-events:none !important; isolation:isolate !important; contain:layout paint !important;
   }
   html body:not(.tab-chat-active) #bookBotOverlay { display:none !important; }
-  html body #bookBotOverlay [data-rs-bot-fab="1"],
-  html body #bookBotOverlay [data-rs-bot-fixed="1"],
-  html body #bookBotOverlay .side-panel,
-  html body #bookBotOverlay .floating,
-  html body #bookBotOverlay .buttons-container,
-  html body #bookBotOverlay [class*="side-panel" i],
-  html body #bookBotOverlay [class*="floating" i],
-  html body #bookBotOverlay [class*="buttons-container" i],
-  html body #bookBotOverlay [risu-trigger],
-  html body #bookBotOverlay [risu-btn],
-  html body #bookBotOverlay label,
-  html body #bookBotOverlay button,
-  html body #bookBotOverlay a { pointer-events:auto; }
+  :where(
+    #bookBotOverlay [data-rs-bot-fab="1"],
+    #bookBotOverlay > .rs-bot-html > [data-rs-bot-fixed="1"],
+    #bookBotOverlay > .rs-bot-html > .side-panel,
+    #bookBotOverlay > .rs-bot-html > .floating,
+    #bookBotOverlay > .rs-bot-html > .buttons-container,
+    #bookBotOverlay > .rs-bot-html > [class*="side-panel" i],
+    #bookBotOverlay > .rs-bot-html > [class*="floating" i],
+    #bookBotOverlay > .rs-bot-html > [class*="buttons-container" i],
+    #bookBotOverlay > .rs-bot-html > [risu-trigger],
+    #bookBotOverlay > .rs-bot-html > [risu-btn],
+    #bookBotOverlay > .rs-bot-html > label,
+    #bookBotOverlay > .rs-bot-html > button,
+    #bookBotOverlay > .rs-bot-html > a
+  ) { pointer-events:auto; }
   #bookBotOverlay:empty { display:none; }
   #bookBotOverlay [data-rs-bot-fab="1"]:not([data-rs-bot-custom-pos="1"]) {
     position:fixed !important; top:106px !important; right:12px !important; z-index:25 !important;
     display:flex !important; flex-direction:column !important; align-items:center !important; gap:10px !important;
-    margin:0 !important; padding:0 !important; will-change: transform, opacity;
+    margin:0 !important; padding:0 !important;
     transition: transform 0.11s cubic-bezier(0.2, 0.9, 0.3, 1), opacity 0.09s ease;
   }
   #bookBotOverlay [data-rs-bot-custom-pos="1"] {
     transition: transform 0.11s cubic-bezier(0.2, 0.9, 0.3, 1), opacity 0.09s ease;
   }
-  #bookBotOverlay.bot-menu-collapsed [data-rs-bot-fab="1"],
-  #bookBotOverlay.bot-menu-collapsed [data-rs-bot-custom-pos="1"] {
-    opacity:0 !important; pointer-events:none !important; transform:translate3d(72px, 0, 0) !important;
+  html body #bookBotOverlay.bot-menu-collapsed {
+    display:none !important;
+    pointer-events:none !important;
+    visibility:hidden !important;
+  }
+  html body #bookBotOverlay.bot-menu-collapsed * {
+    pointer-events:none !important;
   }
   #botMenuFab {
     position:fixed; right:12px; top:62px; z-index:44;
@@ -8544,6 +8548,17 @@ function renderWebApp() {
     #rsMiniBar,
     #ttsPlayerBar,
     .read-bar,
+    #triggerModal,
+    #reqLogModal,
+    #msgEditModal,
+    #ttsScriptModal,
+    #pluginGuiModal,
+    #sceneCtrlModal,
+    #pluginFloatingModal,
+    #thumbPickerModal,
+    .chat-img-lightbox,
+    #botBgHost,
+    #botBgHost *,
     [data-theme="midnight-glass"] .msg-bubble,
     [data-theme="midnight-glass"] .card,
     [data-theme="midnight-glass"] .bot-item,
@@ -8551,9 +8566,15 @@ function renderWebApp() {
       -webkit-backdrop-filter: none !important;
       backdrop-filter: none !important;
     }
+    header, nav.tabbar {
+      background: var(--bg);
+    }
     #tab-chat > .msg-wrap:not(:last-child) .rs-bot-html *,
     #tab-chat > .msg-wrap:not(:last-child) .rs-bot-html *::before,
-    #tab-chat > .msg-wrap:not(:last-child) .rs-bot-html *::after {
+    #tab-chat > .msg-wrap:not(:last-child) .rs-bot-html *::after,
+    #botBgHost *,
+    #botBgHost *::before,
+    #botBgHost *::after {
       animation: none !important;
       transition: none !important;
     }
@@ -9503,7 +9524,6 @@ function renderWebApp() {
   let lastBgHtmlSig = '';
   let lastHandledTriggerEventId = '';
   let botMenuExpanded = false;
-  let botMenuAutoTimer = null;
   let lastDirectErrAt = 0;
   let localRequestPending = false;
   let localRequestTimer = null;
@@ -10125,6 +10145,22 @@ function renderWebApp() {
     return out;
   }
 
+  const botScopedCssCache = new Map();
+  function getCachedScopedBotCss(rawCss, scopeSel = '.rs-bot-html') {
+    const raw = String(rawCss || '');
+    if (!raw.trim()) return '';
+    const key = scopeSel + ':' + raw.length + ':' + hashStr(raw);
+    const hit = botScopedCssCache.get(key);
+    if (hit !== undefined) return hit;
+    const scoped = scopeBotCss(sanitizeBotCss(raw), scopeSel);
+    if (botScopedCssCache.size >= 128) {
+      const firstKey = botScopedCssCache.keys().next().value;
+      if (firstKey !== undefined) botScopedCssCache.delete(firstKey);
+    }
+    botScopedCssCache.set(key, scoped);
+    return scoped;
+  }
+
   function sanitizeBotNode(node, scopeSel = '.rs-bot-html', allowForms = false, collectedStyles = null) {
     const kids = Array.from(node.childNodes || []);
     for (const ch of kids) {
@@ -10145,7 +10181,7 @@ function renderWebApp() {
         ch.removeAttribute('enctype');
       }
       if (tag === 'style') {
-        const scoped = scopeBotCss(sanitizeBotCss(ch.textContent || ''), scopeSel);
+        const scoped = getCachedScopedBotCss(ch.textContent || '', scopeSel);
         if (collectedStyles && typeof collectedStyles.set === 'function') {
           if (scoped.trim()) {
             collectedStyles.set(hashStr(scoped), scoped);
@@ -10334,7 +10370,10 @@ function renderWebApp() {
     if (!container || typeof container.querySelectorAll !== 'function') return matched;
     const styleNodes = [];
     const seenSt = new Set();
-    for (const root of [container, extraStyleContainer]) {
+    const chatStyleHost = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+      ? document.getElementById('chatBotStyleHost')
+      : null;
+    for (const root of [container, extraStyleContainer, chatStyleHost]) {
       if (!root || typeof root.querySelectorAll !== 'function') continue;
       for (const st of Array.from(root.querySelectorAll('style') || [])) {
         if (st && !seenSt.has(st)) {
@@ -11225,14 +11264,72 @@ function renderWebApp() {
   }
 
   let lastChatBotStyleSig = '';
+  let lastChatBotImportSig = '';
   function syncChatBotStyles(collectedStyles) {
     const host = document.getElementById('chatBotStyleHost');
     if (!host) return;
-    const combined = (collectedStyles && collectedStyles.size > 0) ? Array.from(collectedStyles.values()).join('\\n') : '';
-    const sig = combined ? hashStr(combined) : '';
+    if (!collectedStyles || collectedStyles.size === 0) {
+      if (lastChatBotStyleSig || lastChatBotImportSig || host.children.length) {
+        lastChatBotStyleSig = '';
+        lastChatBotImportSig = '';
+        host.innerHTML = '';
+      }
+      return;
+    }
+    const sig = Array.from(collectedStyles.entries(), ([h, c]) => h + ':' + String(c || '').length).join('|');
     if (sig === lastChatBotStyleSig) return;
     lastChatBotStyleSig = sig;
-    host.innerHTML = combined ? ('<style>' + combined + '</style>') : '';
+
+    const importRe = /@import\\s+(?:url\\([^)]*\\)|"[^"]*"|'[^']*')[^;]*;/gi;
+    const importsSet = new Set();
+    const nextMap = new Map();
+    for (const [h, rawCss] of collectedStyles.entries()) {
+      const hKey = String(h);
+      const body = String(rawCss || '').replace(importRe, (m) => {
+        const cleanImp = m.trim();
+        if (cleanImp) importsSet.add(cleanImp);
+        return '';
+      }).trim();
+      if (body) nextMap.set(hKey, body);
+    }
+
+    const importText = importsSet.size > 0 ? Array.from(importsSet).join('\\n') : '';
+    const importSig = importText ? (hashStr(importText) + ':' + importText.length) : '';
+    let importEl = host.querySelector('[data-rs-bot-imports="1"]');
+    if (importSig !== lastChatBotImportSig) {
+      lastChatBotImportSig = importSig;
+      if (!importText) {
+        if (importEl) importEl.remove();
+      } else {
+        if (!importEl) {
+          importEl = document.createElement('style');
+          importEl.setAttribute('data-rs-bot-imports', '1');
+          host.insertBefore(importEl, host.firstChild || null);
+        }
+        importEl.textContent = importText;
+      }
+    }
+
+    const existing = new Map();
+    Array.from(host.querySelectorAll('style[data-rs-style-hash]') || []).forEach((stEl) => {
+      const h = stEl.getAttribute('data-rs-style-hash');
+      if (!h || !nextMap.has(h) || existing.has(h)) {
+        stEl.remove();
+      } else {
+        existing.set(h, stEl);
+      }
+    });
+    for (const [h, body] of nextMap.entries()) {
+      const prevEl = existing.get(h);
+      if (prevEl) {
+        if (prevEl.textContent !== body) prevEl.textContent = body;
+      } else {
+        const stEl = document.createElement('style');
+        stEl.setAttribute('data-rs-style-hash', h);
+        stEl.textContent = body;
+        host.appendChild(stEl);
+      }
+    }
   }
 
   function applyState(st) {
@@ -11704,6 +11801,101 @@ function renderWebApp() {
     } catch (_) {}
   }
 
+  const BOT_FIT_IGNORE_SEL = 'button, a, summary, input, select, textarea, label, [risu-trigger], [risu-btn], [data-am-proxy], .am-image, .x-risu-am-image, .am-generated-image, .x-risu-am-generated-image, .am-illustration-projection, .x-risu-am-illustration-projection, .rs-am-footer-host, .rs-plugin-bubble-bar, .msg-actions, .leave-hud-card, .leave-thought-box, .hy-scene, .hy-ui, .hy-sb';
+  const BOT_FIT_INTERACTIVE_SEL = 'button, input, select, textarea, [risu-trigger], [risu-btn]';
+
+  function evaluateCompactImgFit(imgEl) {
+    if (!imgEl || !imgEl.isConnected || imgEl.closest(BOT_FIT_IGNORE_SEL)) return null;
+    const botRoot = imgEl.closest('.rs-bot-html');
+    if (!botRoot) return null;
+    const imgRect = imgEl.getBoundingClientRect();
+    let clipBox = null;
+    let clipRect = imgRect;
+    let anc = imgEl.parentElement;
+    for (let hops = 0; hops < 3 && anc && anc !== botRoot; hops += 1) {
+      if (anc.matches && anc.matches(BOT_FIT_IGNORE_SEL)) break;
+      const ancImgs = anc.querySelectorAll ? anc.querySelectorAll('img') : [];
+      if (ancImgs.length !== 1 || (anc.textContent || '').trim().length > 48) break;
+      if (anc.querySelector && anc.querySelector(BOT_FIT_INTERACTIVE_SEL)) break;
+      let acs = null;
+      try { acs = getComputedStyle(anc); } catch (_) {}
+      if (acs && (acs.overflow === 'hidden' || acs.overflowY === 'hidden' || acs.overflow === 'clip' || acs.overflowY === 'clip')) {
+        const ar = anc.getBoundingClientRect();
+        if (ar.height > 0 && (ar.height < imgRect.height - 6 || (ar.width >= 120 && ar.height <= ar.width * 0.72))) {
+          clipBox = anc;
+          clipRect = ar;
+        }
+      }
+      anc = anc.parentElement;
+    }
+    let cs = null;
+    try { cs = getComputedStyle(imgEl); } catch (_) {}
+    const natW = imgEl.naturalWidth || 0;
+    const natH = imgEl.naturalHeight || 0;
+    const renW = imgRect.width || 0;
+    const renH = imgRect.height || 0;
+    let isCropped = Boolean(clipBox);
+    if (!isCropped && cs && cs.objectFit === 'cover' && Math.max(renW, renH) >= 88) isCropped = true;
+    if (!isCropped && cs && (parseFloat(cs.marginTop) < -8 || parseFloat(cs.top) < -8) && Math.max(renW, renH) >= 88) isCropped = true;
+    if (!isCropped && natW > 0 && natH > 0 && renW >= 88 && renH >= 44) {
+      const natRatio = natW / natH;
+      const renRatio = renW / renH;
+      if ((renRatio / natRatio) >= 1.22 || (natRatio / renRatio) >= 1.35) {
+        isCropped = true;
+      }
+    }
+    if (!isCropped) return null;
+    const checkRect = clipBox ? clipRect : imgRect;
+    if (Math.max(checkRect.width, checkRect.height) < 88) return null;
+    if (imgEl.complete && Math.min(checkRect.width, checkRect.height) < 40 && !clipBox) return null;
+    return { imgEl, clipBox };
+  }
+
+  function applyCompactImgMark(m) {
+    if (!m) return;
+    m.imgEl.setAttribute('data-rs-asset-fit-img', '1');
+    if (m.clipBox) m.clipBox.setAttribute('data-rs-asset-fit-box', '1');
+  }
+
+  const pendingImgFitSet = new Set();
+  let pendingImgFitRaf = 0;
+  function scheduleCompactImgFit(imgEl) {
+    if (!imgEl || !imgEl.isConnected || uiPref.assetFit === 'original') return;
+    pendingImgFitSet.add(imgEl);
+    if (pendingImgFitRaf) return;
+    const schedule = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+    pendingImgFitRaf = schedule(() => {
+      pendingImgFitRaf = 0;
+      const queued = Array.from(pendingImgFitSet);
+      pendingImgFitSet.clear();
+      if (uiPref.assetFit === 'original') return;
+      const marks = [];
+      for (const img of queued) {
+        const m = evaluateCompactImgFit(img);
+        if (m) marks.push(m);
+      }
+      for (const m of marks) applyCompactImgMark(m);
+      if (marks.length && isBookMode() && typeof scheduleBookRelayout === 'function') scheduleBookRelayout();
+    });
+  }
+
+  let compactAssetFitRaf = 0;
+  function scheduleCompactBotAssetFit(rootEl) {
+    if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
+    if (uiPref.assetFit === 'original') {
+      if (compactAssetFitRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(compactAssetFitRaf);
+      compactAssetFitRaf = 0;
+      applyCompactBotAssetFit(rootEl);
+      return;
+    }
+    if (compactAssetFitRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(compactAssetFitRaf);
+    const schedule = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+    compactAssetFitRaf = schedule(() => {
+      compactAssetFitRaf = 0;
+      if (rootEl && rootEl.isConnected) applyCompactBotAssetFit(rootEl);
+    });
+  }
+
   function applyCompactBotAssetFit(rootEl) {
     if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
     if (uiPref.assetFit === 'original') {
@@ -11715,80 +11907,23 @@ function renderWebApp() {
       });
       return;
     }
-    const ignoreSel = 'button, a, summary, input, select, textarea, label, [risu-trigger], [risu-btn], [data-am-proxy], .am-image, .x-risu-am-image, .am-generated-image, .x-risu-am-generated-image, .am-illustration-projection, .x-risu-am-illustration-projection, .rs-am-footer-host, .rs-plugin-bubble-bar, .msg-actions, .leave-hud-card, .leave-thought-box, .hy-scene, .hy-ui, .hy-sb';
-    const interactiveSel = 'button, input, select, textarea, [risu-trigger], [risu-btn]';
 
     const toMarkImg = [];
     const toMarkBox = [];
     const toMarkBg = [];
-    const evaluateImg = (imgEl) => {
-      if (!imgEl || !imgEl.isConnected || imgEl.closest(ignoreSel)) return;
-      const botRoot = imgEl.closest('.rs-bot-html');
-      if (!botRoot) return;
-      const imgRect = imgEl.getBoundingClientRect();
-      let clipBox = null;
-      let clipRect = imgRect;
-      let anc = imgEl.parentElement;
-      for (let hops = 0; hops < 3 && anc && anc !== botRoot; hops += 1) {
-        if (anc.matches && anc.matches(ignoreSel)) break;
-        const ancImgs = anc.querySelectorAll ? anc.querySelectorAll('img') : [];
-        if (ancImgs.length !== 1 || (anc.textContent || '').trim().length > 48) break;
-        if (anc.querySelector && anc.querySelector(interactiveSel)) break;
-        let acs = null;
-        try { acs = getComputedStyle(anc); } catch (_) {}
-        if (acs && (acs.overflow === 'hidden' || acs.overflowY === 'hidden' || acs.overflow === 'clip' || acs.overflowY === 'clip')) {
-          const ar = anc.getBoundingClientRect();
-          if (ar.height > 0 && (ar.height < imgRect.height - 6 || (ar.width >= 120 && ar.height <= ar.width * 0.72))) {
-            clipBox = anc;
-            clipRect = ar;
-          }
-        }
-        anc = anc.parentElement;
-      }
-      let cs = null;
-      try { cs = getComputedStyle(imgEl); } catch (_) {}
-      const natW = imgEl.naturalWidth || 0;
-      const natH = imgEl.naturalHeight || 0;
-      const renW = imgRect.width || 0;
-      const renH = imgRect.height || 0;
-      let isCropped = Boolean(clipBox);
-      if (!isCropped && cs && cs.objectFit === 'cover' && Math.max(renW, renH) >= 88) isCropped = true;
-      if (!isCropped && cs && (parseFloat(cs.marginTop) < -8 || parseFloat(cs.top) < -8) && Math.max(renW, renH) >= 88) isCropped = true;
-      if (!isCropped && natW > 0 && natH > 0 && renW >= 88 && renH >= 44) {
-        const natRatio = natW / natH;
-        const renRatio = renW / renH;
-        if ((renRatio / natRatio) >= 1.22 || (natRatio / renRatio) >= 1.35) {
-          isCropped = true;
-        }
-      }
-      if (!isCropped) return;
-      const checkRect = clipBox ? clipRect : imgRect;
-      if (Math.max(checkRect.width, checkRect.height) < 88) return;
-      if (imgEl.complete && Math.min(checkRect.width, checkRect.height) < 40 && !clipBox) return;
-      return { imgEl, clipBox };
-    };
-
-    const applyImgMark = (m) => {
-      if (!m) return;
-      m.imgEl.setAttribute('data-rs-asset-fit-img', '1');
-      if (m.clipBox) m.clipBox.setAttribute('data-rs-asset-fit-box', '1');
-    };
 
     rootEl.querySelectorAll('.rs-bot-html img').forEach((img) => {
-      if (img.closest(ignoreSel)) return;
-      const mark = evaluateImg(img);
+      if (img.closest(BOT_FIT_IGNORE_SEL)) return;
+      const mark = evaluateCompactImgFit(img);
       if (mark) toMarkImg.push(mark);
       if (!img.complete) {
-        img.addEventListener('load', () => {
-          applyImgMark(evaluateImg(img));
-          if (isBookMode() && typeof scheduleBookRelayout === 'function') scheduleBookRelayout();
-        }, { once: true });
+        img.addEventListener('load', () => scheduleCompactImgFit(img), { once: true });
       }
     });
 
     rootEl.querySelectorAll('.rs-bot-html .image-container, .rs-bot-html [data-rs-bg-img="1"], .rs-bot-html div[style*="background"], .rs-bot-html span[style*="background"]').forEach((el) => {
-      if (el.closest(ignoreSel)) return;
-      if (el.querySelector && (el.querySelector('img') || el.querySelector(interactiveSel))) return;
+      if (el.closest(BOT_FIT_IGNORE_SEL)) return;
+      if (el.querySelector && (el.querySelector('img') || el.querySelector(BOT_FIT_INTERACTIVE_SEL))) return;
       if ((el.textContent || '').trim().length > 48) return;
       let cs = null;
       try { cs = getComputedStyle(el); } catch (_) {}
@@ -12528,9 +12663,14 @@ function renderWebApp() {
 
   function captureCheckedBotIds() {
     const ids = [];
-    document.querySelectorAll('#tab-chat .rs-bot-html input[type="checkbox"]:checked, #bookBotOverlay .rs-bot-html input[type="checkbox"]:checked').forEach((el) => {
+    document.querySelectorAll('#tab-chat .rs-bot-html input[type="checkbox"]:checked').forEach((el) => {
       if (el.id) ids.push(el.id);
     });
+    if (botMenuExpanded) {
+      document.querySelectorAll('#bookBotOverlay .rs-bot-html input[type="checkbox"]:checked').forEach((el) => {
+        if (el.id) ids.push(el.id);
+      });
+    }
     return ids;
   }
 
@@ -12545,6 +12685,17 @@ function renderWebApp() {
   let lastBotOverlaySig = '';
   let cachedBotFabWidth = 0;
 
+  function collapseBotOverlayPanels(overlay) {
+    if (!overlay) return;
+    overlay.querySelectorAll('input[type="checkbox"]:checked').forEach((chk) => {
+      chk.checked = false;
+    });
+    overlay.querySelectorAll('input[type="radio"]').forEach((rad) => {
+      const def = Boolean(rad.defaultChecked);
+      if (rad.checked !== def) rad.checked = def;
+    });
+  }
+
   function syncBotMenuVisibility() {
     const overlay = document.getElementById('bookBotOverlay');
     const fab = document.getElementById('botMenuFab');
@@ -12552,18 +12703,21 @@ function renderWebApp() {
     const fabCol = overlay.querySelector('[data-rs-bot-fab="1"]');
     if (!fabCol || currentTab !== 'chat') {
       fab.style.display = 'none';
-      if (botMenuAutoTimer) { clearTimeout(botMenuAutoTimer); botMenuAutoTimer = null; }
+      overlay.classList.add('bot-menu-collapsed');
+      if (!botMenuExpanded) collapseBotOverlayPanels(overlay);
       return;
     }
-    if (!cachedBotFabWidth) {
+
+    fab.style.display = 'inline-flex';
+    overlay.classList.toggle('bot-menu-collapsed', !botMenuExpanded);
+    if (!botMenuExpanded) collapseBotOverlayPanels(overlay);
+    if (botMenuExpanded && !cachedBotFabWidth) {
       const w = fabCol.offsetWidth;
       if (w >= 42 && w <= 72) cachedBotFabWidth = w;
     }
     if (cachedBotFabWidth) fab.style.setProperty('--bot-fab-w', cachedBotFabWidth + 'px');
     else fab.style.removeProperty('--bot-fab-w');
 
-    fab.style.display = 'inline-flex';
-    overlay.classList.toggle('bot-menu-collapsed', !botMenuExpanded);
     fab.classList.toggle('expanded', botMenuExpanded);
     const icEl = fab.querySelector('.bmf-ic');
     const lbEl = fab.querySelector('.bmf-lb');
@@ -12573,16 +12727,10 @@ function renderWebApp() {
     }
   }
 
-  function scheduleBotMenuAutoHide() {
-    if (botMenuAutoTimer) { clearTimeout(botMenuAutoTimer); botMenuAutoTimer = null; }
-  }
-
   document.getElementById('botMenuFab').onclick = (e) => {
     if (e) e.stopPropagation();
     botMenuExpanded = !botMenuExpanded;
     syncBotMenuVisibility();
-    if (botMenuExpanded) scheduleBotMenuAutoHide();
-    else if (botMenuAutoTimer) { clearTimeout(botMenuAutoTimer); botMenuAutoTimer = null; }
   };
 
   function hoistBotFixedWidgets(rootEl) {
@@ -13101,7 +13249,7 @@ function renderWebApp() {
     syncChatBotStyles(collectedBotStyles);
     box.innerHTML = html;
     hoistBotFixedWidgets(box);
-    applyCompactBotAssetFit(box);
+    scheduleCompactBotAssetFit(box);
     restoreCheckedBotIds(checkedBotIds);
     if (typeof renderChatFloatingControls === 'function') renderChatFloatingControls(true);
     if (pendingScrollToLastUser) {
@@ -13113,10 +13261,6 @@ function renderWebApp() {
       box.scrollTop = nearBottom ? box.scrollHeight : prevScrollTop;
     }
   }
-
-  document.getElementById('bookBotOverlay').addEventListener('change', () => {
-    if (botMenuExpanded) scheduleBotMenuAutoHide();
-  });
 
   function collectAmElementMeta(el) {
     if (!el || el.nodeType !== 1) return { actionHtml: '', dataset: {}, textContent: '', ariaLabel: '', title: '', className: '', siblingIndex: -1 };
@@ -13230,9 +13374,6 @@ function renderWebApp() {
   }
 
   async function handleBotWidgetClick(e) {
-    if (document.getElementById('bookBotOverlay').contains(e.target) && botMenuExpanded) {
-      scheduleBotMenuAutoHide();
-    }
     const proxyBtn = e.target.closest('[data-am-proxy]');
     if (proxyBtn) {
       e.preventDefault();
@@ -15134,6 +15275,8 @@ function renderWebApp() {
     lastChatRenderSig = '';
     lastBotOverlaySig = '';
     lastBgHtmlSig = '';
+    botMenuExpanded = false;
+    syncBotMenuVisibility();
     try {
       const res = await api('/api/command', { method: 'POST', body: JSON.stringify({ type: 'select_target', payload: { charIndex: targetChar, chatIndex: targetChat } }) });
       if (res && res.snapshot && Number(res.snapshot.charIndex) === targetChar && Number(res.snapshot.chatIndex) === targetChat) {
@@ -17957,7 +18100,6 @@ function renderWebApp() {
   };
   function watchUpdate() {
     clearInterval(updPolling);
-    const startedVersion = (lastState && lastState.relayVersion) || null;
     let target = null, sawRestart = false;
     const deadline = Date.now() + 180000;
     updPolling = setInterval(async () => {
