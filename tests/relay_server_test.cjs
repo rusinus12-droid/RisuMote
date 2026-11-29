@@ -5121,3 +5121,496 @@ test('Live GUI modal never stays stuck in #chatPinnedPluginCtrl/#chatEndPluginCt
         await new Promise((r) => server.close(r));
     }
 });
+
+test('restoreSlidingStrippedAssistantTags restores sliding-stripped bot tags while respecting uniform strip and Context Cutter', () => {
+    const asst1Full = '첫 턴 본문입니다.\n\n<hy-img outfit="casual3" emotion="smile" place="cafe"/>\n\n<statusdata>\n• 현장: 카페\n</statusdata>\n\n<hy-status time="2026-06-11 19:40" couple="no"/>';
+    const asst2Full = '둘째 턴 본문입니다.\n\n<hy-img outfit="casual3" emotion="serious" place="lobby"/>\n\n<statusdata>\n• 현장: 로비\n</statusdata>\n\n<hy-status time="2026-08-17 21:38" couple="no"/>';
+    const asst3Full = '셋째 턴 본문입니다.\n\n<hy-img outfit="casual3" emotion="happy" place="busstop"/>\n\n<statusdata>\n• 현장: 정류장\n</statusdata>\n\n<hy-status time="2026-09-08 21:05" couple="no"/>';
+
+    const schemaSys = { role: 'system', content: '[Hyeyeon pictures]\n<hy-img outfit="KEY" emotion="KEY" place="KEY"/>\n<hy-status time="YYYY-MM-DD HH:MM"/>' };
+
+    // 1) Sliding strip: older turns lost <hy-img> and <hy-status>, newest turn kept them -> restore older turns
+    const preSliding = [
+        schemaSys,
+        { role: 'user', content: 'u1', memo: 'u-1' },
+        { role: 'assistant', content: asst1Full, memo: 'a-1' },
+        { role: 'user', content: 'u2', memo: 'u-2' },
+        { role: 'assistant', content: asst2Full, memo: 'a-2' },
+        { role: 'user', content: 'u3', memo: 'u-3' },
+        { role: 'assistant', content: asst3Full, memo: 'a-3' },
+    ];
+    const postSliding = [
+        schemaSys,
+        { role: 'user', content: 'u1', memo: 'u-1' },
+        { role: 'assistant', content: '첫 턴 본문입니다.\n\n<statusdata>\n• 현장: 카페\n</statusdata>', memo: 'a-1' },
+        { role: 'user', content: 'u2', memo: 'u-2' },
+        { role: 'assistant', content: '둘째 턴 본문입니다.\n\n<statusdata>\n• 현장: 로비\n</statusdata>', memo: 'a-2' },
+        { role: 'user', content: 'u3', memo: 'u-3' },
+        { role: 'assistant', content: asst3Full, memo: 'a-3' },
+    ];
+    const restored = relay.restoreSlidingStrippedAssistantTags(preSliding, postSliding);
+    assert.equal(restored[2].content, asst1Full);
+    assert.equal(restored[4].content, asst2Full);
+    assert.equal(restored[6].content, asst3Full);
+
+    // 2) Uniform removal on ALL assistant turns (including latest) -> must NOT restore
+    const postUniform = [
+        schemaSys,
+        { role: 'user', content: 'u1', memo: 'u-1' },
+        { role: 'assistant', content: '첫 턴 본문입니다.\n\n<statusdata>\n• 현장: 카페\n</statusdata>', memo: 'a-1' },
+        { role: 'user', content: 'u2', memo: 'u-2' },
+        { role: 'assistant', content: '둘째 턴 본문입니다.\n\n<statusdata>\n• 현장: 로비\n</statusdata>', memo: 'a-2' },
+        { role: 'user', content: 'u3', memo: 'u-3' },
+        { role: 'assistant', content: '셋째 턴 본문입니다.\n\n<statusdata>\n• 현장: 정류장\n</statusdata>', memo: 'a-3' },
+    ];
+    const keptUniform = relay.restoreSlidingStrippedAssistantTags(preSliding, postUniform);
+    assert.equal(keptUniform[2].content, postUniform[2].content);
+    assert.equal(keptUniform[6].content, postUniform[6].content);
+
+    // 3) Optional <hy-img> absent on latest turn while <hy-status> kept on latest, both stripped on older turns
+    const asst3NoImg = '셋째 턴 본문입니다.\n\n<statusdata>\n• 현장: 정류장\n</statusdata>\n\n<hy-status time="2026-09-08 21:05" couple="no"/>';
+    const preOpt = [
+        schemaSys,
+        { role: 'user', content: 'u1', memo: 'u-1' },
+        { role: 'assistant', content: asst1Full, memo: 'a-1' },
+        { role: 'user', content: 'u2', memo: 'u-2' },
+        { role: 'assistant', content: asst3NoImg, memo: 'a-3' },
+    ];
+    const postOpt = [
+        schemaSys,
+        { role: 'user', content: 'u1', memo: 'u-1' },
+        { role: 'assistant', content: '첫 턴 본문입니다.\n\n<statusdata>\n• 현장: 카페\n</statusdata>', memo: 'a-1' },
+        { role: 'user', content: 'u2', memo: 'u-2' },
+        { role: 'assistant', content: asst3NoImg, memo: 'a-3' },
+    ];
+    const restoredOpt = relay.restoreSlidingStrippedAssistantTags(preOpt, postOpt);
+    assert.equal(restoredOpt[2].content, asst1Full);
+
+    // 4) Context Cutter removed a-1 by memo -> aligns a-2 and a-3 cleanly without re-inserting a-1
+    const postCut = [
+        schemaSys,
+        { role: 'user', content: 'u2', memo: 'u-2' },
+        { role: 'assistant', content: '둘째 턴 본문입니다.\n\n<statusdata>\n• 현장: 로비\n</statusdata>', memo: 'a-2' },
+        { role: 'user', content: 'u3', memo: 'u-3' },
+        { role: 'assistant', content: asst3Full, memo: 'a-3' },
+    ];
+    const restoredCut = relay.restoreSlidingStrippedAssistantTags(preSliding, postCut);
+    assert.equal(restoredCut.length, 5);
+    assert.equal(restoredCut[2].content, asst2Full);
+});
+
+test('normalizePostChatBotInjections hoists static schemas, demotes synthetic user payloads, and isolates final lock', () => {
+    const openingScenario = '[Hyeyeon opening scenario]\n## Scenario-only entry\n' + 'A'.repeat(320);
+    const sceneStatus = '[Hyeyeon scene status]\nAt the very end of every reply, write <hy-status time="YYYY-MM-DD HH:MM"/>.\nProfile picture KEYs:\n' + 'B'.repeat(520) + '\nHer KakaoTalk profile picture now: p_sunset.';
+    const picturesSchema = '[Hyeyeon pictures in the story]\nPICTURES (KEY: description):\n<hy-img outfit="KEY" emotion="KEY" place="KEY"/>\n' + 'C'.repeat(400);
+    const innerState = '[Hyeyeon inner state]\nWeather now in Seoul (2026-09-08 21:05): partly cloudy, 25°C.\nMenstrual cycle: day 27 of 29.';
+    const lifeEvents = '[Hyeyeon life events]\nHer situation now: {"exam":"2과목 남음"}\nEvents:\n- 2026-08-12 [work] Reinsurance renewal.';
+    const relState = '[Hyeyeon relationship state]\nCommitted affection: 26 (range 0 to 100).\nCurrent event: primary appraisal=rapport.';
+    const turningPoint = '[Hyeyeon turning-point evidence]\n{"latest":"distance","quote":"원나잇 어때요?"}';
+    const leaveFinal = '[LEAVE FINAL EXECUTION CHECK — COMMITMENT LOCK, PROCEDURAL PIPELINE & NEXT-TURN SEED]\n- HARD STOP CHECK';
+
+    const preEdit = [
+        { role: 'system', content: '[LEAVE ENGINE] Base contract' },
+        { role: 'system', content: '[Static World Lorebook]\nLore details', _cachePoint: true },
+        { role: 'assistant', content: '첫 인사', memo: 'a-0' },
+        { role: 'user', content: '"같이 여행 갈래요?"', memo: 'u-real' },
+        { role: 'system', content: leaveFinal },
+    ];
+    const postEdit = [
+        ...preEdit,
+        { role: 'system', content: openingScenario },
+        { role: 'system', content: sceneStatus },
+        { role: 'system', content: picturesSchema },
+        { role: 'system', content: innerState },
+        { role: 'system', content: lifeEvents },
+        { role: 'system', content: relState },
+        { role: 'user', content: turningPoint },
+    ];
+
+    const norm = relay.normalizePostChatBotInjections(postEdit, {
+        preEditMessages: preEdit,
+        stagedUserChatId: 'u-real',
+        userText: '"같이 여행 갈래요?"',
+    });
+
+    // Final user message must be the real user input, never the synthetic bot block
+    const userMsgs = norm.filter((m) => m.role === 'user');
+    assert.equal(userMsgs.length, 1);
+    assert.equal(userMsgs[0].content, '"같이 여행 갈래요?"');
+
+    // Static schemas hoisted before first chat turn ('첫 인사') and _cachePoint shifted to last hoisted block
+    const firstChatIdx = norm.findIndex((m) => m.role === 'assistant' || m.role === 'user');
+    assert.equal(norm[firstChatIdx].content, '첫 인사');
+    assert.equal(norm[1]._cachePoint, undefined);
+    assert.ok(norm[2].content.startsWith('[Hyeyeon opening scenario]'));
+    assert.ok(norm[3].content.startsWith('[Hyeyeon scene status]'));
+    assert.ok(!norm[3].content.includes('p_sunset'));
+    assert.ok(norm[4].content.startsWith('[Hyeyeon pictures in the story]'));
+    assert.equal(norm[4]._cachePoint, true);
+
+    // Dynamic blocks + demoted turning-point + split profile picture line sit between assistant and real user
+    const realUserIdx = norm.findIndex((m) => m.role === 'user');
+    const between = norm.slice(firstChatIdx + 1, realUserIdx);
+    assert.ok(between.every((m) => m.role === 'system'));
+    const betweenText = between.map((m) => m.content).join('\n');
+    assert.ok(betweenText.includes('Her KakaoTalk profile picture now: p_sunset.'));
+    assert.ok(betweenText.includes('[Hyeyeon inner state]'));
+    assert.ok(betweenText.includes('[Hyeyeon life events]'));
+    assert.ok(betweenText.includes('[Hyeyeon relationship state]'));
+    assert.ok(betweenText.includes('[Hyeyeon turning-point evidence]'));
+
+    // Only LEAVE FINAL EXECUTION CHECK remains after the real user message
+    const afterUser = norm.slice(realUserIdx + 1);
+    assert.equal(afterUser.length, 1);
+    assert.equal(afterUser[0].content, leaveFinal);
+});
+
+test('pruneStaleArayaPendingHooks removes stale transient [P] hooks while preserving long-term hooks, recent hooks, and static guide', () => {
+    const msgs = [
+        { role: 'system', content: '[EXTERNAL MEMORY BLOCK — ARAYA STANDALONE MEMORY GUIDE]\n- Read `<ARAYA_MEMORY>` as verified read-only evidence\n- [P] active goals/hooks' },
+        { role: 'user', content: 'u1' }, { role: 'assistant', content: 'a1' },
+        { role: 'user', content: 'u2' }, { role: 'assistant', content: 'a2' },
+        { role: 'user', content: 'u3' }, { role: 'assistant', content: 'a3' },
+        { role: 'user', content: 'u4' }, { role: 'assistant', content: 'a4' },
+        { role: 'user', content: 'u5' }, { role: 'assistant', content: 'a5' },
+        { role: 'user', content: 'u6' }, { role: 'assistant', content: 'a6' },
+        { role: 'user', content: 'u7' }, { role: 'assistant', content: 'a7' },
+        { role: 'user', content: 'u8' }, { role: 'assistant', content: 'a8' },
+        {
+            role: 'system',
+            content: [
+                '<ARAYA_MEMORY>',
+                '[ACTIVE SCENE]',
+                'LOC: 버스정류장 | TIME: 2026-09-08 21:05 | CAST: 혜연, 사용자',
+                '',
+                '[AXIS SUMMARY]',
+                '[E]',
+                '- [T6] 혜연 | 원피스 착용',
+                '[P]',
+                '- [T5] 혜연은 전송 후 답을 기다리는 중 — 상대가 답장할지',
+                '- [T4] 혜연은 신호가 바뀌기를 기다리며 삼 분 거리를 건너려 함',
+                '- [T3] 사용자가 계단 아래 혜연을 따라 나와 역까지 동행해야 함',
+                '- [T4] 검은 우산을 다음에 돌려주기로 약속함',
+                '- [T7] 최근 방금 답을 기다리는 중',
+                '</ARAYA_MEMORY>',
+            ].join('\n'),
+        },
+        { role: 'user', content: '"같이 여행 갈래요?"' },
+    ];
+
+    const pruned = relay.pruneStaleArayaPendingHooks(msgs);
+    assert.equal(pruned[0].content, msgs[0].content, 'Static guide must never be touched');
+    const mem = pruned[pruned.length - 2].content;
+    assert.ok(!mem.includes('[T5] 혜연은 전송 후 답을 기다리는 중'));
+    assert.ok(!mem.includes('[T4] 혜연은 신호가 바뀌기를 기다리며'));
+    assert.ok(!mem.includes('[T3] 사용자가 계단 아래 혜연을 따라 나와'));
+    assert.ok(mem.includes('[T4] 검은 우산을 다음에 돌려주기로 약속함'), 'Long-term promise must remain');
+    assert.ok(mem.includes('[T7] 최근 방금 답을 기다리는 중'), 'Recent hook (turnAge < 3) must remain');
+
+    // When all [P] hooks are stale transient, [P] header itself is removed cleanly
+    const allStale = [
+        ...msgs.slice(0, -2),
+        {
+            role: 'system',
+            content: '<ARAYA_MEMORY>\n[AXIS SUMMARY]\n[N]\n- [T6] 고백 규칙\n[P]\n- [T5] 혜연은 전송 후 답을 기다리는 중\n- [T3] 사용자가 계단 아래 혜연을 따라 나와 역까지 동행해야 함\n</ARAYA_MEMORY>',
+        },
+        msgs[msgs.length - 1],
+    ];
+    const prunedEmptyP = relay.pruneStaleArayaPendingHooks(allStale);
+    const memEmptyP = prunedEmptyP[prunedEmptyP.length - 2].content;
+    assert.ok(memEmptyP.includes('[N]\n- [T6] 고백 규칙'));
+    assert.ok(!memEmptyP.includes('[P]'));
+});
+
+test('End-to-end T5 -> T6 normalization keeps prefix unbroken and Cache Guard verdict ok', () => {
+    const sysEngine = '[LEAVE ENGINE — OUTPUT CONTRACT]\n' + 'S'.repeat(600);
+    const sysLore = '[Static World Lorebook]\n' + 'L'.repeat(1200);
+    const openingScenario = '[Hyeyeon opening scenario]\nScenario-only entry\n' + 'O'.repeat(340);
+    const sceneStatusT5 = '[Hyeyeon scene status]\nAt the very end of every reply, write <hy-status time="YYYY-MM-DD HH:MM"/>.\nProfile picture KEYs:\n' + 'P'.repeat(550) + '\nHer KakaoTalk profile picture now: p_study.';
+    const sceneStatusT6 = '[Hyeyeon scene status]\nAt the very end of every reply, write <hy-status time="YYYY-MM-DD HH:MM"/>.\nProfile picture KEYs:\n' + 'P'.repeat(550) + '\nHer KakaoTalk profile picture now: p_sunset.';
+    const picturesSchema = '[Hyeyeon pictures in the story]\nPICTURES (KEY: description):\n<hy-img outfit="KEY" emotion="KEY" place="KEY"/>\n' + 'I'.repeat(800);
+    const leaveFinal = '[LEAVE FINAL EXECUTION CHECK — COMMITMENT LOCK]\n' + 'F'.repeat(400);
+
+    const a1 = '카페에서 첫 만남.\n\n<hy-img outfit="casual3" emotion="smile" place="cafe"/>\n\n<statusdata>\n• 현장: 카페\n</statusdata>\n\n<hy-status time="2026-06-11 19:40" couple="no"/>';
+    const a2 = '로비에서 야식을 먹었다.\n\n<hy-img outfit="casual3" emotion="exhausted" place="lobby"/>\n\n<statusdata>\n• 현장: 로비\n</statusdata>\n\n<hy-status time="2026-08-17 21:38" couple="no"/>';
+    const a3 = '버스 정류장에서 빵을 건넸다.\n\n<hy-img outfit="casual3" emotion="serious" place="busstop"/>\n\n<statusdata>\n• 현장: 버스정류장\n</statusdata>\n\n<hy-status time="2026-09-08 21:05" couple="no"/>';
+
+    const t5Pre = [
+        { role: 'system', content: sysEngine },
+        { role: 'system', content: sysLore },
+        { role: 'assistant', content: '오프닝', memo: 'm0' },
+        { role: 'user', content: '"믿음이에요."', memo: 'm1' },
+        { role: 'assistant', content: a1, memo: 'm2' },
+        { role: 'user', content: '야식을 가져다주었다.', memo: 'm3' },
+        { role: 'assistant', content: a2, memo: 'm4' },
+        { role: 'user', content: '이후로도 종종 야식을 가져다주었다.', memo: 'm5' },
+        { role: 'system', content: leaveFinal },
+    ];
+    const t5Post = [
+        ...t5Pre.slice(0, 2),
+        t5Pre[2], t5Pre[3],
+        { role: 'assistant', content: '카페에서 첫 만남.\n\n<statusdata>\n• 현장: 카페\n</statusdata>', memo: 'm2' },
+        t5Pre[5], t5Pre[6],
+        { role: 'system', content: '<ARAYA_MEMORY>\n[ACTIVE SCENE]\nLOC: 로비\n</ARAYA_MEMORY>' },
+        t5Pre[7],
+        t5Pre[8],
+        { role: 'system', content: openingScenario },
+        { role: 'system', content: sceneStatusT5 },
+        { role: 'system', content: picturesSchema },
+        { role: 'system', content: '[Hyeyeon inner state]\nWeather now in Seoul (2026-08-17 21:38): rain.' },
+        { role: 'system', content: '[Hyeyeon relationship state]\nCommitted affection: 18.' },
+        { role: 'user', content: '[Hyeyeon turning-point evidence]\n{"latest":"distance"}' },
+    ];
+
+    const t6Pre = [
+        { role: 'system', content: sysEngine },
+        { role: 'system', content: sysLore },
+        { role: 'assistant', content: '오프닝', memo: 'm0' },
+        { role: 'user', content: '"믿음이에요."', memo: 'm1' },
+        { role: 'assistant', content: a1, memo: 'm2' },
+        { role: 'user', content: '야식을 가져다주었다.', memo: 'm3' },
+        { role: 'assistant', content: a2, memo: 'm4' },
+        { role: 'user', content: '이후로도 종종 야식을 가져다주었다.', memo: 'm5' },
+        { role: 'assistant', content: a3, memo: 'm6' },
+        { role: 'user', content: '"같이 여행 갈래요?"', memo: 'm7' },
+        { role: 'system', content: leaveFinal },
+    ];
+    const t6Post = [
+        ...t6Pre.slice(0, 2),
+        t6Pre[2], t6Pre[3],
+        { role: 'assistant', content: '카페에서 첫 만남.\n\n<statusdata>\n• 현장: 카페\n</statusdata>', memo: 'm2' },
+        t6Pre[5],
+        { role: 'assistant', content: '로비에서 야식을 먹었다.\n\n<statusdata>\n• 현장: 로비\n</statusdata>', memo: 'm4' },
+        t6Pre[7], t6Pre[8],
+        { role: 'system', content: '<ARAYA_MEMORY>\n[ACTIVE SCENE]\nLOC: 버스정류장\n</ARAYA_MEMORY>' },
+        t6Pre[9],
+        t6Pre[10],
+        { role: 'system', content: openingScenario },
+        { role: 'system', content: sceneStatusT6 },
+        { role: 'system', content: picturesSchema },
+        { role: 'system', content: '[Hyeyeon inner state]\nWeather now in Seoul (2026-09-08 21:05): cloudy.' },
+        { role: 'system', content: '[Hyeyeon relationship state]\nCommitted affection: 26.' },
+        { role: 'user', content: '[Hyeyeon turning-point evidence]\n{"latest":"distance"}' },
+    ];
+
+    const t5Final = relay.pruneStaleArayaPendingHooks(
+        relay.normalizePostChatBotInjections(
+            relay.restoreSlidingStrippedAssistantTags(t5Pre, t5Post),
+            { preEditMessages: t5Pre, stagedUserChatId: 'm5', userText: '이후로도 종종 야식을 가져다주었다.' }
+        )
+    );
+    const t6Final = relay.pruneStaleArayaPendingHooks(
+        relay.normalizePostChatBotInjections(
+            relay.restoreSlidingStrippedAssistantTags(t6Pre, t6Post),
+            { preEditMessages: t6Pre, stagedUserChatId: 'm7', userText: '"같이 여행 갈래요?"' }
+        )
+    );
+
+    const logs = [
+        {
+            id: 't6', ts: 2000, source: 'direct_chat', ok: true, status: 200, model: 'deepseek-v4.1-flash:1017-cloud',
+            remotePrompt: true, presetName: 'Leave', narrativeScopeKey: '0:0', charName: 'Hyeyeon',
+            messages: t6Final,
+        },
+        {
+            id: 't5', ts: 1000, source: 'direct_chat', ok: true, status: 200, model: 'deepseek-v4.1-flash:1017-cloud',
+            remotePrompt: true, presetName: 'Leave', narrativeScopeKey: '0:0', charName: 'Hyeyeon',
+            messages: t5Final,
+        },
+    ];
+    relay.recomputeRequestLogsCacheGuard(logs, {});
+    const cg6 = logs[0].cacheGuard;
+    assert.ok(cg6 && cg6.eligible);
+    assert.ok(cg6.prefixMatchPct >= 80, `Expected high prefix match, got ${cg6.prefixMatchPct}`);
+    assert.equal(cg6.tailShiftOnly, true);
+    assert.equal(cg6.cacheBroken, false);
+    assert.equal(cg6.verdict, 'ok');
+});
+
+test('runDirectRemoteReroll (/api/chat/reroll) isolates chatObj before msgIndex during beforeRequest and commits replacement on completion', async () => {
+    const os = require('node:os');
+    const upstreamPayloads = [];
+    const upstream = http.createServer(async (req, res) => {
+        let raw = '';
+        for await (const c of req) raw += c;
+        const body = JSON.parse(raw || '{}');
+        upstreamPayloads.push(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            id: 'chatcmpl-reroll-1',
+            choices: [{ index: 0, message: { role: 'assistant', content: '새로운 리롤 응답입니다.' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 40, completion_tokens: 10 },
+        }));
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const llmPort = upstream.address().port;
+
+    const dbState = {
+        char: {
+            chaId: 'char-reroll-1',
+            name: 'Hyeyeon',
+            desc: 'Actuarial analyst',
+            personality: '',
+            scenario: '',
+            systemPrompt: '',
+            replaceGlobalNote: '',
+            lowLevelAccess: false,
+            triggerscript: [],
+            customscript: [],
+            globalLore: [],
+            chatPage: 0,
+            chats: [],
+        },
+        chat: {
+            id: 'chat-reroll-1',
+            name: 'Chat 1',
+            note: '',
+            modules: [],
+            localLore: [],
+            scriptstate: {},
+            message: [
+                { role: 'user', data: '첫 인사', chatId: 'm0' },
+                { role: 'char', data: '첫 응답 21:05', chatId: 'm1' },
+                { role: 'user', data: '"같이 여행 갈래요?"', chatId: 'm2' },
+                { role: 'char', data: 'REJECTED_OLD_REPLY 21:13 몇 박인지 먼저 답하세요.', chatId: 'm3' },
+            ],
+        },
+        pluginStorage: {},
+    };
+    dbState.char.chats = [dbState.chat];
+
+    const tmpCfgPath = path.join(os.tmpdir(), `rs-reroll-cfg-${Date.now()}.json`);
+    const tmpPluginsPath = path.join(os.tmpdir(), `rs-reroll-plug-${Date.now()}.json`);
+    const token = 'tok-reroll-isolation';
+    const server = relay.createRelayServer({
+        token,
+        configPath: tmpCfgPath,
+        pluginsPath: tmpPluginsPath,
+        configOverride: {
+            activeProfileId: 'p1',
+            directPresetId: 'off',
+            remoteDirectOnly: true,
+            profiles: [{ id: 'p1', name: 'P1', providerType: 'openai_compat', baseUrl: `http://127.0.0.1:${llmPort}/v1`, apiKey: 'k', model: 'mock-m' }],
+        },
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const relayPort = server.address().port;
+    const baseUrl = `http://127.0.0.1:${relayPort}`;
+    const authHeaders = { 'Content-Type': 'application/json', 'X-RisuStand-Token': token };
+
+    let stopRpc = false;
+    const rpcLoop = (async () => {
+        while (!stopRpc) {
+            try {
+                const wRes = await requestHttp(relayPort, { method: 'POST', path: '/api/pc/rpc-wait', headers: authHeaders, body: JSON.stringify({ timeoutMs: 2000 }) });
+                if (wRes.status !== 200) break;
+                const data = JSON.parse(wRes.body || '{}');
+                if (Array.isArray(data.calls) && data.calls.length) {
+                    const results = [];
+                    for (const c of data.calls) {
+                        const a = Array.isArray(c.args) ? c.args : [];
+                        let value = null;
+                        if (c.op === 'pluginStorage.getItem') value = Object.prototype.hasOwnProperty.call(dbState.pluginStorage, a[0]) ? dbState.pluginStorage[a[0]] : null;
+                        else if (c.op === 'pluginStorage.setItem') { dbState.pluginStorage[a[0]] = a[1]; value = true; }
+                        else if (c.op === 'pluginStorage.keys') value = Object.keys(dbState.pluginStorage);
+                        else if (c.op === 'db.getCharacter') value = JSON.parse(JSON.stringify(dbState.char));
+                        else if (c.op === 'db.getChat') value = JSON.parse(JSON.stringify(dbState.chat));
+                        else if (c.op === 'db.setChat') { dbState.chat = JSON.parse(JSON.stringify(a[2])); dbState.char.chats[0] = dbState.chat; value = true; }
+                        else if (c.op === 'db.getDatabase') value = { characters: [dbState.char], modules: [], enabledModules: [], globalChatVariables: {} };
+                        else if (c.op === 'db.getPlugins') value = [];
+                        else if (c.op === 'db.getActiveModules') value = { modules: [], globalChatVariables: {} };
+                        results.push({ id: c.id, ok: true, value });
+                    }
+                    await requestHttp(relayPort, { method: 'POST', path: '/api/pc/rpc-result', headers: authHeaders, body: JSON.stringify({ results }) });
+                }
+            } catch (_) {
+                if (stopRpc) break;
+            }
+        }
+    })();
+
+    try {
+        const pluginScript = `
+//@name reroll_spy
+//@display-name Reroll Spy
+//@api 3.0
+//@version 0.1.0
+(function () {
+  const api = globalThis.risuai;
+  api.addRisuReplacer('beforeRequest', async (msgs) => {
+    const chat = await api.getChatFromIndex(0, 0);
+    const list = Array.isArray(chat && chat.message) ? chat.message : [];
+    await api.pluginStorage.setItem('before_len', String(list.length));
+    await api.pluginStorage.setItem('before_joined', list.map((m) => m.data).join('\\n'));
+    return [...msgs, { role: 'system', content: '[SPY_LEN:' + list.length + ']' }];
+  });
+  api.addRisuChatListener('output', async (arg) => {
+    const list = (arg && arg.chat && arg.chat.message) || [];
+    const last = list[list.length - 1];
+    await api.pluginStorage.setItem('output_last', last ? String(last.data || '') : '');
+  });
+})();
+`;
+        const upPluginRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/plugins/upload',
+            headers: authHeaders,
+            body: JSON.stringify({ filename: 'reroll_spy.js', script: pluginScript, enabled: true }),
+        });
+        assert.equal(upPluginRes.status, 200);
+
+        const pollMsgs = dbState.chat.message.map((m, idx) => ({
+            index: idx, role: m.role, chatId: m.chatId, text: m.data, html: m.data, raw: m.data, images: [], swipeCount: 1, swipeIndex: 0,
+        }));
+        const pollRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: authHeaders,
+            body: JSON.stringify({
+                bridgeVersion: '2.0.0', pluginVersion: '1.1.0', generating: false, supportsBatchCommands: true,
+                catalog: { pcActiveCharIndex: 0, pcActiveChatIndex: 0, selectedPersona: 0, params: {}, characters: [{ index: 0, name: 'Hyeyeon', activeChatIndex: 0, chats: [{ index: 0, name: 'Chat 1' }] }], modules: [], personas: [{ index: 0, name: 'User' }] },
+                snapshot: {
+                    charName: 'Hyeyeon', charIndex: 0, chatIndex: 0, chatUuid: 'chat-reroll-1', chatName: 'Chat 1',
+                    isPcActive: true, totalMessages: pollMsgs.length, messages: pollMsgs,
+                    charContext: { name: 'Hyeyeon', desc: 'Actuarial analyst', personaName: 'User', globalLore: [] },
+                },
+            }),
+        });
+        assert.equal(pollRes.status, 200);
+
+        const rerollRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/chat/reroll',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, msgIndex: 3 }),
+        });
+        assert.equal(rerollRes.status, 200);
+
+        for (let i = 0; i < 80; i += 1) {
+            if (dbState.pluginStorage.output_last === '새로운 리롤 응답입니다.' && upstreamPayloads.length === 1) {
+                const st = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
+                if (!st.directGenerating) break;
+            }
+            await new Promise((r) => setTimeout(r, 40));
+        }
+
+        assert.equal(dbState.pluginStorage.before_len, '3', 'beforeRequest must see only messages 0..msgIndex-1');
+        assert.ok(!String(dbState.pluginStorage.before_joined || '').includes('REJECTED_OLD_REPLY'), 'Rejected reply must not appear in getChatFromIndex during reroll');
+        assert.equal(upstreamPayloads.length, 1);
+        const sentJoined = upstreamPayloads[0].messages.map((m) => m.content).join('\n');
+        assert.ok(sentJoined.includes('[SPY_LEN:3]'));
+        assert.ok(!sentJoined.includes('REJECTED_OLD_REPLY'));
+        assert.equal(dbState.chat.message.length, 4);
+        assert.equal(dbState.chat.message[3].data, '새로운 리롤 응답입니다.');
+        assert.equal(dbState.chat.message[3].chatId, 'm3');
+        assert.equal(dbState.pluginStorage.output_last, '새로운 리롤 응답입니다.');
+    } finally {
+        stopRpc = true;
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+        await new Promise((r) => upstream.close(r));
+        await rpcLoop.catch(() => {});
+        try { fs.unlinkSync(tmpCfgPath); } catch (_) {}
+        try { fs.unlinkSync(tmpPluginsPath); } catch (_) {}
+    }
+});

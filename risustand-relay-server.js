@@ -5755,6 +5755,543 @@ function reconcileLeaveHayakuFooterContract(messages) {
     return changed ? out : list;
 }
 
+const SLIDING_TAG_EXCLUDE_SET = new Set(['thinking', 'thoughts', 'thought', 'reasoning', 'analysis']);
+
+function escapeRegExpLiteral(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripAllXmlTagsNormalized(text) {
+    return String(text || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function extractXmlTagNames(text) {
+    const out = new Set();
+    const s = String(text || '');
+    const re = /<([a-zA-Z][a-zA-Z0-9_-]*)(?=[\s>/])[^>]*\/?>/g;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+        const tag = String(m[1] || '').toLowerCase();
+        if (tag && !SLIDING_TAG_EXCLUDE_SET.has(tag)) {
+            out.add(tag);
+        }
+    }
+    return out;
+}
+
+function removeTagNamesFromText(text, tagNames) {
+    let out = String(text || '');
+    for (const tag of tagNames) {
+        const esc = escapeRegExpLiteral(tag);
+        const pairedRe = new RegExp(`<${esc}\\b[^>]*>[\\s\\S]*?<\\/${esc}\\s*>`, 'gi');
+        const singleRe = new RegExp(`<${esc}\\b[^>]*\\/?>`, 'gi');
+        out = out.replace(pairedRe, '').replace(singleRe, '');
+    }
+    return out;
+}
+
+function normalizeParagraphSpacing(text) {
+    return String(text || '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
+/**
+ * Restores custom inline/status tags (e.g. `<hy-img>`, `<hy-status>`) when a bot's
+ * `editRequest` regex/Lua script strips them from older assistant messages while
+ * keeping them on the newest assistant message(s), preserving prefix KV cache.
+ */
+function restoreSlidingStrippedAssistantTags(preEditMessages, postEditMessages) {
+    if (!Array.isArray(preEditMessages) || !Array.isArray(postEditMessages) || !preEditMessages.length || !postEditMessages.length) {
+        return postEditMessages;
+    }
+
+    const preAssts = [];
+    for (let i = 0; i < preEditMessages.length; i += 1) {
+        const m = preEditMessages[i];
+        if (m && m.role === 'assistant') preAssts.push({ msg: m, idx: i });
+    }
+    const postAssts = [];
+    for (let i = 0; i < postEditMessages.length; i += 1) {
+        const m = postEditMessages[i];
+        if (m && m.role === 'assistant') postAssts.push({ msg: m, idx: i });
+    }
+    if (preAssts.length < 2 || postAssts.length < 2) return postEditMessages;
+
+    const memoToPreIdx = new Map();
+    for (let i = 0; i < preAssts.length; i += 1) {
+        const memo = String(preAssts[i].msg.memo || '').trim();
+        if (memo && !memoToPreIdx.has(memo)) memoToPreIdx.set(memo, i);
+    }
+
+    const usedPre = new Set();
+    let seqCursor = 0;
+    const pairs = [];
+    const preNormCache = preAssts.map((item) => stripAllXmlTagsNormalized(item.msg.content));
+
+    for (const postItem of postAssts) {
+        const postMemo = String(postItem.msg.memo || '').trim();
+        let matchedPreIdx = -1;
+        if (postMemo && memoToPreIdx.has(postMemo)) {
+            const candidate = memoToPreIdx.get(postMemo);
+            if (!usedPre.has(candidate)) matchedPreIdx = candidate;
+        }
+        if (matchedPreIdx < 0) {
+            const postNorm = stripAllXmlTagsNormalized(postItem.msg.content);
+            for (let j = seqCursor; j < preAssts.length; j += 1) {
+                if (usedPre.has(j)) continue;
+                if (preNormCache[j] === postNorm) {
+                    matchedPreIdx = j;
+                    break;
+                }
+            }
+            if (matchedPreIdx < 0 && postNorm.length >= 24) {
+                const probe = postNorm.slice(0, 40);
+                for (let j = seqCursor; j < preAssts.length; j += 1) {
+                    if (usedPre.has(j)) continue;
+                    if (preNormCache[j].includes(probe) || (preNormCache[j].length >= 24 && postNorm.includes(preNormCache[j].slice(0, 40)))) {
+                        matchedPreIdx = j;
+                        break;
+                    }
+                }
+            }
+        }
+        if (matchedPreIdx >= 0) {
+            usedPre.add(matchedPreIdx);
+            seqCursor = Math.max(seqCursor, matchedPreIdx + 1);
+            pairs.push({
+                pre: preAssts[matchedPreIdx].msg,
+                post: postItem.msg,
+                postMsgIdx: postItem.idx,
+            });
+        }
+    }
+
+    if (pairs.length < 2) return postEditMessages;
+
+    const systemTagSchemas = new Set();
+    for (const m of postEditMessages) {
+        if (!m || m.role !== 'system') continue;
+        for (const t of extractXmlTagNames(m.content)) {
+            systemTagSchemas.add(t);
+        }
+    }
+
+    const lastIdx = pairs.length - 1;
+    const tagStats = new Map();
+    const ensureStat = (tag) => {
+        if (!tagStats.has(tag)) {
+            tagStats.set(tag, {
+                keptIndices: [],
+                strippedIndices: [],
+                preHadOnLast: false,
+                postKeptOnLast: false,
+            });
+        }
+        return tagStats.get(tag);
+    };
+
+    for (let p = 0; p < pairs.length; p += 1) {
+        const preContent = String(pairs[p].pre.content || '');
+        const postContent = String(pairs[p].post.content || '');
+        const preTags = extractXmlTagNames(preContent);
+        for (const tag of preTags) {
+            const st = ensureStat(tag);
+            const presentInPost = new RegExp(`<${escapeRegExpLiteral(tag)}(?=[\\s>/])`, 'i').test(postContent);
+            if (p === lastIdx) st.preHadOnLast = true;
+            if (presentInPost) {
+                st.keptIndices.push(p);
+                if (p === lastIdx) st.postKeptOnLast = true;
+            } else {
+                st.strippedIndices.push(p);
+            }
+        }
+    }
+
+    const anyTagKeptOnLast = Array.from(tagStats.values()).some((st) => st.keptIndices.includes(lastIdx));
+    const slidingTags = new Set();
+    for (const [tag, st] of tagStats.entries()) {
+        if (!st.strippedIndices.length) continue;
+        // Uniform removal (including the newest assistant turn) is intentional and cache-safe
+        if (st.preHadOnLast && !st.postKeptOnLast) continue;
+        const maxKept = st.keptIndices.length ? Math.max(...st.keptIndices) : -1;
+        const maxStripped = Math.max(...st.strippedIndices);
+        if (maxKept > maxStripped) {
+            slidingTags.add(tag);
+            continue;
+        }
+        if (st.strippedIndices.every((idx) => idx < lastIdx) && !st.preHadOnLast && systemTagSchemas.has(tag) && (anyTagKeptOnLast || tag.includes('-'))) {
+            slidingTags.add(tag);
+        }
+    }
+
+    if (!slidingTags.size) return postEditMessages;
+
+    const slidingAlt = Array.from(slidingTags).map(escapeRegExpLiteral).join('|');
+    const slidingTokenRe = new RegExp(`<(?:${slidingAlt})\\b[^>]*>[\\s\\S]*?<\\/(?:${slidingAlt})\\s*>|<(?:${slidingAlt})\\b[^>]*\\/?>`, 'gi');
+
+    let changed = false;
+    const out = postEditMessages.slice();
+
+    for (let p = 0; p < pairs.length; p += 1) {
+        const { pre, post, postMsgIdx } = pairs[p];
+        const preContent = String(pre.content || '');
+        const postContent = String(post.content || '');
+        const preTags = extractXmlTagNames(preContent);
+        const lostSliding = Array.from(slidingTags).some((t) => preTags.has(t) && !new RegExp(`<${escapeRegExpLiteral(t)}(?=[\\s>/])`, 'i').test(postContent));
+        if (!lostSliding) continue;
+
+        if (normalizeParagraphSpacing(removeTagNamesFromText(preContent, slidingTags)) === normalizeParagraphSpacing(postContent)) {
+            if (postContent !== preContent) {
+                out[postMsgIdx] = { ...post, content: preContent };
+                changed = true;
+            }
+            continue;
+        }
+
+        // Mixed edits: re-insert each removed sliding tag near its original surrounding anchor
+        let nextContent = postContent;
+        const matches = Array.from(preContent.matchAll(slidingTokenRe));
+        for (const m of matches) {
+            const rawTag = m[0];
+            const tagNameMatch = rawTag.match(/^<([a-zA-Z][a-zA-Z0-9_-]*)/);
+            const tagName = tagNameMatch ? tagNameMatch[1].toLowerCase() : '';
+            if (!tagName || nextContent.includes(rawTag)) continue;
+
+            const beforePlain = removeTagNamesFromText(preContent.slice(0, m.index), slidingTags).trimEnd();
+            const afterPlain = removeTagNamesFromText(preContent.slice(m.index + rawTag.length), slidingTags).trimStart();
+            if (!afterPlain) {
+                nextContent = `${nextContent.trimEnd()}\n\n${rawTag}`;
+                continue;
+            }
+            const anchor = beforePlain.slice(-36).trim();
+            const anchorIdx = anchor.length >= 8 ? nextContent.lastIndexOf(anchor) : -1;
+            if (anchorIdx >= 0) {
+                const insertPos = anchorIdx + anchor.length;
+                nextContent = `${nextContent.slice(0, insertPos).trimEnd()}\n\n${rawTag}\n\n${nextContent.slice(insertPos).trimStart()}`;
+            } else {
+                nextContent = `${nextContent.trimEnd()}\n\n${rawTag}`;
+            }
+        }
+        if (nextContent !== postContent) {
+            out[postMsgIdx] = { ...post, content: nextContent };
+            changed = true;
+        }
+    }
+
+    return changed ? out : postEditMessages;
+}
+
+const PRESET_FINAL_LOCK_RE = /\[LEAVE FINAL EXECUTION CHECK\b|\[LEAVE OOC COMMITMENT LOCK\b|\[TWO-PASS EDITORIAL POLISH\b|\[FINAL OUTPUT LOCK\b|\[HARD STOP CHECK\]|HAYAKU SIDE-WRITE|\[ARAYA_PACKET_GUIDE\]/i;
+const SYNTHETIC_BOT_USER_STRICT_RE = /^\s*\[[^\]\n]{2,80}\]\s*(?:\n\s*[\[{"]|\s*[\[{])/;
+const SYNTHETIC_BOT_USER_HEADER_RE = /^\s*\[(?:Hyeyeon|Status|System|Memory|Turning-point|Event|Relationship|Inner|Life|Scene)\b[^\]\n]*\]/i;
+
+function isSyntheticBotUserMessage(content, memo, realUserMemos) {
+    const trimmedMemo = String(memo || '').trim();
+    if (realUserMemos && realUserMemos.size > 0 && trimmedMemo && realUserMemos.has(trimmedMemo)) {
+        return false;
+    }
+    const text = String(content || '');
+    return SYNTHETIC_BOT_USER_STRICT_RE.test(text) || SYNTHETIC_BOT_USER_HEADER_RE.test(text);
+}
+
+function splitStaticAndDynamicSceneTrailer(content) {
+    const text = String(content || '');
+    if (text.length < 500) {
+        return { staticCandidate: text, dynamicNote: '' };
+    }
+    const match = text.match(/\n([^\n]*(?:\b(?:now|currently|today)\s*:|현재\s*:)[^\n]{1,140})\s*$/i);
+    if (!match) {
+        return { staticCandidate: text, dynamicNote: '' };
+    }
+    const staticCandidate = text.slice(0, match.index).trimEnd();
+    const trailerLine = String(match[1] || '').trim();
+    if (!staticCandidate || !trailerLine) {
+        return { staticCandidate: text, dynamicNote: '' };
+    }
+    const firstLine = staticCandidate.split(/\r?\n/, 1)[0].trim();
+    const bracketMatch = firstLine.match(/^\[([^\]\n]{2,64})\]$/);
+    const dynamicHeader = bracketMatch ? `[${bracketMatch[1]} — current]` : '[Scene status — current]';
+    return {
+        staticCandidate,
+        dynamicNote: `${dynamicHeader}\n${trailerLine}`,
+    };
+}
+
+function isStaticHoistableBotBlock(text) {
+    const s = String(text || '');
+    if (s.length < 300) return false;
+    if (/\b(?:19|20)\d{2}[./-]\d{1,2}[./-]\d{1,2}\b/.test(s)) return false;
+    if (/\bCommitted affection:\s*\d+|\bday\s+\d+\s+of\s+\d+|\bWeather now\b|\bCurrent event:\s*|\bHer situation now\b|^\s*Events:\s*\n-\s*20\d{2}/im.test(s)) return false;
+    if (/\{"(?:latest|exam|relationship|work|axis)"\s*:/i.test(s)) return false;
+    return /opening scenario|Scenario-only entry|pictures in the story|scene status|Profile picture KEYs|PICTURES\s*\(|OUTFITS\s*\(|PLACES\s*\(|At the very end of every reply|<[a-z][a-z0-9]*-[a-z0-9_-]+\s/i.test(s);
+}
+
+/**
+ * Normalizes post-chat bot injections so static schemas hoist before chat history,
+ * dynamic state blocks & demoted synthetic `user` payloads sit before the latest real user input,
+ * and preset final-execution locks remain alone at the very end.
+ */
+function normalizePostChatBotInjections(messages, { preEditMessages = [], stagedUserChatId = '', userText = '' } = {}) {
+    if (!Array.isArray(messages) || !messages.length) return messages;
+
+    const realUserMemos = new Set();
+    if (stagedUserChatId) realUserMemos.add(String(stagedUserChatId).trim());
+    const preUserContents = new Set();
+    let lastPreRealUser = null;
+    if (Array.isArray(preEditMessages)) {
+        for (const pm of preEditMessages) {
+            if (!pm || pm.role !== 'user') continue;
+            if (isSyntheticBotUserMessage(pm.content, pm.memo, null)) continue;
+            const pmMemo = String(pm.memo || '').trim();
+            if (pmMemo) realUserMemos.add(pmMemo);
+            const pmTrim = String(pm.content || '').trim();
+            if (pmTrim) preUserContents.add(pmTrim);
+            lastPreRealUser = pm;
+        }
+    }
+
+    let firstChatIdx = -1;
+    for (let i = 0; i < messages.length; i += 1) {
+        const m = messages[i];
+        if (!m) continue;
+        if (m.role === 'assistant') {
+            firstChatIdx = i;
+            break;
+        }
+        if (m.role === 'user' && !isSyntheticBotUserMessage(m.content, m.memo, realUserMemos)) {
+            firstChatIdx = i;
+            break;
+        }
+    }
+
+    if (firstChatIdx < 0) {
+        let mutatedNoChat = false;
+        const outNoChat = messages.map((m) => {
+            if (m && m.role === 'user' && isSyntheticBotUserMessage(m.content, m.memo, realUserMemos)) {
+                mutatedNoChat = true;
+                return { ...m, role: 'system' };
+            }
+            return m;
+        });
+        return mutatedNoChat ? outNoChat : messages;
+    }
+
+    let lastRealUserIdx = -1;
+    const cleanStagedId = String(stagedUserChatId || '').trim();
+    const cleanUserText = String(userText || '').trim();
+
+    if (cleanStagedId) {
+        for (let i = messages.length - 1; i >= firstChatIdx; i -= 1) {
+            const m = messages[i];
+            if (m && m.role === 'user' && String(m.memo || '').trim() === cleanStagedId) {
+                lastRealUserIdx = i;
+                break;
+            }
+        }
+    }
+    if (lastRealUserIdx < 0 && cleanUserText) {
+        for (let i = messages.length - 1; i >= firstChatIdx; i -= 1) {
+            const m = messages[i];
+            if (m && m.role === 'user' && String(m.content || '').trim() === cleanUserText) {
+                lastRealUserIdx = i;
+                break;
+            }
+        }
+    }
+    if (lastRealUserIdx < 0 && lastPreRealUser) {
+        const preMemo = String(lastPreRealUser.memo || '').trim();
+        const preText = String(lastPreRealUser.content || '').trim();
+        for (let i = messages.length - 1; i >= firstChatIdx; i -= 1) {
+            const m = messages[i];
+            if (!m || m.role !== 'user') continue;
+            if ((preMemo && String(m.memo || '').trim() === preMemo) || (preText && String(m.content || '').trim() === preText)) {
+                lastRealUserIdx = i;
+                break;
+            }
+        }
+    }
+    if (lastRealUserIdx < 0) {
+        for (let i = messages.length - 1; i >= firstChatIdx; i -= 1) {
+            const m = messages[i];
+            if (m && m.role === 'user' && !isSyntheticBotUserMessage(m.content, m.memo, realUserMemos)) {
+                lastRealUserIdx = i;
+                break;
+            }
+        }
+    }
+
+    let lastChatIdx = -1;
+    for (let i = messages.length - 1; i >= firstChatIdx; i -= 1) {
+        const m = messages[i];
+        if (!m) continue;
+        if (m.role === 'assistant' || (m.role === 'user' && !isSyntheticBotUserMessage(m.content, m.memo, realUserMemos))) {
+            lastChatIdx = i;
+            break;
+        }
+    }
+
+    const tailStartIdx = lastRealUserIdx >= 0 ? lastRealUserIdx + 1 : (lastChatIdx >= 0 ? lastChatIdx + 1 : messages.length);
+    if (tailStartIdx >= messages.length) return messages;
+
+    const hoistedStaticBlocks = [];
+    const preUserDynamicBlocks = [];
+    const postUserLocks = [];
+
+    for (const m of messages.slice(tailStartIdx)) {
+        if (!m || typeof m !== 'object') continue;
+        const content = String(m.content || '');
+        if (PRESET_FINAL_LOCK_RE.test(content)) {
+            postUserLocks.push(m);
+            continue;
+        }
+        if (m.role === 'user') {
+            const memoStr = String(m.memo || '').trim();
+            const isKnownRealUser = Boolean(
+                (memoStr && realUserMemos.has(memoStr)) ||
+                (!Array.isArray(preEditMessages) || !preEditMessages.length
+                    ? !isSyntheticBotUserMessage(content, memoStr, realUserMemos)
+                    : (preUserContents.has(content.trim()) && !isSyntheticBotUserMessage(content, memoStr, realUserMemos)))
+            );
+            if (!isKnownRealUser || isSyntheticBotUserMessage(content, memoStr, realUserMemos)) {
+                preUserDynamicBlocks.push({ ...m, role: 'system' });
+            } else {
+                postUserLocks.push(m);
+            }
+            continue;
+        }
+        if (m.role === 'system') {
+            const { staticCandidate, dynamicNote } = splitStaticAndDynamicSceneTrailer(content);
+            if (isStaticHoistableBotBlock(staticCandidate)) {
+                hoistedStaticBlocks.push(dynamicNote ? { ...m, content: staticCandidate } : m);
+                if (dynamicNote) {
+                    preUserDynamicBlocks.push({ role: 'system', content: dynamicNote });
+                }
+            } else {
+                preUserDynamicBlocks.push(m);
+            }
+            continue;
+        }
+        postUserLocks.push(m);
+    }
+
+    const prefixSys = messages.slice(0, firstChatIdx).map((m) => ({ ...m }));
+    if (hoistedStaticBlocks.length && prefixSys.length && prefixSys[prefixSys.length - 1]._cachePoint) {
+        delete prefixSys[prefixSys.length - 1]._cachePoint;
+        const lastHoistedIdx = hoistedStaticBlocks.length - 1;
+        hoistedStaticBlocks[lastHoistedIdx] = { ...hoistedStaticBlocks[lastHoistedIdx], _cachePoint: true };
+    }
+
+    const chatBody = messages.slice(firstChatIdx, lastRealUserIdx >= 0 ? lastRealUserIdx : tailStartIdx);
+    const result = [
+        ...prefixSys,
+        ...hoistedStaticBlocks,
+        ...chatBody,
+        ...preUserDynamicBlocks,
+        ...(lastRealUserIdx >= 0 ? [messages[lastRealUserIdx]] : []),
+        ...postUserLocks,
+    ];
+
+    const unchanged = result.length === messages.length && result.every((m, idx) => (
+        m === messages[idx] ||
+        (m && messages[idx] && m.role === messages[idx].role && m.content === messages[idx].content && Boolean(m._cachePoint) === Boolean(messages[idx]._cachePoint))
+    ));
+    return unchanged ? messages : result;
+}
+
+const ARAYA_TRANSIENT_HOOK_RE = /답을 기다|전송 후.*기다|기다리는 중|신호가 바뀌|건너려 함|따라 나와|동행해야|메뉴를 골라|화면 꺼지기 전|waiting for (?:a )?reply|waiting for the (?:signal|light)|about to cross|follow (?:her|him) down/i;
+const ARAYA_LONG_TERM_HOOK_RE = /시험|합격|마감|기한|돌려주|비밀|빚|약속|계약|목표|계획|exam|deadline|promise|secret|return|plan/i;
+
+/**
+ * Prunes superseded transient scene-local `[P]` hooks inside `<ARAYA_MEMORY>` blocks
+ * while preserving genuine long-term hooks/promises/goals and recent turns.
+ */
+function pruneStaleArayaPendingHooks(messages) {
+    if (!Array.isArray(messages) || !messages.length) return messages;
+
+    let sawFirstUser = false;
+    let assistantAfterFirstUser = 0;
+    for (const m of messages) {
+        if (!m) continue;
+        if (m.role === 'user') {
+            sawFirstUser = true;
+        } else if (m.role === 'assistant' && sawFirstUser) {
+            assistantAfterFirstUser += 1;
+        }
+    }
+
+    let changed = false;
+    const out = messages.map((m) => {
+        if (!m || m.role !== 'system' || typeof m.content !== 'string') return m;
+        const src = m.content;
+        const blockMatch = src.match(/<ARAYA_MEMORY>\r?\n([\s\S]*?)\r?\n<\/ARAYA_MEMORY>/);
+        if (!blockMatch) return m;
+
+        const inner = blockMatch[1];
+        let maxTurnTag = 0;
+        for (const tm of inner.matchAll(/\[T(\d+)\]/g)) {
+            const n = Number(tm[1]);
+            if (Number.isFinite(n) && n > maxTurnTag) maxTurnTag = n;
+        }
+        const latestTurn = Math.max(assistantAfterFirstUser, maxTurnTag);
+
+        const axisStartIdx = inner.indexOf('[AXIS SUMMARY]');
+        if (axisStartIdx < 0) return m;
+
+        const nextTopSectionMatch = inner.slice(axisStartIdx + '[AXIS SUMMARY]'.length).match(/\n\[(?:ACTIVE SCENE|STORY ARCS|PAST EPISODES)\]/);
+        const axisEndIdx = nextTopSectionMatch
+            ? axisStartIdx + '[AXIS SUMMARY]'.length + nextTopSectionMatch.index
+            : inner.length;
+        const axisSegment = inner.slice(axisStartIdx, axisEndIdx);
+
+        const pMatch = axisSegment.match(/(?:^|\n)\[P\]\r?\n([\s\S]*?)(?=\n\[(?:E|W|N|P)\]|$)/);
+        if (!pMatch) return m;
+
+        const pLines = pMatch[1].split(/\r?\n/);
+        const keptLines = [];
+        let prunedAny = false;
+        for (const line of pLines) {
+            const itemMatch = line.match(/^\s*-\s*\[T(\d+)\]\s*(.+)$/);
+            if (itemMatch) {
+                const turnNum = Number(itemMatch[1]);
+                const body = itemMatch[2];
+                const turnAge = latestTurn - turnNum;
+                if (turnAge >= 3 && ARAYA_TRANSIENT_HOOK_RE.test(body) && !ARAYA_LONG_TERM_HOOK_RE.test(body)) {
+                    prunedAny = true;
+                    continue;
+                }
+            }
+            if (line.trim()) keptLines.push(line);
+        }
+        if (!prunedAny) return m;
+
+        const pBlockFull = pMatch[0];
+        const pBlockStartInAxis = pMatch.index;
+        const pReplacement = keptLines.length
+            ? `${pBlockFull.startsWith('\n') ? '\n' : ''}[P]\n${keptLines.join('\n')}`
+            : '';
+        let nextAxis = axisSegment.slice(0, pBlockStartInAxis) + pReplacement + axisSegment.slice(pBlockStartInAxis + pBlockFull.length);
+        if (!/\n?\[(?:E|W|N|P)\]\r?\n/.test(nextAxis)) {
+            nextAxis = '';
+        }
+
+        const nextInner = (inner.slice(0, axisStartIdx) + nextAxis + inner.slice(axisEndIdx))
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+        const nextBlock = `<ARAYA_MEMORY>\n${nextInner}\n</ARAYA_MEMORY>`;
+        const nextContent = src.slice(0, blockMatch.index) + nextBlock + src.slice(blockMatch.index + blockMatch[0].length);
+        if (nextContent === src) return m;
+        changed = true;
+        return { ...m, content: nextContent };
+    });
+
+    return changed ? out : messages;
+}
+
 function stripReasoningTagsFromHistory(text) {
     return String(text || '')
         .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
@@ -6576,6 +7113,31 @@ async function executeDirectModelTurn({
     });
 }
 
+async function finalizeDirectRequestMessages({ msgs, modAdapter = null, adapter = null, stagedUserChatId = '', userText = '' } = {}) {
+    let out = Array.isArray(msgs) ? msgs : [];
+    if (modAdapter) {
+        const preEditMsgs = out.map((m) => ({ ...m }));
+        out = await modAdapter.runEditPhase('editRequest', out);
+        out = restoreSlidingStrippedAssistantTags(preEditMsgs, out);
+        out = normalizePostChatBotInjections(out, {
+            preEditMessages: preEditMsgs,
+            stagedUserChatId,
+            userText,
+        });
+    } else {
+        out = normalizePostChatBotInjections(out, {
+            stagedUserChatId,
+            userText,
+        });
+    }
+    if (adapter) {
+        out = await adapter.runBeforeRequest(out, 'model');
+    }
+    out = pruneStaleArayaPendingHooks(out);
+    out = reconcileLeaveHayakuFooterContract(out);
+    return out;
+}
+
 // ================= Direct Remote Chat (for non-PC-active chars) =================
 async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = state.snapshot) {
     const profile = getActiveProfile();
@@ -6666,13 +7228,13 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
             modelName: profile.model || '',
         });
 
-        if (modAdapter) {
-            msgs = await modAdapter.runEditPhase('editRequest', msgs);
-        }
-        if (adapter) {
-            msgs = await adapter.runBeforeRequest(msgs, 'model');
-        }
-        msgs = reconcileLeaveHayakuFooterContract(msgs);
+        msgs = await finalizeDirectRequestMessages({
+            msgs,
+            modAdapter,
+            adapter,
+            stagedUserChatId: tCtx1.stagedUserChatId || '',
+            userText: effectiveUserText,
+        });
 
         const finalMsgs = applyPromptOverride(msgs, profile);
         console.log(`[DirectChat] char#${charIndex} chat#${chatIndex} via ${profile.name} (${profile.model}) preset=${preset ? preset.name : 'off'} hist=${history.length}/${sourceHistory.length}(${normalizeDirectHistoryMode(config.directHistoryMode)}) pipe=${normalizeDirectPipelineMode(config.directPipelineMode)}${adapter ? ' +plugins' : ''}`);
@@ -6774,6 +7336,20 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
     const modAdapter = activeModuleAdapter;
 
     state.directGenerating = true;
+    let savedRerollTail = null;
+    const restoreRerollTail = (targetChatObj, nextReply = null) => {
+        if (!targetChatObj || !savedRerollTail) return;
+        const head = Array.isArray(targetChatObj.message) ? targetChatObj.message.slice(0, msgIndex) : [];
+        const tail = JSON.parse(JSON.stringify(savedRerollTail));
+        if (nextReply !== null && tail[0]) {
+            tail[0].data = String(nextReply ?? '');
+            if (!tail[0].chatId) tail[0].chatId = crypto.randomUUID();
+        }
+        targetChatObj.message = [...head, ...tail];
+        if (adapter && typeof adapter.setTurnObjects === 'function') {
+            adapter.setTurnObjects({ chatObj: targetChatObj });
+        }
+    };
     try {
         if (adapter) {
             await adapter.prepareTurn(charIndex, chatIndex, snap);
@@ -6784,6 +7360,13 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
                 }
                 if (tCtx0.chatObj.useLocallySetGlobalVariables && snap.localToggleValues && typeof snap.localToggleValues === 'object') {
                     tCtx0.chatObj.GLGlobalVariables = { ...(tCtx0.chatObj.GLGlobalVariables || {}), ...snap.localToggleValues };
+                }
+            }
+            if (tCtx0.chatObj && Array.isArray(tCtx0.chatObj.message) && msgIndex >= 0 && msgIndex < tCtx0.chatObj.message.length) {
+                savedRerollTail = JSON.parse(JSON.stringify(tCtx0.chatObj.message.slice(msgIndex)));
+                tCtx0.chatObj.message = tCtx0.chatObj.message.slice(0, msgIndex);
+                if (typeof adapter.setTurnObjects === 'function') {
+                    adapter.setTurnObjects({ chatObj: tCtx0.chatObj });
                 }
             }
             if (modAdapter) {
@@ -6811,44 +7394,56 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
             pinnedLoreUids: (config.pinnedLoreEntries && config.pinnedLoreEntries[loreKey]) || [],
             modelName: profile.model || '',
         });
-        if (modAdapter) {
-            msgs = await modAdapter.runEditPhase('editRequest', msgs);
-        }
-        if (adapter) {
-            msgs = await adapter.runBeforeRequest(msgs, 'model');
-        }
-        msgs = reconcileLeaveHayakuFooterContract(msgs);
+        let finalReply = '';
+        try {
+            msgs = await finalizeDirectRequestMessages({
+                msgs,
+                modAdapter,
+                adapter,
+                stagedUserChatId: '',
+                userText: '',
+            });
 
-        const finalMsgs = applyPromptOverride(msgs, profile);
-        console.log(`[DirectReroll] char#${charIndex} chat#${chatIndex} msg#${msgIndex} via ${profile.name} (${profile.model}) preset=${preset ? preset.name : 'off'} hist=${prior.length}/${sourcePrior.length}${adapter ? ' +plugins' : ''}`);
-        const result = await executeDirectModelTurn({
-            profile,
-            preset,
-            snap,
-            historyMessages: prior,
-            userText: '',
-            builtMessages: msgs,
-            finalMsgs,
-            charIndex,
-            chatIndex,
-            source: 'direct_reroll',
-            adapter,
-        });
-        let finalReply = result.text;
-        if (modAdapter) {
-            finalReply = await modAdapter.runEditPhase('editOutput', finalReply);
+            const finalMsgs = applyPromptOverride(msgs, profile);
+            console.log(`[DirectReroll] char#${charIndex} chat#${chatIndex} msg#${msgIndex} via ${profile.name} (${profile.model}) preset=${preset ? preset.name : 'off'} hist=${prior.length}/${sourcePrior.length}${adapter ? ' +plugins' : ''}`);
+            const result = await executeDirectModelTurn({
+                profile,
+                preset,
+                snap,
+                historyMessages: prior,
+                userText: '',
+                builtMessages: msgs,
+                finalMsgs,
+                charIndex,
+                chatIndex,
+                source: 'direct_reroll',
+                adapter,
+            });
+            finalReply = result.text;
+            if (modAdapter) {
+                finalReply = await modAdapter.runEditPhase('editOutput', finalReply);
+            }
+            if (adapter) {
+                finalReply = await adapter.runAfterRequest(finalReply, 'model');
+            }
+            finalReply = dedupeTrailingStatusLines(finalReply);
+        } catch (err) {
+            if (adapter) {
+                restoreRerollTail(adapter.getTurnContext().chatObj, null);
+            }
+            throw err;
         }
-        if (adapter) {
-            finalReply = await adapter.runAfterRequest(finalReply, 'model');
-        }
-        finalReply = dedupeTrailingStatusLines(finalReply);
 
         if (adapter) {
             const tCtxPre = adapter.getTurnContext();
-            if (tCtxPre.chatObj && Array.isArray(tCtxPre.chatObj.message) && tCtxPre.chatObj.message[msgIndex]) {
-                tCtxPre.chatObj.message[msgIndex].data = String(finalReply ?? '');
-                if (!tCtxPre.chatObj.message[msgIndex].chatId) {
-                    tCtxPre.chatObj.message[msgIndex].chatId = crypto.randomUUID();
+            if (tCtxPre.chatObj) {
+                if (savedRerollTail) {
+                    restoreRerollTail(tCtxPre.chatObj, finalReply);
+                } else if (Array.isArray(tCtxPre.chatObj.message) && tCtxPre.chatObj.message[msgIndex]) {
+                    tCtxPre.chatObj.message[msgIndex].data = String(finalReply ?? '');
+                    if (!tCtxPre.chatObj.message[msgIndex].chatId) {
+                        tCtxPre.chatObj.message[msgIndex].chatId = crypto.randomUUID();
+                    }
                 }
             }
             if (modAdapter) {
@@ -23949,6 +24544,9 @@ module.exports = {
     selectCacheFriendlyHistory,
     detectLeaveModelAdapterCode,
     reconcileLeaveHayakuFooterContract,
+    restoreSlidingStrippedAssistantTags,
+    normalizePostChatBotInjections,
+    pruneStaleArayaPendingHooks,
     stripReasoningTagsFromHistory,
     stripAuxBlocksForLoreScan,
     stripAuxBlocksFromProse,
