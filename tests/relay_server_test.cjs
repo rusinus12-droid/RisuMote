@@ -6781,3 +6781,41 @@ test('empty input sends the continuation line, and reply requests can be cancell
         await new Promise((r) => upstream.close(r));
     }
 });
+
+test('asset-fit-original defaults cropped bot assets to top/face framing without affecting #botBgHost', async () => {
+    const server = relay.createRelayServer({ token: 'asset-orig-top-token' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+        const res = await requestHttp(port, { path: '/' });
+        assert.equal(res.status, 200);
+        const html = res.body;
+
+        // 1) CSS includes #tab-chat scoped top-alignment rules and updates .image-container baseline
+        assert.ok(html.includes('.rs-bot-html .image-container { max-width:100% !important; min-height:200px; background-size:cover; background-position:center top;'));
+        assert.ok(html.includes('html body.asset-fit-original #tab-chat .rs-bot-html .image-container'));
+        assert.ok(html.includes('html body.asset-fit-original #tab-chat .rs-bot-html [data-rs-asset-orig-bg="1"]'));
+        assert.ok(html.includes('background-position:center top !important;'));
+        assert.ok(html.includes('html body.asset-fit-original #tab-chat .rs-bot-html img[data-rs-asset-orig-img="1"]'));
+        assert.ok(html.includes('object-position:center top !important;'));
+        assert.ok(html.includes('html body.asset-fit-original #tab-chat .rs-bot-html [data-rs-asset-orig-box="1"]'));
+        assert.ok(html.includes('align-items:flex-start !important;'));
+        assert.ok(html.includes('html body.asset-fit-original #tab-chat .rs-bot-html img[data-rs-asset-orig-realign="1"]'));
+        assert.ok(!/html body\.asset-fit-original[^\{]*#botBgHost/.test(html), 'Original framing rules must stay scoped inside #tab-chat and not override #botBgHost');
+
+        // 2) Inline script toggles asset-fit-original, marks data-rs-asset-orig-* attributes, and compiles cleanly
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch);
+        const script = scriptMatch[1];
+        assert.ok(script.includes("document.body.classList.toggle('asset-fit-original', uiPref.assetFit === 'original');"));
+        assert.ok(script.includes('data-rs-asset-orig-img'));
+        assert.ok(script.includes('data-rs-asset-orig-box'));
+        assert.ok(script.includes('data-rs-asset-orig-colbox'));
+        assert.ok(script.includes('data-rs-asset-orig-realign'));
+        assert.ok(script.includes('data-rs-asset-orig-bg'));
+        new vm.Script(script, { filename: 'webapp-asset-fit-original.js' });
+    } finally {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+    }
+});

@@ -8335,7 +8335,7 @@ function renderWebApp() {
   .rs-bot-html .rs-prose-seg { white-space:pre-wrap; }
   .rs-bot-html img { max-width:100%; height:auto; border-radius:12px; }
   .rs-bot-html .msg-img { max-height:none; }
-  .rs-bot-html .image-container { max-width:100% !important; min-height:200px; background-size:cover; background-position:center 15%; border-radius:14px; }
+  .rs-bot-html .image-container { max-width:100% !important; min-height:200px; background-size:cover; background-position:center top; border-radius:14px; }
   .book-columns .rs-bot-html .image-container {
     width:100% !important; max-width:100% !important;
     height:min(38vh, 360px, calc(var(--book-col-h, 540px) - 96px)) !important; min-height:min(180px, calc(var(--book-col-h, 540px) - 96px)) !important; max-height:min(46vh, calc(var(--book-col-h, 540px) - 96px)) !important;
@@ -8370,6 +8370,29 @@ function renderWebApp() {
   }
   body.asset-fit-compact .book-columns .rs-bot-html [data-rs-asset-fit-bg="1"] {
     max-width:100% !important; height:min(34vh, 250px, calc(var(--book-col-h, 540px) - 96px)) !important; max-height:min(34vh, 250px, calc(var(--book-col-h, 540px) - 96px)) !important;
+  }
+  html body.asset-fit-original #tab-chat .rs-bot-html .image-container,
+  html body.asset-fit-original #tab-chat .rs-bot-html [data-rs-bg-img="1"],
+  html body.asset-fit-original #tab-chat .rs-bot-html [data-rs-asset-orig-bg="1"] {
+    background-position:center top !important;
+  }
+  html body.asset-fit-original #tab-chat .rs-bot-html img {
+    object-position:center top;
+  }
+  html body.asset-fit-original #tab-chat .rs-bot-html img[data-rs-asset-orig-img="1"] {
+    object-position:center top !important;
+  }
+  html body.asset-fit-original #tab-chat .rs-bot-html [data-rs-asset-orig-box="1"] {
+    align-items:flex-start !important;
+    align-content:flex-start !important;
+  }
+  html body.asset-fit-original #tab-chat .rs-bot-html [data-rs-asset-orig-colbox="1"] {
+    justify-content:flex-start !important;
+  }
+  html body.asset-fit-original #tab-chat .rs-bot-html img[data-rs-asset-orig-realign="1"] {
+    top:0 !important; bottom:auto !important; margin-top:0 !important;
+    left:0 !important; right:0 !important; margin-left:auto !important; margin-right:auto !important;
+    transform:none !important;
   }
   .book-columns .rs-bot-html img {
     max-height:min(56vh, calc(var(--book-col-h, 540px) - 96px)) !important;
@@ -10717,6 +10740,7 @@ function renderWebApp() {
     document.body.classList.toggle('asset-blur', uiPref.assetMode === 'blur');
     document.body.classList.toggle('asset-hide', uiPref.assetMode === 'hide');
     document.body.classList.toggle('asset-fit-compact', uiPref.assetFit !== 'original');
+    document.body.classList.toggle('asset-fit-original', uiPref.assetFit === 'original');
     document.body.classList.toggle('rs-zen-mode', Boolean(uiPref.zenMode));
     document.querySelectorAll('.theme-chip').forEach((c) => c.classList.toggle('active', c.getAttribute('data-theme-key') === uiPref.theme));
     document.body.classList.toggle('book-mode', isBookMode());
@@ -13108,6 +13132,7 @@ function renderWebApp() {
     const imgRect = imgEl.getBoundingClientRect();
     let clipBox = null;
     let clipRect = imgRect;
+    let clipCs = null;
     let anc = imgEl.parentElement;
     for (let hops = 0; hops < 3 && anc && anc !== botRoot; hops += 1) {
       if (anc.matches && anc.matches(BOT_FIT_IGNORE_SEL)) break;
@@ -13121,6 +13146,7 @@ function renderWebApp() {
         if (ar.height > 0 && (ar.height < imgRect.height - 6 || (ar.width >= 120 && ar.height <= ar.width * 0.72))) {
           clipBox = anc;
           clipRect = ar;
+          clipCs = acs;
         }
       }
       anc = anc.parentElement;
@@ -13145,11 +13171,30 @@ function renderWebApp() {
     const checkRect = clipBox ? clipRect : imgRect;
     if (Math.max(checkRect.width, checkRect.height) < 88) return null;
     if (imgEl.complete && Math.min(checkRect.width, checkRect.height) < 40 && !clipBox) return null;
-    return { imgEl, clipBox };
+    const isColBox = Boolean(clipBox && clipCs && /^column/i.test(clipCs.flexDirection || ''));
+    const needsRealign = Boolean(
+      clipBox &&
+      imgRect.top < clipRect.top - 4 &&
+      (
+        (cs && parseFloat(cs.marginTop) < -4) ||
+        (cs && cs.position && cs.position !== 'static' && cs.top && cs.top !== 'auto' && parseFloat(cs.top) !== 0) ||
+        (cs && cs.transform && cs.transform !== 'none')
+      )
+    );
+    return { imgEl, clipBox, isColBox, needsRealign };
   }
 
   function applyCompactImgMark(m) {
     if (!m) return;
+    if (uiPref.assetFit === 'original') {
+      m.imgEl.setAttribute('data-rs-asset-orig-img', '1');
+      if (m.needsRealign) m.imgEl.setAttribute('data-rs-asset-orig-realign', '1');
+      if (m.clipBox) {
+        m.clipBox.setAttribute('data-rs-asset-orig-box', '1');
+        if (m.isColBox) m.clipBox.setAttribute('data-rs-asset-orig-colbox', '1');
+      }
+      return;
+    }
     m.imgEl.setAttribute('data-rs-asset-fit-img', '1');
     if (m.clipBox) m.clipBox.setAttribute('data-rs-asset-fit-box', '1');
   }
@@ -13157,7 +13202,7 @@ function renderWebApp() {
   const pendingImgFitSet = new Set();
   let pendingImgFitRaf = 0;
   function scheduleCompactImgFit(imgEl) {
-    if (!imgEl || !imgEl.isConnected || uiPref.assetFit === 'original') return;
+    if (!imgEl || !imgEl.isConnected) return;
     pendingImgFitSet.add(imgEl);
     if (pendingImgFitRaf) return;
     const schedule = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
@@ -13165,26 +13210,19 @@ function renderWebApp() {
       pendingImgFitRaf = 0;
       const queued = Array.from(pendingImgFitSet);
       pendingImgFitSet.clear();
-      if (uiPref.assetFit === 'original') return;
       const marks = [];
       for (const img of queued) {
         const m = evaluateCompactImgFit(img);
         if (m) marks.push(m);
       }
       for (const m of marks) applyCompactImgMark(m);
-      if (marks.length && isBookMode() && typeof scheduleBookRelayout === 'function') scheduleBookRelayout();
+      if (marks.length && uiPref.assetFit !== 'original' && isBookMode() && typeof scheduleBookRelayout === 'function') scheduleBookRelayout();
     });
   }
 
   let compactAssetFitRaf = 0;
   function scheduleCompactBotAssetFit(rootEl) {
     if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
-    if (uiPref.assetFit === 'original') {
-      if (compactAssetFitRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(compactAssetFitRaf);
-      compactAssetFitRaf = 0;
-      applyCompactBotAssetFit(rootEl);
-      return;
-    }
     if (compactAssetFitRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(compactAssetFitRaf);
     const schedule = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
     compactAssetFitRaf = schedule(() => {
@@ -13196,14 +13234,57 @@ function renderWebApp() {
   function applyCompactBotAssetFit(rootEl) {
     if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
     if (uiPref.assetFit === 'original') {
-      rootEl.querySelectorAll('[data-rs-asset-fit-box], [data-rs-asset-fit-img], [data-rs-asset-fit-bg]').forEach((el) => {
+      rootEl.querySelectorAll('[data-rs-asset-fit-box], [data-rs-asset-fit-img], [data-rs-asset-fit-bg], [data-rs-asset-orig-box], [data-rs-asset-orig-colbox], [data-rs-asset-orig-img], [data-rs-asset-orig-realign], [data-rs-asset-orig-bg]').forEach((el) => {
         el.removeAttribute('data-rs-asset-fit-box');
         el.removeAttribute('data-rs-asset-fit-img');
         el.removeAttribute('data-rs-asset-fit-bg');
+        el.removeAttribute('data-rs-asset-orig-box');
+        el.removeAttribute('data-rs-asset-orig-colbox');
+        el.removeAttribute('data-rs-asset-orig-img');
+        el.removeAttribute('data-rs-asset-orig-realign');
+        el.removeAttribute('data-rs-asset-orig-bg');
         if (el.style && el.style.removeProperty) el.style.removeProperty('--rs-fit-ar');
       });
+
+      const toMarkImg = [];
+      const toMarkBg = [];
+
+      rootEl.querySelectorAll('.rs-bot-html img').forEach((img) => {
+        if (img.closest(BOT_FIT_IGNORE_SEL)) return;
+        const mark = evaluateCompactImgFit(img);
+        if (mark) toMarkImg.push(mark);
+        if (!img.complete) {
+          img.addEventListener('load', () => scheduleCompactImgFit(img), { once: true });
+        }
+      });
+
+      rootEl.querySelectorAll('.rs-bot-html .image-container, .rs-bot-html [data-rs-bg-img="1"], .rs-bot-html div[style*="background"], .rs-bot-html span[style*="background"]').forEach((el) => {
+        if (el.closest(BOT_FIT_IGNORE_SEL)) return;
+        if (el.querySelector && (el.querySelector('img') || el.querySelector(BOT_FIT_INTERACTIVE_SEL))) return;
+        if ((el.textContent || '').trim().length > 48) return;
+        let cs = null;
+        try { cs = getComputedStyle(el); } catch (_) {}
+        const bgUrl = extractCssBgImageUrl(cs && cs.backgroundImage);
+        if (!bgUrl) return;
+        const r = el.getBoundingClientRect();
+        if (r.width < 88 || r.height < 44) return;
+        if ((cs && cs.backgroundSize === 'cover') || el.classList.contains('image-container') || el.getAttribute('data-rs-bg-img') === '1') {
+          toMarkBg.push(el);
+        }
+      });
+
+      for (const m of toMarkImg) applyCompactImgMark(m);
+      for (const el of toMarkBg) el.setAttribute('data-rs-asset-orig-bg', '1');
       return;
     }
+
+    rootEl.querySelectorAll('[data-rs-asset-orig-box], [data-rs-asset-orig-colbox], [data-rs-asset-orig-img], [data-rs-asset-orig-realign], [data-rs-asset-orig-bg]').forEach((el) => {
+      el.removeAttribute('data-rs-asset-orig-box');
+      el.removeAttribute('data-rs-asset-orig-colbox');
+      el.removeAttribute('data-rs-asset-orig-img');
+      el.removeAttribute('data-rs-asset-orig-realign');
+      el.removeAttribute('data-rs-asset-orig-bg');
+    });
 
     const toMarkImg = [];
     const toMarkBox = [];
