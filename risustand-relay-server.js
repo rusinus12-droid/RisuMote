@@ -2137,10 +2137,25 @@ function normalizeTurnMessages(messages, { assistantRole = 'assistant', ensureUs
     const sysBlocks = [];
     const turns = [];
     const turnCachePoints = [];
-    for (const m of Array.isArray(messages) ? messages : []) {
+    const list = Array.isArray(messages) ? messages : [];
+    // A mid-chat assistant anchor (e.g. a preset self-anchor) followed only by system locks must not
+    // become a trailing assistant prefill once those locks are hoisted. Keep such trailing system
+    // blocks as a final user turn (matching RisuAI's mid-chat system handling). A genuine prefill
+    // (assistant as the very last message) is left untouched.
+    let lastNonSysIdx = -1;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i] && list[i].role !== 'system') { lastNonSysIdx = i; break; }
+    }
+    const hasUserBeforeAnchor = lastNonSysIdx > 0 && list.slice(0, lastNonSysIdx).some((m) => m && m.role === 'user');
+    const trailingSysAfterAnchor = lastNonSysIdx >= 0
+        && list[lastNonSysIdx].role === 'assistant'
+        && hasUserBeforeAnchor
+        && list.slice(lastNonSysIdx + 1).some((m) => m && m.role === 'system' && normalizeMessageText(m.content).trim());
+    for (let mi = 0; mi < list.length; mi += 1) {
+        const m = list[mi];
         const txt = normalizeMessageText(m && m.content);
         const cp = Boolean(m && m._cachePoint);
-        if (m && m.role === 'system') {
+        if (m && m.role === 'system' && !(trailingSysAfterAnchor && mi > lastNonSysIdx)) {
             if (txt) {
                 sysParts.push(txt);
                 sysBlocks.push({ text: txt, cachePoint: cp });
@@ -2149,6 +2164,7 @@ function normalizeTurnMessages(messages, { assistantRole = 'assistant', ensureUs
             }
             continue;
         }
+        if (m && m.role === 'system' && !txt.trim()) continue;
         const role = m && m.role === 'assistant' ? assistantRole : 'user';
         const lastIdx = turns.length - 1;
         if (lastIdx >= 0 && turns[lastIdx].role === role) {

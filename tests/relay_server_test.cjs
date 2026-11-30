@@ -1137,8 +1137,8 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     const combinedDefault = defaultMsgs.map((m) => m.content).join('\n');
     assert.ok(!combinedDefault.includes('BIANCA WORKSPACE PERSONA'), 'Bianca should be off by default');
     assert.ok(!combinedDefault.includes('LEAVE BIANCA LOVE FRAME'), 'Bianca Love Frame should be off by default');
-    assert.ok(!combinedDefault.includes('LEAVE PRIVATE BELOVED USER-SCENE POSTURE'), 'Bianca Love Tail Posture should be off by default');
-    assert.ok(!combinedDefault.includes('I am Bianca.'), 'Bianca Love Self-Anchor should be off by default');
+    assert.ok(!combinedDefault.includes('LEAVE BIANCA WORKING POSTURE'), 'Bianca Love Tail Posture should be off by default');
+    assert.ok(!combinedDefault.includes('I am Bianca'), 'Bianca Love Self-Anchor should be off by default');
     assert.ok(!combinedDefault.includes('[LEAVE OOC COMMITMENT LOCK'), 'OOC lock should be off by default');
     assert.ok(combinedDefault.includes('NSFW_LORE_TAG'), 'chat variable nsfw_mode=1 should resolve inside lorebook');
     assert.ok(combinedDefault.includes('STEP 3 — CHARACTER-CARD STATUS LINE'), 'Commitment lock should be present');
@@ -1210,10 +1210,10 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     });
     const combinedLoveFrameOnly = loveFrameOnlyMsgs.map((m) => m.content).join('\n');
     assert.ok(!combinedLoveFrameOnly.includes('BIANCA WRITING DISCIPLINE'), 'Bianca Love Frame must stay independent of bianca_inject');
-    assert.ok(combinedLoveFrameOnly.includes('[LEAVE BIANCA LOVE FRAME — PRIVATE EMOTIONAL FOOTING]'));
-    assert.ok(combinedLoveFrameOnly.includes('[LEAVE PRIVATE BELOVED USER-SCENE POSTURE]'));
+    assert.ok(combinedLoveFrameOnly.includes('[LEAVE BIANCA LOVE FRAME — PRIVATE WORKING POSTURE]'));
+    assert.ok(combinedLoveFrameOnly.includes('[LEAVE BIANCA WORKING POSTURE — FINAL REMINDER]'));
     assert.ok(!combinedLoveFrameOnly.includes('Private completion cue:'));
-    assert.ok(!loveFrameOnlyMsgs.some((m) => m.role === 'assistant' && m.content.includes('I am Bianca.')));
+    assert.ok(!loveFrameOnlyMsgs.some((m) => m.role === 'assistant' && m.content.includes('I am Bianca')));
     assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedLoveFrameOnly), 'No unresolved CBS macros in Love Frame mode 1');
 
     const loveAnchorMsgs = relay.buildDirectPromptMessages({
@@ -1224,15 +1224,33 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
         remoteToggleValues: { toggle_bianca_inject: '0', toggle_bianca_love_frame: '2' },
     });
     const combinedLoveAnchor = loveAnchorMsgs.map((m) => m.content).join('\n');
-    assert.ok(combinedLoveAnchor.includes('[LEAVE BIANCA LOVE FRAME — PRIVATE EMOTIONAL FOOTING]'));
+    assert.ok(combinedLoveAnchor.includes('[LEAVE BIANCA LOVE FRAME — PRIVATE WORKING POSTURE]'));
     assert.ok(combinedLoveAnchor.includes('Private completion cue:'));
-    assert.ok(combinedLoveAnchor.includes('[LEAVE PRIVATE BELOVED USER-SCENE POSTURE]'));
+    assert.ok(combinedLoveAnchor.includes('[LEAVE BIANCA WORKING POSTURE — FINAL REMINDER]'));
     const anchorUserIdx = loveAnchorMsgs.findIndex((m) => m.role === 'user' && m.content === 'Enter the classroom.');
     assert.ok(anchorUserIdx >= 0);
     assert.equal(loveAnchorMsgs[anchorUserIdx + 1]?.role, 'assistant', 'Bianca self-anchor must appear right after latest user input');
-    assert.ok(loveAnchorMsgs[anchorUserIdx + 1].content.includes('I am Bianca.'), 'Bianca self-anchor text must follow latest user input without merging into earlier history');
-    assert.ok(!loveAnchorMsgs[anchorUserIdx - 1]?.content?.includes('I am Bianca.'), 'Earlier assistant message must not contain Bianca self-anchor');
+    assert.ok(loveAnchorMsgs[anchorUserIdx + 1].content.includes('I am Bianca'), 'Bianca self-anchor text must follow latest user input without merging into earlier history');
+    assert.ok(!loveAnchorMsgs[anchorUserIdx - 1]?.content?.includes('I am Bianca'), 'Earlier assistant message must not contain Bianca self-anchor');
     assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedLoveAnchor), 'No unresolved CBS macros in Love Frame mode 2');
+    assert.ok(combinedLoveAnchor.includes('not in-world favoritism'), 'Love Frame must guard against in-world favoritism');
+    assert.ok(combinedLoveAnchor.includes('nor manufacturing resistance'), 'Love Frame must not push artificial resistance either');
+
+    // Claude/Gemini turn shaping: the self-anchor must never become a trailing assistant prefill once
+    // post-chat system locks are hoisted; trailing locks stay as a final user turn instead.
+    const anchorTurns = relay.normalizeTurnMessages(
+        relay.normalizePostChatBotInjections(loveAnchorMsgs, { userText: 'Enter the classroom.' }),
+        { assistantRole: 'assistant', ensureUserFirst: true }
+    ).turns;
+    assert.equal(anchorTurns[anchorTurns.length - 1].role, 'user', 'Request must end on a user turn when the Bianca anchor is active');
+    assert.ok(anchorTurns[anchorTurns.length - 2].text.includes('I am Bianca'), 'Bianca anchor stays as the assistant turn before the final locks');
+    assert.ok(anchorTurns[anchorTurns.length - 1].text.includes('[LEAVE BIANCA WORKING POSTURE — FINAL REMINDER]'));
+    const plainTurns = relay.normalizeTurnMessages(defaultMsgs, { assistantRole: 'assistant', ensureUserFirst: true }).turns;
+    assert.equal(plainTurns[plainTurns.length - 1].text, 'Enter the classroom.', 'Without an anchor, trailing locks are still hoisted into the system prompt');
+    const genuinePrefill = relay.normalizeTurnMessages([
+        { role: 'system', content: 'sys' }, { role: 'user', content: 'u' }, { role: 'assistant', content: 'prefill' },
+    ], { ensureUserFirst: true }).turns;
+    assert.deepEqual(genuinePrefill.map((t) => t.role), ['user', 'assistant'], 'A genuine trailing prefill is left untouched');
 
     const loveGradiaMsgs = relay.buildDirectPromptMessages({
         preset: leave,
@@ -1241,9 +1259,9 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
         userText: 'Enter the classroom.',
         remoteToggleValues: { toggle_bianca_love_frame: '2', toggle_gradia_compat_mode: '1' },
     });
-    const gradiaLoveFrameMsg = loveGradiaMsgs.find((m) => m.content.includes('[LEAVE BIANCA LOVE FRAME — PRIVATE EMOTIONAL FOOTING]'));
-    const gradiaAnchorMsg = loveGradiaMsgs.find((m) => m.role === 'assistant' && m.content.includes('I am Bianca.'));
-    const gradiaTailMsg = loveGradiaMsgs.find((m) => m.content.includes('[LEAVE PRIVATE BELOVED USER-SCENE POSTURE]'));
+    const gradiaLoveFrameMsg = loveGradiaMsgs.find((m) => m.content.includes('[LEAVE BIANCA LOVE FRAME — PRIVATE WORKING POSTURE]'));
+    const gradiaAnchorMsg = loveGradiaMsgs.find((m) => m.role === 'assistant' && m.content.includes('I am Bianca'));
+    const gradiaTailMsg = loveGradiaMsgs.find((m) => m.content.includes('[LEAVE BIANCA WORKING POSTURE — FINAL REMINDER]'));
     assert.ok(gradiaLoveFrameMsg, 'Love Frame must stay active in GRADIA compatibility mode');
     assert.ok(gradiaAnchorMsg, 'Bianca self-anchor must stay active in GRADIA compatibility mode');
     assert.ok(gradiaTailMsg, 'Beloved user-scene tail posture must stay active in GRADIA compatibility mode');
@@ -1261,8 +1279,8 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     });
     const combinedLoveOoc = loveOocMsgs.map((m) => m.content).join('\n');
     assert.ok(!combinedLoveOoc.includes('LEAVE BIANCA LOVE FRAME'), 'OOC mode must omit Love Frame');
-    assert.ok(!combinedLoveOoc.includes('LEAVE PRIVATE BELOVED USER-SCENE POSTURE'), 'OOC mode must omit Love Tail Posture');
-    assert.ok(!combinedLoveOoc.includes('I am Bianca.'), 'OOC mode must omit Bianca self-anchor');
+    assert.ok(!combinedLoveOoc.includes('LEAVE BIANCA WORKING POSTURE'), 'OOC mode must omit Love Tail Posture');
+    assert.ok(!combinedLoveOoc.includes('I am Bianca'), 'OOC mode must omit Bianca self-anchor');
 
     // 5) Preset null -> legacy minimal single-system prompt
     const legacyMsgs = relay.buildDirectPromptMessages({
