@@ -1287,6 +1287,15 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     assert.ok(combinedDefaultRules.includes("3. Lore Surfacing (Show, Don't Brief)"), 'Core AIDE must actively surface lore texture');
     assert.ok(combinedDefaultRules.includes('8. Living Presence & Signature Texture'), 'Core AIDE must include living presence rules');
     assert.ok(combinedDefaultRules.includes('Restraint cuts redundant commentary, never texture'), 'Prose polish must not strip texture');
+    // Anti-counting: no numeric precision / per-sentence length quotas that push counting fixation
+    assert.ok(combinedDefaultRules.includes('NO COUNTING FIXATION'), 'Output contract must forbid counting fixation');
+    assert.ok(combinedDefaultRules.includes('not stopwatch or ruler precision'), 'Crutch-adverb replacement must not push numeric measurements');
+    for (const banned of ['concrete speed, distance, weight', '45–80 char', '20-char fragments', 'MAX 150 words', 'strictly under 150 words']) {
+        assert.ok(!combinedDefaultRules.includes(banned), `default prompt must not contain counting cue: ${banned}`);
+    }
+    const allLeaveText = leave.promptTemplate.map((it) => String(it.text || '')).join('\n');
+    assert.ok(!allLeaveText.includes('Counts things out loud'), 'Bianca persona habit is softened');
+    assert.ok(allLeaveText.includes('Gets terse and itemized when annoyed'));
     const loreSnap = {
         ...baseSnap,
         charContext: {
