@@ -68,20 +68,26 @@ const PROGRAM_FILES = Object.freeze([
 ]);
 // May be running while we update: staged as "<name>.new" when changed.
 const LAUNCHER_FILES = Object.freeze([
-    'start-risustand-remote.bat',
-    'start-risustand-remote.sh',
-    'stop-risustand-remote.bat',
-    'stop-risustand-remote.sh',
-    'rotate-risustand-token.bat',
-    'rotate-risustand-token.sh',
-    'change-risustand-port.bat',
-    'change-risustand-port.sh',
-    'update-risustand.bat',
-    'update-risustand.sh',
+    '01-start-risustand-remote.bat',
+    '01-start-risustand-remote.sh',
+    '02-stop-risustand-remote.bat',
+    '02-stop-risustand-remote.sh',
+    '03-update-risustand.bat',
+    '03-update-risustand.sh',
+    '04-change-risustand-port.bat',
+    '04-change-risustand-port.sh',
+    '05-rotate-risustand-token.bat',
+    '05-rotate-risustand-token.sh',
 ]);
 const PAYLOAD_FILES = Object.freeze([...PROGRAM_FILES, ...LAUNCHER_FILES]);
 const META_FILES = Object.freeze(['update-manifest.json', 'SHA256SUMS.txt']);
-const EXECUTABLE_FILES = new Set(['start-risustand-remote.sh', 'stop-risustand-remote.sh', 'rotate-risustand-token.sh', 'change-risustand-port.sh', 'update-risustand.sh']);
+const EXECUTABLE_FILES = new Set([
+    '01-start-risustand-remote.sh',
+    '02-stop-risustand-remote.sh',
+    '03-update-risustand.sh',
+    '04-change-risustand-port.sh',
+    '05-rotate-risustand-token.sh',
+]);
 const CORE_REQUIRED_FILES = Object.freeze([
     'risustand-relay-server.js',
     'risustand-updater.cjs',

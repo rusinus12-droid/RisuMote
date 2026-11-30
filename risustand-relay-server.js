@@ -27958,7 +27958,7 @@ function startServer() {
         if (err && err.code === 'EADDRINUSE') {
             console.error('');
             console.error(`[Server Error] 포트 ${PORT} 번이 이미 사용 중입니다.`);
-            console.error('이미 켜져 있는 중계 서버를 끄려면 stop-risustand-remote.bat 을 먼저 실행하거나 기존 창을 닫은 뒤 다시 시도하세요.');
+            console.error('이미 켜져 있는 중계 서버를 끄려면 02-stop-risustand-remote.bat 을 먼저 실행하거나 기존 창을 닫은 뒤 다시 시도하세요.');
             process.exit(1);
         }
         console.error(`[Server Error] ${err && err.message ? err.message : String(err)}`);
@@ -27971,7 +27971,7 @@ function startServer() {
             } catch (_) {}
             checkForUpdate()
                 .then((info) => {
-                    if (info.available) updateLog(`새 버전 v${info.latestVersion} 이(가) 있습니다. 모바일 '모듈/설정' 탭 또는 update-risustand 로 업데이트하세요.`);
+                    if (info.available) updateLog(`새 버전 v${info.latestVersion} 이(가) 있습니다. 모바일 '모듈/설정' 탭 또는 03-update-risustand 로 업데이트하세요.`);
                 })
                 .catch(() => {});
         }

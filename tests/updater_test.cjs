@@ -68,7 +68,7 @@ test('syntax errors in a payload are rejected before install', () => {
 
 test('install replaces program files, keeps secrets, stages changed launchers, then commits', () => {
     const { version, zip } = buildNext({
-        mutate: (src) => fs.appendFileSync(path.join(src, 'start-risustand-remote.bat'), 'REM changed\r\n'),
+        mutate: (src) => fs.appendFileSync(path.join(src, '01-start-risustand-remote.bat'), 'REM changed\r\n'),
     });
     const dir = installWithSecrets();
     const before = updater.readInstalledVersion(dir);
@@ -81,9 +81,9 @@ test('install replaces program files, keeps secrets, stages changed launchers, t
     assert.match(fs.readFileSync(path.join(dir, 'risustand-relay-server.js'), 'utf8'), new RegExp(`RELAY_VERSION = '${version.replace(/\./g, '\\.')}'`));
     assert.equal(fs.readFileSync(path.join(dir, '.risustand-token'), 'utf8'), 'secret-token\n');
     assert.equal(fs.readFileSync(path.join(dir, '.risustand-config.json'), 'utf8'), '{"keep":true}');
-    assert.deepEqual(r.stagedLaunchers, ['start-risustand-remote.bat']);
-    assert.ok(fs.existsSync(path.join(dir, 'start-risustand-remote.bat.new')));
-    assert.ok(!fs.readFileSync(path.join(dir, 'start-risustand-remote.bat'), 'utf8').includes('REM changed'));
+    assert.deepEqual(r.stagedLaunchers, ['01-start-risustand-remote.bat']);
+    assert.ok(fs.existsSync(path.join(dir, '01-start-risustand-remote.bat.new')));
+    assert.ok(!fs.readFileSync(path.join(dir, '01-start-risustand-remote.bat'), 'utf8').includes('REM changed'));
     assert.equal(updater.readJournal(dir).state, 'installed');
 
     assert.equal(updater.commitInstalled(dir, '0.0.0'), false);

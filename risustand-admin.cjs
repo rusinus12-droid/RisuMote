@@ -204,7 +204,7 @@ async function runTokenCli(rootDir, flags) {
 function printTokenNextSteps() {
     console.log('');
     console.log('  [적용 방법]');
-    console.log('  1. 실행 중인 중계 서버를 끄고(stop-risustand-remote.bat) 다시 켜 주세요(start-risustand-remote.bat).');
+    console.log('  1. 실행 중인 중계 서버를 끄고(02-stop-risustand-remote.bat) 다시 켜 주세요(01-start-risustand-remote.bat).');
     console.log('  2. PC RisuAI -> RisuStand 원격 접속 설정 및 Custom API 키에 새 토큰을 입력해 주세요.');
     console.log('  3. 기존에 접속해 있던 휴대폰/기기는 자동으로 401 로그아웃되며, 새 토큰으로 재로그인해야 합니다.');
 }
@@ -253,7 +253,7 @@ async function runPortCli(rootDir, flags) {
 function printPortNextSteps(port) {
     console.log('');
     console.log('  [적용 방법]');
-    console.log('  1. 서버를 재시작해 주세요: stop-risustand-remote.bat -> start-risustand-remote.bat');
+    console.log('  1. 서버를 재시작해 주세요: 02-stop-risustand-remote.bat -> 01-start-risustand-remote.bat');
     console.log(`  2. PC RisuAI 브릿지 주소 : http://127.0.0.1:${port}`);
     console.log(`  3. PC RisuAI 프록시 URL    : http://127.0.0.1:${port}/v1/chat/completions`);
     console.log(`  4. 휴대폰 접속 주소       : http://<PC-Tailscale-IP>:${port}`);

@@ -79,7 +79,9 @@ test('builder output is reproducible and accepted by the shipped updater', () =>
     const v = rv.readCurrentVersion(src);
     const verified = updater.verifyReleaseArchive(zip, { expectedVersion: v });
     assert.equal(verified.manifest.repository, 'rusinus12-droid/RisuStand');
-    assert.equal(verified.modes.get('start-risustand-remote.sh'), 0o755);
+    for (const sh of updater.EXECUTABLE_FILES) {
+        assert.equal(verified.modes.get(sh), 0o755);
+    }
     assert.throws(() => build({ check: true, outputDir: path.dirname(a.zipPath), root: src }), /refusing_to_overwrite/);
 });
 
