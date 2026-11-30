@@ -9417,6 +9417,9 @@ function renderWebApp() {
   .chat-row:hover { border-color: var(--border); }
   .chat-row > span:first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .chat-row.cur { border-color:var(--accent); background: var(--accent-soft); font-weight:700; }
+  .chat-row-side { display:flex; align-items:center; gap:6px; flex-shrink:0; }
+  .chat-del-btn { display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; padding:0; border-radius:8px; border:1px solid transparent; background:transparent; color:var(--sub); font-size:14px; cursor:pointer; flex-shrink:0; }
+  .chat-del-btn:hover, .chat-del-btn:focus-visible { color:var(--danger); border-color:var(--danger); background:var(--surface); }
   .row:where(:not(.rs-bot-html *)) { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:11px 0; border-bottom:1px solid var(--border); }
   .row:where(:not(.rs-bot-html *)):last-child { border-bottom:none; }
   .f-label { display:block; font-size:12px; font-weight:600; color:var(--sub); margin:12px 0 5px; }
@@ -12775,6 +12778,13 @@ function renderWebApp() {
     '</span>';
   }
 
+  function lastChatMsgIndex(snap) {
+    const total = Number(snap && snap.totalMessages);
+    if (Number.isFinite(total) && total > 0) return total - 1;
+    const msgs = (snap && Array.isArray(snap.messages)) ? snap.messages : [];
+    return msgs.reduce((mx, x) => (x && Number(x.index) > mx ? Number(x.index) : mx), -1);
+  }
+
   function renderMsgActionBarHtml(m, snap, key, showTr, isLatestChar, isBook) {
     let acts = '';
     if (m.isFirstMessage) {
@@ -12799,6 +12809,10 @@ function renderWebApp() {
     }
     if (m.index >= 0) {
       acts += '<button class="act-btn" data-edit-msg="' + m.index + '">✏️ 수정</button>';
+      acts += '<button class="act-btn" data-branch-msg="' + m.index + '" title="이 메시지까지 복사한 새 채팅방으로 분기">🌿 분기</button>';
+      if (m.index < lastChatMsgIndex(snap)) {
+        acts += '<button class="act-btn" data-rollback-msg="' + m.index + '" data-rollback-id="' + esc(m.chatId || '') + '" title="이 메시지까지만 남기고 이후 메시지를 모두 삭제">⏪ 롤백</button>';
+      }
       acts += '<button class="act-btn" data-del-msg="' + m.index + '">🗑️ 삭제</button>';
     }
     return renderPluginBubbleBarHtml(m) + (acts ? '<div class="msg-actions" style="flex-wrap:wrap; align-items:center;">' + acts + '</div>' : '');
@@ -14127,7 +14141,7 @@ function renderWebApp() {
 
   function isInteractiveBookTarget(target, rootEl) {
     if (!target || target.nodeType !== 1) return false;
-    const sel = 'button, a, summary, input, select, textarea, label, audio, video, [role="button"], [role="link"], [onclick], [tabindex]:not([tabindex="-1"]), .msg-actions, .rs-am-footer-host, .rs-plugin-bubble-bar, .x-risu-am-illustration-footer, .x-risu-am-illustration-revision-controls, .x-risu-am-chat-history-edge-controls, .x-risu-am-image, .am-image, .x-risu-am-generated-image, .am-generated-image, .x-risu-am-illustration-projection, .am-illustration-projection, .x-risu-am-illustration-slot, .rs-chat-end-float, .rs-pfm-stage, .rs-chat-float-cfg-btn, .turn-tts-btn, .turn-tts-script-btn, .turn-tts-grp, .msg-img-wrap, .image-container, [data-rs-bg-img="1"], #bookImgPreview, [risu-btn], [risu-trigger], [x-risu-btn], [data-am-proxy], [data-am-illustration-action], [data-am-illustration-revision-action], [data-am-revision-action], [data-am-chat-history-action], [data-am-image-action], [data-am-viewer-action], [data-tts-msg], [data-tts-script-msg], [data-reroll-msg], [data-tr-key], [data-edit-msg], [data-del-msg], [data-swipe-msg], [data-img-reveal], [data-fm-swipe], [data-chat-var-key]';
+    const sel = 'button, a, summary, input, select, textarea, label, audio, video, [role="button"], [role="link"], [onclick], [tabindex]:not([tabindex="-1"]), .msg-actions, .rs-am-footer-host, .rs-plugin-bubble-bar, .x-risu-am-illustration-footer, .x-risu-am-illustration-revision-controls, .x-risu-am-chat-history-edge-controls, .x-risu-am-image, .am-image, .x-risu-am-generated-image, .am-generated-image, .x-risu-am-illustration-projection, .am-illustration-projection, .x-risu-am-illustration-slot, .rs-chat-end-float, .rs-pfm-stage, .rs-chat-float-cfg-btn, .turn-tts-btn, .turn-tts-script-btn, .turn-tts-grp, .msg-img-wrap, .image-container, [data-rs-bg-img="1"], #bookImgPreview, [risu-btn], [risu-trigger], [x-risu-btn], [data-am-proxy], [data-am-illustration-action], [data-am-illustration-revision-action], [data-am-revision-action], [data-am-chat-history-action], [data-am-image-action], [data-am-viewer-action], [data-tts-msg], [data-tts-script-msg], [data-reroll-msg], [data-tr-key], [data-edit-msg], [data-branch-msg], [data-rollback-msg], [data-del-msg], [data-swipe-msg], [data-img-reveal], [data-fm-swipe], [data-chat-var-key]';
     if (target.closest(sel)) return true;
     const botRoot = target.closest('.rs-bot-html');
     if (!botRoot || typeof window.getComputedStyle !== 'function') return false;
@@ -14843,6 +14857,10 @@ function renderWebApp() {
     if (trBtn) { toggleTranslate(trBtn.getAttribute('data-tr-key'), Number(trBtn.getAttribute('data-tr-idx'))); return; }
     const edBtn = e.target.closest('[data-edit-msg]');
     if (edBtn) { editMsg(Number(edBtn.getAttribute('data-edit-msg'))); return; }
+    const branchBtn = e.target.closest('[data-branch-msg]');
+    if (branchBtn) { branchChatAt(Number(branchBtn.getAttribute('data-branch-msg'))); return; }
+    const rollbackBtn = e.target.closest('[data-rollback-msg]');
+    if (rollbackBtn) { rollbackChatTo(Number(rollbackBtn.getAttribute('data-rollback-msg')), rollbackBtn.getAttribute('data-rollback-id') || ''); return; }
     const delBtn = e.target.closest('[data-del-msg]');
     if (delBtn) { delMsg(Number(delBtn.getAttribute('data-del-msg'))); return; }
     if (!isBookMode()) {
@@ -16076,6 +16094,65 @@ function renderWebApp() {
     toast('삭제 요청됨');
   };
 
+  window.rollbackChatTo = async (msgIndex, msgChatId) => {
+    const snap = lastState && lastState.snapshot;
+    if (!snap || !(snap.charIndex >= 0) || !(snap.chatIndex >= 0)) return toast('먼저 채팅방을 열어 주세요.');
+    if (localRequestPending || (lastState && (lastState.generating || lastState.directGenerating))) {
+      return toast('응답 생성 중에는 롤백할 수 없습니다.');
+    }
+    const lastIdx = lastChatMsgIndex(snap);
+    const dropCount = lastIdx - msgIndex;
+    if (!(dropCount > 0)) return toast('이후에 삭제할 메시지가 없습니다.');
+    if (!confirm('#' + (msgIndex + 1) + '번 메시지까지만 남기고, 이후 메시지 ' + dropCount + '개를 모두 삭제할까요?\\n\\nPC RisuAI에서도 삭제되며 되돌릴 수 없습니다.\\n(내용을 보존하려면 🌿 분기를 사용하세요.)')) return;
+    const chars = (lastState.catalog && lastState.catalog.characters) || [];
+    const c = chars.find((x) => x && x.index === snap.charIndex);
+    const catChat = c && (c.chats || []).find((x) => x && x.index === snap.chatIndex);
+    const chatId = catChat ? String(catChat.id || '') : String(snap.chatUuid || '');
+    try {
+      await api('/api/command', { method: 'POST', body: JSON.stringify({ type: 'truncate_chat', payload: { charIndex: snap.charIndex, chatIndex: snap.chatIndex, chatId, msgIndex, msgChatId: String(msgChatId || '') } }) });
+    } catch (err) {
+      return toast('롤백 실패: ' + (err && err.message ? err.message : String(err)));
+    }
+    bookAnchorMode = 'last-user';
+    bookSpreadIdx = -1;
+    bookDesiredSpreadIdx = -1;
+    pendingReplyTarget = null;
+    lastChatRenderSig = '';
+    toast('⏪ #' + (msgIndex + 1) + '번 메시지까지 롤백 중...');
+    setTimeout(pollState, 300);
+    setTimeout(pollState, 1200);
+  };
+
+  window.branchChatAt = async (msgIndex) => {
+    const snap = lastState && lastState.snapshot;
+    if (!snap || !(snap.charIndex >= 0) || !(snap.chatIndex >= 0)) return toast('먼저 채팅방을 열어 주세요.');
+    const msgs = Array.isArray(snap.messages) ? snap.messages : [];
+    if (!msgs.some((m) => m && m.index === msgIndex)) return toast('분기할 메시지를 찾을 수 없습니다.');
+    const chars = (lastState.catalog && lastState.catalog.characters) || [];
+    const c = chars.find((x) => x && x.index === snap.charIndex);
+    const catChat = c && (c.chats || []).find((x) => x && x.index === snap.chatIndex);
+    // Catalog ids come straight from PC; fall back to the index (empty id) rather than a relay-generated uuid.
+    const chatId = catChat ? String(catChat.id || '') : String(snap.chatUuid || '');
+    const baseName = (catChat && catChat.name) || snap.chatName || ('Chat ' + (snap.chatIndex + 1));
+    const name = prompt('#' + (msgIndex + 1) + '번 메시지까지 복사해 새 채팅방으로 분기합니다.\\n이후 메시지는 원본 방에 그대로 남습니다.\\n\\n새 채팅방 이름:', baseName + ' · 분기 #' + (msgIndex + 1));
+    if (name === null) return;
+    try {
+      await api('/api/command', { method: 'POST', body: JSON.stringify({ type: 'branch_chat', payload: { charIndex: snap.charIndex, chatIndex: snap.chatIndex, chatId, msgIndex, name: String(name).trim() } }) });
+    } catch (err) {
+      return toast('분기 실패: ' + (err && err.message ? err.message : String(err)));
+    }
+    bookAnchorMode = 'last-user';
+    bookSpreadIdx = -1;
+    bookDesiredSpreadIdx = -1;
+    pendingReplyTarget = null;
+    lastChatRenderSig = '';
+    lastBotsRenderSig = '';
+    lastHomeRenderSig = '';
+    toast('🌿 분기 채팅방 생성 중...');
+    setTimeout(pollState, 800);
+    setTimeout(pollState, 2000);
+  };
+
   async function sendMessage() {
     const inp = document.getElementById('msgInput');
     let text = inp.value.trim();
@@ -16131,6 +16208,38 @@ function renderWebApp() {
     if (!routerCfg || !routerCfg.translator) return;
     document.getElementById('autoTrBtn').classList.toggle('active', Boolean(routerCfg.translator.autoTranslateOutput));
     document.getElementById('inTrBtn').classList.toggle('active', Boolean(routerCfg.translator.autoTranslateInput));
+  }
+
+  function chatDelBtnHtml(c, ch) {
+    if (!c || !ch || !ch.id) return '';
+    if (!Array.isArray(c.chats) || c.chats.length <= 1) return '';
+    return '<button type="button" class="chat-del-btn" data-del-chat-char="' + c.index + '" data-del-chat-id="' + esc(ch.id) + '" title="채팅방 삭제" aria-label="' + esc((ch.name || '채팅방') + ' 삭제') + '">🗑️</button>';
+  }
+  async function deleteChatRoom(btn) {
+    const charIndex = Number(btn.getAttribute('data-del-chat-char'));
+    const chatId = String(btn.getAttribute('data-del-chat-id') || '');
+    const chars = (lastState && lastState.catalog && lastState.catalog.characters) || [];
+    const c = chars.find((x) => x && x.index === charIndex);
+    const ch = c && (c.chats || []).find((x) => x && String(x.id || '') === chatId);
+    if (!c || !ch) { toast('채팅방 정보를 찾을 수 없습니다. 새로고침 후 다시 시도해 주세요.'); return; }
+    if ((c.chats || []).length <= 1) { toast('마지막 남은 채팅방은 삭제할 수 없습니다.'); return; }
+    const turnCnt = (typeof ch.turnCount === 'number') ? ch.turnCount : Math.floor(Number(ch.msgCount || 0) / 2);
+    const label = (ch.name || ('Chat ' + (ch.index + 1)));
+    if (!confirm('"' + c.name + '"의 채팅방 "' + label + '" (' + turnCnt + '턴)을 삭제할까요?\\n\\nPC RisuAI에서도 삭제되며 되돌릴 수 없습니다.')) return;
+    try {
+      await api('/api/command', { method: 'POST', body: JSON.stringify({ type: 'delete_chat', payload: { charIndex, chatIndex: ch.index, chatId } }) });
+      const recent = loadRecentOpens();
+      const rKey = String(c.chaId || c.index) + '|' + chatId;
+      if (recent[rKey]) { delete recent[rKey]; saveRecentOpens(recent); }
+      lastChatRenderSig = '';
+      lastBotsRenderSig = '';
+      lastHomeRenderSig = '';
+      toast('채팅방 삭제 요청됨');
+      setTimeout(pollState, 700);
+      setTimeout(pollState, 1800);
+    } catch (err) {
+      toast('채팅방 삭제 실패: ' + (err && err.message ? err.message : String(err)));
+    }
   }
 
   function renderHome(force = false) {
@@ -16224,6 +16333,7 @@ function renderWebApp() {
             '<div style="font-size:12px; color:var(--sub); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + esc(roomTxt) + ' · ' + tCnt + '턴</div>' +
           '</div>' +
           '<span class="badge" style="flex-shrink:0;">' + esc(rel) + '</span>' +
+          chatDelBtnHtml(c, ch) +
         '</div>';
       }
       html += '</div>';
@@ -16249,6 +16359,8 @@ function renderWebApp() {
   const homeTopAreaEl = document.getElementById('homeTopArea');
   if (homeTopAreaEl) {
     homeTopAreaEl.addEventListener('click', (e) => {
+      const delChatBtn = e.target.closest('[data-del-chat-char]');
+      if (delChatBtn) { e.stopPropagation(); deleteChatRoom(delChatBtn); return; }
       const openRow = e.target.closest('[data-home-open-char][data-home-open-chat]');
       if (openRow) {
         selectTarget(Number(openRow.getAttribute('data-home-open-char')), Number(openRow.getAttribute('data-home-open-chat')));
@@ -16456,7 +16568,7 @@ function renderWebApp() {
         for (const ch of (c.chats || [])) {
           const isCur = c.index === curChar && ch.index === curChat;
           const turnCnt = (typeof ch.turnCount === 'number') ? ch.turnCount : Math.floor(Number(ch.msgCount || 0) / 2);
-          html += '<div class="chat-row' + (isCur ? ' cur' : '') + '" data-sel-char="' + c.index + '" data-sel-chat="' + ch.index + '"><span>' + esc(ch.name) + '</span><span class="badge" title="U+A 완료 턴 (메시지 ' + Number(ch.msgCount || 0) + '개)">' + turnCnt + '턴</span></div>';
+          html += '<div class="chat-row' + (isCur ? ' cur' : '') + '" data-sel-char="' + c.index + '" data-sel-chat="' + ch.index + '"><span>' + esc(ch.name) + '</span><span class="chat-row-side"><span class="badge" title="U+A 완료 턴 (메시지 ' + Number(ch.msgCount || 0) + '개)">' + turnCnt + '턴</span>' + chatDelBtnHtml(c, ch) + '</span></div>';
         }
         html += '</div>';
       }
@@ -16465,6 +16577,8 @@ function renderWebApp() {
     listEl.innerHTML = html;
   }
   document.getElementById('botList').addEventListener('click', (e) => {
+    const delChatBtn = e.target.closest('[data-del-chat-char]');
+    if (delChatBtn) { e.stopPropagation(); deleteChatRoom(delChatBtn); return; }
     const thumbBtn = e.target.closest('[data-thumb-edit]');
     if (thumbBtn) { openThumbPickerModal(Number(thumbBtn.getAttribute('data-thumb-edit'))); return; }
     const createBtn = e.target.closest('[data-create-chat]');
@@ -22217,6 +22331,20 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             return entry;
         },
 
+        dropChat(chaId, chatId) {
+            const key = makeChatJournalKey(chaId, chatId);
+            let changed = false;
+            if (chatJournal.entries[key]) { delete chatJournal.entries[key]; changed = true; }
+            if (chatJournal.dismissedRollbacks && chatJournal.dismissedRollbacks[key]) {
+                delete chatJournal.dismissedRollbacks[key];
+                changed = true;
+            }
+            pcPersistenceState.rollbacksByKey.delete(key);
+            pcPersistenceState.autoReplayAttempts.delete(key);
+            if (changed) saveChatJournal();
+            return changed;
+        },
+
         applyLocalCommand({ type, payload = {} } = {}) {
             const cIdx = Number(payload.charIndex);
             const chIdx = Number(payload.chatIndex);
@@ -22230,6 +22358,14 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 entry.chatObj.message.splice(mIdx, 1);
             } else if (type === 'edit_message' && Number.isInteger(mIdx) && mIdx >= 0 && mIdx < entry.chatObj.message.length) {
                 entry.chatObj.message[mIdx].data = String(payload.text ?? '');
+            } else if (type === 'truncate_chat') {
+                // Shrink the shadow copy too, or rollback detection would see data loss and auto-replay the dropped tail.
+                const anchorId = String(payload.msgChatId || '').trim();
+                const cut = anchorId
+                    ? entry.chatObj.message.findIndex((m) => m && String(m.chatId || '') === anchorId)
+                    : mIdx;
+                if (!Number.isInteger(cut) || cut < 0 || cut >= entry.chatObj.message.length - 1) return;
+                entry.chatObj.message.splice(cut + 1);
             } else {
                 return;
             }
@@ -23866,8 +24002,55 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                         state.snapshotVersion += 1;
                     }
                 }
-                if ((body.type === 'edit_message' || body.type === 'delete_message') && body.payload && typeof body.payload === 'object') {
+                if (body.type === 'truncate_chat') {
+                    if (state.directGenerating || state.generating) {
+                        return sendJson(res, 409, { error: '응답 생성 중에는 롤백할 수 없습니다. 생성이 끝난 뒤 다시 시도해 주세요.' }, req);
+                    }
+                    const p = (body.payload && typeof body.payload === 'object') ? body.payload : null;
+                    if (!p || !Number.isInteger(Number(p.msgIndex)) || Number(p.msgIndex) < 0) {
+                        return sendJson(res, 400, { error: '롤백 기준 메시지가 올바르지 않습니다.' }, req);
+                    }
+                }
+                if ((body.type === 'edit_message' || body.type === 'delete_message' || body.type === 'truncate_chat') && body.payload && typeof body.payload === 'object') {
                     chatJournalManager.applyLocalCommand({ type: body.type, payload: body.payload });
+                }
+                if (body.type === 'truncate_chat') {
+                    // Optimistic view update; the plugin's next snapshot push replaces it (or restores it on failure).
+                    const p = body.payload;
+                    const keepUpTo = Number(p.msgIndex);
+                    for (const targetSnap of [state.snapshot, state.baseSnapshot]) {
+                        if (targetSnap && Number(p.charIndex) === targetSnap.charIndex && Number(p.chatIndex) === targetSnap.chatIndex && Array.isArray(targetSnap.messages)) {
+                            targetSnap.messages = targetSnap.messages.filter((m) => !m || !(Number(m.index) > keepUpTo));
+                            if (typeof targetSnap.totalMessages === 'number') targetSnap.totalMessages = Math.min(targetSnap.totalMessages, keepUpTo + 1);
+                        }
+                    }
+                    if (state.snapshot && Number(p.charIndex) === state.snapshot.charIndex && Number(p.chatIndex) === state.snapshot.chatIndex) {
+                        state.snapshotVersion += 1;
+                    }
+                }
+                if (body.type === 'delete_chat' && body.payload && typeof body.payload === 'object') {
+                    const p = body.payload;
+                    const cIdx = Number(p.charIndex);
+                    const delChatId = String(p.chatId || '').trim();
+                    const chars = (state.catalog && Array.isArray(state.catalog.characters)) ? state.catalog.characters : [];
+                    const catChar = chars.find((c) => c && Number(c.index) === cIdx) || null;
+                    if (!catChar || !delChatId) {
+                        return sendJson(res, 400, { error: '삭제할 채팅방 정보를 찾을 수 없습니다. 목록을 새로고침해 주세요.' }, req);
+                    }
+                    const catChats = Array.isArray(catChar.chats) ? catChar.chats : [];
+                    if (!catChats.some((ch) => ch && String(ch.id || '') === delChatId)) {
+                        return sendJson(res, 404, { error: '이미 삭제되었거나 존재하지 않는 채팅방입니다.' }, req);
+                    }
+                    if (catChats.length <= 1) {
+                        return sendJson(res, 400, { error: '마지막 남은 채팅방은 삭제할 수 없습니다.' }, req);
+                    }
+                    // Drop the shadow journal entry so auto-replay never restores a deleted room into a shifted index.
+                    chatJournalManager.dropChat(String(catChar.chaId || catChar.index), delChatId);
+                    // Optimistically reflect the removal so the home list updates before the PC catalog round-trip.
+                    catChar.chats = catChats
+                        .filter((ch) => ch && String(ch.id || '') !== delChatId)
+                        .map((ch, i) => ({ ...ch, index: i }));
+                    state.catalogVersion += 1;
                 }
                 if (body.type === 'edit_message' && body.payload && typeof body.payload === 'object') {
                     const p = body.payload;

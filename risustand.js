@@ -9111,7 +9111,105 @@
                 setTimeout(() => pollOnce(true), 150);
                 return;
             }
-    
+
+            if (type === 'delete_chat' || type === 'branch_chat') {
+                const reportChatOpError = (message) => {
+                    lastStatus = `⚠️ ${message}`;
+                    pendingTriggerEvent = { id: makeUuid(), at: Date.now(), kind: 'error', message };
+                    lastSnapSig = '';
+                    lastCatalogSig = '';
+                    setTimeout(() => pollOnce(true), 120);
+                };
+                const opLabel = type === 'delete_chat' ? '채팅방 삭제' : '채팅 분기';
+                try {
+                    const cIdx = Number(p.charIndex);
+                    if (!Number.isInteger(cIdx) || cIdx < 0) return;
+                    const charObj = await risuai.getCharacterFromIndex(cIdx);
+                    if (!charObj || !Array.isArray(charObj.chats) || !charObj.chats.length) {
+                        reportChatOpError(`${opLabel} 실패: 캐릭터를 찾을 수 없습니다.`);
+                        return;
+                    }
+                    // Resolve by chat id first so a stale index (list changed meanwhile) never hits the wrong room.
+                    const wantId = String(p.chatId || '').trim();
+                    let chIdx = -1;
+                    if (wantId) {
+                        chIdx = charObj.chats.findIndex((c) => c && String(c.id || '') === wantId);
+                    } else {
+                        const hinted = Number(p.chatIndex);
+                        if (Number.isInteger(hinted) && hinted >= 0 && hinted < charObj.chats.length) chIdx = hinted;
+                    }
+                    if (chIdx < 0) {
+                        reportChatOpError(`${opLabel} 실패: 대상 채팅방을 찾을 수 없습니다. 목록을 새로고침해 주세요.`);
+                        return;
+                    }
+                    const cid = String(charObj.chaId || cIdx);
+                    const srcChat = charObj.chats[chIdx];
+                    const srcChatKey = String((srcChat && srcChat.id) || chIdx);
+
+                    if (type === 'delete_chat') {
+                        if (charObj.chats.length <= 1) {
+                            reportChatOpError('채팅방 삭제 실패: 마지막 남은 채팅방은 삭제할 수 없습니다.');
+                            return;
+                        }
+                        const prevPage = typeof charObj.chatPage === 'number' ? charObj.chatPage : 0;
+                        charObj.chats.splice(chIdx, 1);
+                        let nextPage = prevPage;
+                        if (prevPage > chIdx) nextPage = prevPage - 1;
+                        else if (prevPage === chIdx) nextPage = Math.min(chIdx, charObj.chats.length - 1);
+                        charObj.chatPage = Math.max(0, Math.min(nextPage, charObj.chats.length - 1));
+                        await writeCharacterVerified(cIdx, charObj);
+                        if (srcChat && srcChat.id) {
+                            try { await clearChatWalForChar(cid, [String(srcChat.id)]); } catch (_) {}
+                        }
+                        const swPrefix = `${cid}:${srcChatKey}:`;
+                        let swDirty = false;
+                        for (const k of Object.keys(swipeHistory)) {
+                            if (k.startsWith(swPrefix)) { delete swipeHistory[k]; swDirty = true; }
+                        }
+                        if (swDirty) await saveSwipeHistory();
+                        if (viewCharIndex === cIdx) {
+                            if (viewChatIndex === chIdx) viewChatIndex = charObj.chatPage;
+                            else if (viewChatIndex > chIdx) viewChatIndex -= 1;
+                        }
+                    } else {
+                        const msgs = Array.isArray(srcChat && srcChat.message) ? srcChat.message : [];
+                        const mIdx = Number(p.msgIndex);
+                        if (!Number.isInteger(mIdx) || mIdx < 0 || mIdx >= msgs.length) {
+                            reportChatOpError('채팅 분기 실패: 분기 지점 메시지를 찾을 수 없습니다.');
+                            return;
+                        }
+                        const branch = JSON.parse(JSON.stringify(srcChat));
+                        branch.message = branch.message.slice(0, mIdx + 1);
+                        branch.id = makeUuid();
+                        const baseName = String((srcChat && srcChat.name) || `Chat ${chIdx + 1}`);
+                        branch.name = String(p.name || '').trim() || `${baseName} · 분기 #${mIdx + 1}`;
+                        charObj.chats.unshift(branch);
+                        charObj.chatPage = 0;
+                        await writeCharacterVerified(cIdx, charObj);
+                        // Carry reroll/swipe history over for the copied messages.
+                        const fromPrefix = `${cid}:${srcChatKey}:`;
+                        const toPrefix = `${cid}:${branch.id}:`;
+                        let swDirty = false;
+                        for (let k = 0; k <= mIdx; k++) {
+                            const entry = swipeHistory[`${fromPrefix}${k}`];
+                            if (entry) {
+                                swipeHistory[`${toPrefix}${k}`] = JSON.parse(JSON.stringify(entry));
+                                swDirty = true;
+                            }
+                        }
+                        if (swDirty) await saveSwipeHistory();
+                        viewCharIndex = cIdx;
+                        viewChatIndex = 0;
+                    }
+                    lastSnapSig = '';
+                    lastCatalogSig = '';
+                    setTimeout(() => pollOnce(true), 150);
+                } catch (err) {
+                    reportChatOpError(`${opLabel} 오류: ${err && err.message ? err.message : '실패'}`);
+                }
+                return;
+            }
+
             if (type === 'send_chat') {
                 const msgText = String(p.text ?? '');
                 const targetChar = typeof p.charIndex === 'number' ? p.charIndex : viewCharIndex;
@@ -9269,6 +9367,61 @@
                     }
                 }
                 await saveSwipeHistory();
+                return;
+            }
+
+            if (type === 'truncate_chat') {
+                // Rollback: keep messages [0..msgIndex] and drop everything after it.
+                const reportRollbackError = (message) => {
+                    lastStatus = `⚠️ ${message}`;
+                    pendingTriggerEvent = { id: makeUuid(), at: Date.now(), kind: 'error', message };
+                    lastSnapSig = '';
+                    setTimeout(() => pollOnce(true), 120);
+                };
+                try {
+                    const cIdx = Number(p.charIndex);
+                    const chIdx = Number(p.chatIndex);
+                    if (!Number.isInteger(cIdx) || cIdx < 0 || !Number.isInteger(chIdx) || chIdx < 0) return;
+                    const charObj = await risuai.getCharacterFromIndex(cIdx);
+                    const chatObj = await risuai.getChatFromIndex(cIdx, chIdx);
+                    if (!chatObj || !Array.isArray(chatObj.message)) {
+                        reportRollbackError('롤백 실패: 채팅방을 찾을 수 없습니다.');
+                        return;
+                    }
+                    const wantChatId = String(p.chatId || '').trim();
+                    if (wantChatId && String(chatObj.id || '') !== wantChatId) {
+                        reportRollbackError('롤백 실패: 채팅방 목록이 바뀌었습니다. 새로고침 후 다시 시도해 주세요.');
+                        return;
+                    }
+                    // Resolve the anchor by message chatId so a stale index never cuts at the wrong place.
+                    const wantMsgId = String(p.msgChatId || '').trim();
+                    let mIdx = -1;
+                    if (wantMsgId) {
+                        mIdx = chatObj.message.findIndex((m) => m && String(m.chatId || '') === wantMsgId);
+                    } else {
+                        const hinted = Number(p.msgIndex);
+                        if (Number.isInteger(hinted) && hinted >= 0 && hinted < chatObj.message.length) mIdx = hinted;
+                    }
+                    if (mIdx < 0) {
+                        reportRollbackError('롤백 실패: 기준 메시지를 찾을 수 없습니다. 새로고침 후 다시 시도해 주세요.');
+                        return;
+                    }
+                    const prevLen = chatObj.message.length;
+                    if (mIdx >= prevLen - 1) return;
+                    chatObj.message.splice(mIdx + 1);
+                    await writeChatVerified(cIdx, chIdx, chatObj, charObj);
+                    const prefix = `${(charObj && charObj.chaId) || cIdx}:${(chatObj && chatObj.id) || chIdx}:`;
+                    let swDirty = false;
+                    for (let k = mIdx + 1; k < prevLen; k++) {
+                        if (swipeHistory[`${prefix}${k}`]) {
+                            delete swipeHistory[`${prefix}${k}`];
+                            swDirty = true;
+                        }
+                    }
+                    if (swDirty) await saveSwipeHistory();
+                } catch (err) {
+                    reportRollbackError(`롤백 오류: ${err && err.message ? err.message : '실패'}`);
+                }
                 return;
             }
 

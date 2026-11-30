@@ -5945,6 +5945,34 @@ test('Shadow Journal persists remote commits, detects PC rollback, restores via 
         await sendPcPoll({ pcActive: true, unpersistedChars: [] });
         const stAfterDel = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
         assert.equal(stAfterDel.chatPersistence.rollbacks.length, 0);
+
+        // Rollback (truncate_chat) rejects a bad anchor, then trims journal + snapshot so it is NOT mistaken for data loss
+        const badRb = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/command',
+            headers: authHeaders,
+            body: JSON.stringify({ type: 'truncate_chat', payload: { charIndex: 0, chatIndex: 0, msgIndex: -1 } }),
+        });
+        assert.equal(badRb.status, 400);
+        assert.equal(dbState.chat.message.length, 3);
+        const rbRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/command',
+            headers: authHeaders,
+            body: JSON.stringify({ type: 'truncate_chat', payload: { charIndex: 0, chatIndex: 0, chatId: 'chat-hyeyeon-1', msgIndex: 0, msgChatId: 'm0' } }),
+        });
+        assert.equal(rbRes.status, 200);
+        const stOptimistic = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
+        assert.equal(stOptimistic.snapshot.totalMessages, 1);
+        assert.deepEqual(stOptimistic.snapshot.messages.map((m) => m.index), [0]);
+        const jAfterRb = JSON.parse((await requestHttp(relayPort, { path: '/api/chat-journal/status', headers: authHeaders })).body);
+        assert.equal(jAfterRb.journalEntries[0].messageCount, 1);
+        dbState.chat.message.splice(1);
+        await sendPcPoll({ pcActive: true, unpersistedChars: [] });
+        await sendPcPoll({ pcActive: false });
+        const stAfterRb = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
+        assert.equal(stAfterRb.chatPersistence.rollbacks.length, 0, 'intentional rollback must not be flagged for auto-restore');
+        assert.equal(dbState.chat.message.length, 1, 'dropped messages must not be replayed back into the PC chat');
     } finally {
         stopRpc = true;
         if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
