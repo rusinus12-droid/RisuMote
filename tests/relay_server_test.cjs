@@ -6819,3 +6819,452 @@ test('asset-fit-original defaults cropped bot assets to top/face framing without
         await new Promise((r) => server.close(r));
     }
 });
+
+test('OOC helpers, legacy turn filtering, Two-Pass safety, and cache-safe post-CachePoint-2 injection', () => {
+    // 1) Pure helper checks
+    assert.equal(relay.isOocAssistantMessage('<ooc>설명입니다.</ooc>'), true);
+    assert.equal(relay.isOocAssistantMessage('<thinking>생각</thinking>\n<ooc>답변</ooc>'), true);
+    assert.equal(relay.isOocAssistantMessage('<ooc>닫히지 않은 답변'), true);
+    assert.equal(relay.isOocAssistantMessage('봄이가 창밖을 보았다.\n<ooc>참고</ooc>'), false);
+    assert.equal(relay.isOocAssistantMessage('일반 서사 응답입니다.'), false);
+
+    assert.equal(relay.extractOocInnerText('<Thoughts>x</Thoughts>\n<ooc>핵심 설정\n줄2</ooc>'), '핵심 설정\n줄2');
+    assert.equal(relay.stripOocBlocksFromText('본문 앞.\n<ooc>보조 메모</ooc>\n본문 뒤.'), '본문 앞.\n본문 뒤.');
+
+    // 2) filterOocTurnsFromHistory drops pure OOC pairs & strips inline <ooc> from mixed turns
+    const mixedHistory = [
+        { index: 0, role: 'user', raw: '카페로 들어간다.' },
+        { index: 1, role: 'char', raw: '봄이가 커피를 내려놓았다.' },
+        { index: 2, role: 'user', raw: '봄이 설정이 뭐였지? 원교인가?' },
+        { index: 3, role: 'char', raw: '<ooc>네, 낮에는 왁싱, 밤에는 인콜 설정이에요.</ooc>' },
+        { index: 4, role: 'user', raw: '계속 대화한다.' },
+        { index: 5, role: 'char', raw: '봄이가 컵을 쥐었다.\n<ooc>인라인 OOC 제거 테스트</ooc>' },
+    ];
+    const filtered = relay.filterOocTurnsFromHistory(mixedHistory);
+    assert.equal(filtered.length, 4);
+    assert.deepEqual(filtered.map((m) => m.index), [0, 1, 4, 5]);
+    assert.equal(filtered[3].raw, '봄이가 컵을 쥐었다.');
+
+    // 3) extractLegacyOocTurns & extractTerminalSceneTail
+    const legacyList = relay.extractLegacyOocTurns([
+        { role: 'user', data: '카페 입장', chatId: 'u0' },
+        { role: 'char', data: '봄이가 웃었다.', chatId: 'a0' },
+        { role: 'user', data: '이 캐릭터 원래 설정 알려줘', chatId: 'u1', time: 1000 },
+        { role: 'char', data: '<ooc>원래는 자립준비청년 설정입니다.</ooc>', chatId: 'a1', time: 2000 },
+    ]);
+    assert.equal(legacyList.length, 1);
+    assert.equal(legacyList[0].userMsgIndex, 2);
+    assert.equal(legacyList[0].assistantMsgIndex, 3);
+    assert.equal(legacyList[0].userChatId, 'u1');
+    assert.equal(legacyList[0].assistantChatId, 'a1');
+    assert.equal(legacyList[0].question, '이 캐릭터 원래 설정 알려줘');
+    assert.equal(legacyList[0].answer, '원래는 자립준비청년 설정입니다.');
+
+    const tail = relay.extractTerminalSceneTail([
+        { index: 0, role: 'char', raw: '네온 불빛 아래 봄이가 손을 내밀었다.' },
+        { index: 1, role: 'user', raw: 'OOC 질문' },
+        { index: 2, role: 'char', raw: '<ooc>이건 OOC 답변이라 장면 꼬리가 되면 안 됩니다.</ooc>' },
+    ]);
+    assert.equal(tail, '네온 불빛 아래 봄이가 손을 내밀었다.');
+
+    // 4) formatSelectedOocContextBlock & formatRecentOocThreadBlock
+    const ctxBlock = relay.formatSelectedOocContextBlock([
+        { title: '방향성', question: '어떻게 갈까', answer: '말투는 유지한다.', includeInContext: true },
+        { title: '비활성', question: '', answer: '무시', includeInContext: false },
+    ]);
+    assert.ok(ctxBlock.includes('[OOC DIRECTOR NOTES — ACTIVE USER-PINNED GUIDANCE]'));
+    assert.ok(ctxBlock.includes('말투는 유지한다.'));
+    assert.ok(!ctxBlock.includes('무시'));
+    const threadBlock = relay.formatRecentOocThreadBlock([
+        { question: 'Q1', answer: 'A1' },
+    ], 6);
+    assert.ok(threadBlock.includes('[RECENT OOC CONVERSATION — FOR OOC CONTINUITY ONLY]'));
+    assert.ok(threadBlock.includes('User: Q1') && threadBlock.includes('OOC: A1'));
+
+    // 5) buildDirectPromptMessages with Leave preset: strips legacy OOC from history & lorebook scan,
+    //    and injects pinned OOC notes AFTER CachePoint 2 (prefix up to CachePoint 2 stays byte-identical)
+    const leavePreset = relay.loadBundledLeavePreset();
+    assert.ok(leavePreset, 'bundled Leave preset should load');
+    const baseSnap = {
+        charName: '한봄이',
+        charContext: {
+            name: '한봄이',
+            personaName: '푸딩',
+            note: '작가 노트 테스트',
+            loreEntries: [
+                {
+                    uid: 'lore-secret-keyword',
+                    comment: 'OOC 키워드 오작동 방지 테스트',
+                    key: '원교트리거키워드',
+                    alwaysActive: false,
+                    insertorder: 100,
+                    content: '이 로어북은 OOC 답변 속 단어로는 절대 켜지면 안 됩니다.',
+                },
+            ],
+        },
+    };
+    const historyWithLegacyOoc = [
+        { index: 0, role: 'user', raw: '벤치에 앉았다.' },
+        { index: 1, role: 'char', raw: '봄이가 옆자리에 앉았다.' },
+        { index: 2, role: 'user', raw: '혹시 원교트리거키워드 설정이야?' },
+        { index: 3, role: 'char', raw: '<ooc>네, 원교트리거키워드 관련 설정이에요.</ooc>' },
+    ];
+    const msgsWithoutPinned = relay.buildDirectPromptMessages({
+        preset: leavePreset,
+        snap: baseSnap,
+        historyMessages: historyWithLegacyOoc,
+        userText: '말을 건넨다.',
+        selectedOocEntries: [],
+    });
+    const msgsWithPinned = relay.buildDirectPromptMessages({
+        preset: leavePreset,
+        snap: baseSnap,
+        historyMessages: historyWithLegacyOoc,
+        userText: '말을 건넨다.',
+        selectedOocEntries: [
+            { id: 'e1', title: '순애 방향성', question: '어떻게 전개할까', answer: '말투는 유지하되 내적 애정이 새어 나오게 전개한다.', includeInContext: true },
+            { id: 'e2', title: '꺼진 메모', question: '', answer: '반영되면 안 되는 메모', includeInContext: false },
+        ],
+    });
+
+    const joinedOff = msgsWithoutPinned.map((m) => m.content).join('\n');
+    const joinedOn = msgsWithPinned.map((m) => m.content).join('\n');
+    assert.ok(!joinedOff.includes('원교트리거키워드'), 'legacy OOC Q&A must be removed from prompt history');
+    assert.ok(!joinedOff.includes('이 로어북은 OOC 답변 속 단어로는'), 'legacy OOC text must not trigger lorebook entries');
+    assert.ok(joinedOn.includes('[OOC DIRECTOR NOTES — ACTIVE USER-PINNED GUIDANCE]'));
+    assert.ok(joinedOn.includes('말투는 유지하되 내적 애정이 새어 나오게 전개한다.'));
+    assert.ok(!joinedOn.includes('반영되면 안 되는 메모'));
+
+    const cacheIndices = [];
+    msgsWithPinned.forEach((m, idx) => {
+        if (m._cachePoint) cacheIndices.push(idx);
+    });
+    assert.ok(cacheIndices.length >= 2, 'Leave preset must have at least 2 cache points');
+    const cp2 = cacheIndices[1];
+    const stripMeta = (arr) => arr.map((m) => ({ role: m.role, content: m.content }));
+    assert.deepEqual(
+        stripMeta(msgsWithoutPinned.slice(0, cp2 + 1)),
+        stripMeta(msgsWithPinned.slice(0, cp2 + 1)),
+        'Prefix through CachePoint 2 must remain byte-identical when toggling pinned OOC notes'
+    );
+    const oocIdx = msgsWithPinned.findIndex((m) => m.content.includes('[OOC DIRECTOR NOTES'));
+    assert.ok(oocIdx > cp2, 'Pinned OOC block must be placed after CachePoint 2');
+
+    // 6) buildTwoPassDraftMessages skips legacy OOC in recentChat & keeps [OOC DIRECTOR NOTES] in Tier 1
+    const pass1Msgs = relay.buildTwoPassDraftMessages({
+        builtMessages: msgsWithPinned,
+        historyMessages: historyWithLegacyOoc,
+        terminalTail: tail,
+        userText: '말을 건넨다.',
+        charName: '한봄이',
+        personaName: '푸딩',
+    });
+    assert.ok(pass1Msgs[0].content.includes('[OOC DIRECTOR NOTES'), 'Pass 1 must retain pinned OOC notes in Tier 1');
+    const pass1ChatJoined = pass1Msgs.slice(1).map((m) => m.content).join('\n');
+    assert.ok(!pass1ChatJoined.includes('원교트리거키워드'), 'Pass 1 recentChat must filter legacy OOC turns');
+});
+
+test('Per-chatroom OOC Drawer API, persistence, migration (copy & move), main OOC redirect, and Web UI verification', async () => {
+    const os = require('node:os');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-ooc-test-'));
+    const oocPath = path.join(tmpDir, '.risustand-ooc-store.json');
+    const journalPath = path.join(tmpDir, '.risustand-chat-journal.json');
+    const token = 'ooc-drawer-secret-token';
+    const captured = [];
+
+    const upstream = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+            const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            captured.push(payload);
+            const allTxt = (payload.messages || []).map((m) => m.content).join('\n');
+            const isOoc = /LEAVE ENGINE\s*—\s*OOC/i.test(allTxt);
+            const replyText = isOoc
+                ? '<ooc>**이중생활** 설정 확인: 낮에는 왁싱, 밤에는 인콜이며 푸딩만 알고 있습니다.</ooc>'
+                : '봄이가 조용히 고개를 끄덕였다.';
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                choices: [{ message: { content: replyText } }],
+                usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+            }));
+        });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const upPort = upstream.address().port;
+
+    const makeCfg = () => ({
+        activeProfileId: 'mock-ooc',
+        auxProfileId: 'inherit',
+        directPresetId: 'bundled:leave',
+        directHistoryMode: 'chunked',
+        directPipelineMode: 'single',
+        remoteToggleValues: { toggle_ooc_mode: '0' },
+        remoteDirectOnly: true,
+        profiles: [{
+            id: 'mock-ooc',
+            name: 'MockOOC',
+            provider: 'custom',
+            providerType: 'openai_compat',
+            baseUrl: `http://127.0.0.1:${upPort}/v1/chat/completions`,
+            apiKey: 'sk-test',
+            model: 'mock-ooc-model',
+        }],
+    });
+
+    const authHeaders = { 'Content-Type': 'application/json', 'x-risustand-token': token };
+    const startServerWithStore = async () => {
+        const srv = relay.createRelayServer({
+            token,
+            configOverride: makeCfg(),
+            chatJournalPath: journalPath,
+            oocStorePath: oocPath,
+        });
+        await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+        return srv;
+    };
+
+    let server = await startServerWithStore();
+    try {
+        let port = server.address().port;
+        const seedPcSnapshot = async (p) => {
+            const pollRes = await requestHttp(p, {
+                method: 'POST',
+                path: '/api/pc/poll',
+                headers: authHeaders,
+                body: JSON.stringify({
+                    catalog: {
+                        pcActiveCharIndex: 0,
+                        pcActiveChatIndex: 0,
+                        characters: [{
+                            index: 0,
+                            chaId: 'char-bomi-uuid',
+                            name: '한봄이',
+                            chats: [{ index: 0, id: 'chat-room-uuid-1', name: 'Chat 1' }],
+                        }],
+                    },
+                    snapshot: {
+                        charIndex: 0,
+                        chatIndex: 0,
+                        charName: '한봄이',
+                        chatName: 'Chat 1',
+                        chatUuid: 'chat-room-uuid-1',
+                        isPcActive: false,
+                        totalMessages: 4,
+                        charContext: { charId: 'char-bomi-uuid', name: '한봄이', personaName: '푸딩' },
+                        messages: [
+                            { index: 0, role: 'user', chatId: 'm0', raw: '카페에서 마주 앉았다.' },
+                            { index: 1, role: 'char', chatId: 'm1', raw: '봄이가 메뉴판을 밀어 놓았다.' },
+                            { index: 2, role: 'user', chatId: 'm2', raw: '원교 설정인가?' },
+                            { index: 3, role: 'char', chatId: 'm3', raw: '<ooc>맞습니다, 이중생활 설정입니다.</ooc>' },
+                        ],
+                    },
+                }),
+            });
+            assert.equal(pollRes.status, 200);
+            return JSON.parse(pollRes.body);
+        };
+
+        await seedPcSnapshot(port);
+
+        // 1) Web UI HTML verification: modal, header button, valid formatOocBodyHtml regex inside vm.Script & execution
+        const htmlRes = await requestHttp(port, { path: '/' });
+        assert.equal(htmlRes.status, 200);
+        assert.ok(htmlRes.body.includes('id="oocDrawerModal"'));
+        assert.ok(htmlRes.body.includes('id="oocDrawerQuickBtn"'));
+        assert.ok(htmlRes.body.includes('.replace(/\\*\\*([^*\\r\\n]+)\\*\\*/g, \'<strong>$1</strong>\')'));
+        const scriptMatch = htmlRes.body.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch);
+        new vm.Script(scriptMatch[1], { filename: 'webapp-ooc-drawer.js' });
+        const fmtMatch = scriptMatch[1].match(/function formatOocBodyHtml\(text\)\s*\{[\s\S]*?\n  \}/);
+        assert.ok(fmtMatch, 'formatOocBodyHtml function must exist in rendered script');
+        const fmtOut = vm.runInNewContext(
+            `const esc = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');\n${fmtMatch[0]}\nformatOocBodyHtml('**핵심**: <script>x</script>')`,
+            {}
+        );
+        assert.equal(fmtOut, '<strong>핵심</strong>: &lt;script&gt;x&lt;/script&gt;');
+
+        // 2) Initial GET /api/state & /api/ooc/entries detect 1 legacy OOC turn
+        const st0 = JSON.parse((await requestHttp(port, { path: '/api/state', headers: authHeaders })).body);
+        assert.deepEqual(st0.oocSummary, {
+            roomKey: 'char-bomi-uuid::chat-room-uuid-1',
+            totalCount: 0,
+            activeCount: 0,
+            legacyCount: 1,
+        });
+
+        // 3) POST /api/ooc/ask runs OOC LLM turn, does NOT touch chat.message/commandQueue, saves unwrapped entry
+        const askRes = await requestHttp(port, {
+            method: 'POST',
+            path: '/api/ooc/ask',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, question: '이중생활 설정 확인해줘', personaMode: '1' }),
+        });
+        assert.equal(askRes.status, 200);
+        const askJson = JSON.parse(askRes.body);
+        assert.equal(askJson.ok, true);
+        assert.equal(askJson.entries.length, 1);
+        assert.equal(askJson.activeCount, 0);
+        assert.equal(askJson.entry.includeInContext, false);
+        assert.equal(askJson.entry.answer, '**이중생활** 설정 확인: 낮에는 왁싱, 밤에는 인콜이며 푸딩만 알고 있습니다.');
+        assert.equal(captured.length, 1);
+        assert.ok(!captured[0].messages.map((m) => m.content).join('\n').includes('원교 설정인가?'), 'OOC ask should also filter legacy <ooc> from narrative chat log');
+
+        const pollAfterAsk = await seedPcSnapshot(port);
+        assert.equal((pollAfterAsk.commands || []).some((c) => c.type === 'append_messages'), false, 'OOC ask must never append to chat.message');
+
+        // 4) Manual note save + toggle ON + narrative send uses ONLY toggled-ON entries
+        const saveRes = await requestHttp(port, {
+            method: 'POST',
+            path: '/api/ooc/entry/save',
+            headers: authHeaders,
+            body: JSON.stringify({
+                charIndex: 0,
+                chatIndex: 0,
+                title: '순애 전개 메모',
+                answer: '독설은 유지하되 눈빛과 행동에서 애정을 드러낸다.',
+                includeInContext: true,
+            }),
+        });
+        assert.equal(saveRes.status, 200);
+        const saveJson = JSON.parse(saveRes.body);
+        assert.equal(saveJson.entries.length, 2);
+        assert.equal(saveJson.activeCount, 1);
+
+        const chatSendRes = await requestHttp(port, {
+            method: 'POST',
+            path: '/api/chat/send',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, text: '커피를 건넨다.' }),
+        });
+        assert.equal(chatSendRes.status, 200);
+        for (let i = 0; i < 80 && captured.length < 2; i += 1) await new Promise((r) => setTimeout(r, 20));
+        for (let i = 0; i < 80; i += 1) {
+            const st = JSON.parse((await requestHttp(port, { path: '/api/state', headers: authHeaders })).body);
+            if (!st.directGenerating) break;
+            await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(captured.length, 2);
+        const narJoined = captured[1].messages.map((m) => m.content).join('\n');
+        assert.ok(narJoined.includes('독설은 유지하되 눈빛과 행동에서 애정을 드러낸다.'), 'Pinned OOC note must be injected into narrative prompt');
+        assert.ok(!narJoined.includes('낮에는 왁싱, 밤에는 인콜이며 푸딩만 알고 있습니다.'), 'Unpinned OOC entry must NOT be injected');
+        assert.ok(!narJoined.includes('맞습니다, 이중생활 설정입니다.'), 'Legacy <ooc> turn must be excluded from narrative prompt');
+        await requestHttp(port, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: authHeaders,
+            body: JSON.stringify({ supportsBatchCommands: true }),
+        });
+
+        // 5) Migrate legacy turns: copy is idempotent, move queues descending delete_message
+        const copy1 = JSON.parse((await requestHttp(port, {
+            method: 'POST',
+            path: '/api/ooc/migrate',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, mode: 'copy', includeInContext: false }),
+        })).body);
+        assert.equal(copy1.migratedCount, 1);
+        assert.equal(copy1.entries.length, 3);
+
+        const copy2 = JSON.parse((await requestHttp(port, {
+            method: 'POST',
+            path: '/api/ooc/migrate',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, mode: 'copy', includeInContext: false }),
+        })).body);
+        assert.equal(copy2.migratedCount, 0, 'Duplicate legacy copy must be idempotent');
+        assert.equal(copy2.entries.length, 3);
+
+        const moveRes = JSON.parse((await requestHttp(port, {
+            method: 'POST',
+            path: '/api/ooc/migrate',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, mode: 'move', includeInContext: false }),
+        })).body);
+        assert.equal(moveRes.removedCount, 2);
+        assert.equal(moveRes.legacyTurns.length, 0);
+
+        const pollAfterMove = await requestHttp(port, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: authHeaders,
+            body: JSON.stringify({ supportsBatchCommands: true }),
+        });
+        const delCmds = (JSON.parse(pollAfterMove.body).commands || []).filter((c) => c.type === 'delete_message');
+        assert.deepEqual(delCmds.map((c) => c.payload.msgIndex), [3, 2], 'Legacy OOC pair must be deleted in descending index order');
+
+        // 6) Restart server and verify persistence from .risustand-ooc-store.json
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+        server = await startServerWithStore();
+        port = server.address().port;
+        await seedPcSnapshot(port);
+
+        const entriesAfterRestart = JSON.parse((await requestHttp(port, {
+            path: '/api/ooc/entries?charIndex=0&chatIndex=0',
+            headers: authHeaders,
+        })).body);
+        assert.equal(entriesAfterRestart.entries.length, 3);
+        assert.equal(entriesAfterRestart.activeCount, 1);
+
+        // 7) Toggle single & delete entry
+        const targetId = entriesAfterRestart.entries[0].id;
+        const togRes = JSON.parse((await requestHttp(port, {
+            method: 'POST',
+            path: '/api/ooc/entry/toggle',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, id: targetId, includeInContext: true }),
+        })).body);
+        assert.equal(togRes.activeCount, 2);
+
+        const delRes = JSON.parse((await requestHttp(port, {
+            method: 'POST',
+            path: '/api/ooc/entry/delete',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, id: targetId }),
+        })).body);
+        assert.equal(delRes.entries.length, 2);
+        assert.equal(delRes.activeCount, 1);
+
+        // 8) Main composer /api/chat/send with toggle_ooc_mode: '1' redirects to OOC drawer store without appending to chat.message
+        await requestHttp(port, {
+            method: 'POST',
+            path: '/api/router/config',
+            headers: authHeaders,
+            body: JSON.stringify({ remoteToggleValues: { toggle_ooc_mode: '1' } }),
+        });
+        const capBeforeMainOoc = captured.length;
+        const mainOocSend = await requestHttp(port, {
+            method: 'POST',
+            path: '/api/chat/send',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, text: '메인 입력창에서 OOC 질문' }),
+        });
+        assert.equal(mainOocSend.status, 200);
+        const mainOocJson = JSON.parse(mainOocSend.body);
+        assert.equal(mainOocJson.redirectedToOoc, true);
+        assert.equal(mainOocJson.mode, 'ooc_drawer');
+        for (let i = 0; i < 80 && captured.length <= capBeforeMainOoc; i += 1) await new Promise((r) => setTimeout(r, 20));
+        for (let i = 0; i < 80; i += 1) {
+            const st = JSON.parse((await requestHttp(port, { path: '/api/state', headers: authHeaders })).body);
+            if (!st.directGenerating && st.oocSummary.totalCount === 3) break;
+            await new Promise((r) => setTimeout(r, 20));
+        }
+        const entriesFinal = JSON.parse((await requestHttp(port, { path: '/api/ooc/entries?charIndex=0&chatIndex=0', headers: authHeaders })).body);
+        assert.equal(entriesFinal.entries.length, 3);
+        assert.equal(entriesFinal.entries[2].source, 'main_ooc');
+        const pollFinal = await requestHttp(port, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: authHeaders,
+            body: JSON.stringify({ supportsBatchCommands: true }),
+        });
+        assert.equal((JSON.parse(pollFinal.body).commands || []).some((c) => c.type === 'append_messages'), false, 'Main OOC redirect must not append to chat.message');
+    } finally {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        if (typeof upstream.closeAllConnections === 'function') upstream.closeAllConnections();
+        await new Promise((r) => server.close(r));
+        await new Promise((r) => upstream.close(r));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

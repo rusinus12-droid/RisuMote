@@ -65,6 +65,7 @@ const PLUGINS_PATH = path.join(ROOT_DIR, '.risustand-plugins.json');
 const PLUGIN_STORAGE_PATH = path.join(ROOT_DIR, '.risustand-plugin-storage.json');
 const PLUGIN_LEDGER_PATH = path.join(ROOT_DIR, '.risustand-plugin-ledger.json');
 const CHAT_JOURNAL_PATH = path.join(ROOT_DIR, '.risustand-chat-journal.json');
+const OOC_STORE_PATH = path.join(ROOT_DIR, '.risustand-ooc-store.json');
 const THUMBS_DIR = process.env.RISUSTAND_THUMBS_DIR || path.join(ROOT_DIR, '.risustand-thumbs');
 let configPersistDisabled = false;
 
@@ -1277,6 +1278,7 @@ const state = {
     directRun: null, // { id, kind, ctrl, startedAt } while a direct-router turn is in flight (cancellable)
     lastDirectRun: null, // { id, kind, outcome: 'done' | 'cancelled' | 'error', at }
     lastDirectError: null,
+    lastOocEvent: null,
     lastTriggerEvent: null,
     catalogVersion: 0,
     snapshotVersion: 0,
@@ -5687,6 +5689,7 @@ function expandIdentityCbs(text, cbsCtx = {}) {
 function stripAuxBlocksForLoreScan(text) {
     return String(text || '')
         .replace(/<statusdata\b[^>]*>[\s\S]*?<\/statusdata>/gi, '')
+        .replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc>/gi, '')
         .replace(/<!--\s*HAYAKU_STATE_PACKET_START[\s\S]*?HAYAKU_STATE_PACKET_END\s*-->/gi, '')
         .replace(/HAYAKU_STATE_PACKET_START[\s\S]*?HAYAKU_STATE_PACKET_END/gi, '')
         .replace(/(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*```)?/gi, '')
@@ -6532,12 +6535,191 @@ function stripAuxBlocksFromProse(text) {
         .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
         .replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, '')
         .replace(/<statusdata>[\s\S]*?<\/statusdata>/gi, '')
+        .replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc>/gi, '')
         .replace(/(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)/gi, '')
         .replace(/(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*```)?/gi, '')
         .replace(/^\s*◈CG\b[\s\S]*?^\s*◈\s*$/gm, '')
         .replace(/^\s*\[[☀️🌤️⛅🌥️🌦️🌧️⛈️🌩️❄️🌫️🌙✨][^\n]*\]\s*$/gm, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
+}
+
+function stripThoughtsAndReasoningBlocks(text) {
+    return String(text || '')
+        .replace(/<(?:thinking|Thoughts|think|thought|reasoning)\b[^>]*>[\s\S]*?<\/(?:thinking|Thoughts|think|thought|reasoning)>/gi, '')
+        .trim();
+}
+
+function isOocAssistantMessage(text) {
+    const cleaned = stripThoughtsAndReasoningBlocks(text);
+    if (!cleaned || !/^<ooc\b/i.test(cleaned)) return false;
+    const withoutClosed = cleaned.replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc>/gi, '').trim();
+    if (!withoutClosed) return true;
+    // Unclosed <ooc> block spanning the rest of the message
+    if (/^<ooc\b[^>]*>/i.test(withoutClosed) && !/<\/ooc>/i.test(withoutClosed)) return true;
+    return false;
+}
+
+function extractOocInnerText(text) {
+    const cleaned = stripThoughtsAndReasoningBlocks(text);
+    if (!cleaned) return '';
+    const blocks = [];
+    const re = /<ooc\b[^>]*>([\s\S]*?)<\/ooc>/gi;
+    let m;
+    while ((m = re.exec(cleaned)) !== null) {
+        const inner = String(m[1] || '').trim();
+        if (inner) blocks.push(inner);
+    }
+    if (blocks.length) return blocks.join('\n\n').trim();
+    return cleaned.replace(/^<ooc\b[^>]*>/i, '').replace(/<\/ooc>\s*$/i, '').trim();
+}
+
+function stripOocBlocksFromText(text) {
+    return String(text || '')
+        .replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc>\s*/gi, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
+function filterOocTurnsFromHistory(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    if (!list.length) return [];
+    const skipIndices = new Set();
+    for (let i = 0; i < list.length; i += 1) {
+        const m = list[i];
+        if (!m || typeof m !== 'object') continue;
+        const role = String(m.role || '').toLowerCase();
+        if (role === 'user' || role === 'system') continue;
+        const raw = String(m.raw ?? m.text ?? m.content ?? m.data ?? '');
+        if (!isOocAssistantMessage(raw)) continue;
+        skipIndices.add(i);
+        if (i > 0 && !skipIndices.has(i - 1)) {
+            const prev = list[i - 1];
+            if (prev && String(prev.role || '').toLowerCase() === 'user') {
+                skipIndices.add(i - 1);
+            }
+        }
+    }
+    const out = [];
+    for (let i = 0; i < list.length; i += 1) {
+        if (skipIndices.has(i)) continue;
+        const m = list[i];
+        if (!m || typeof m !== 'object') continue;
+        const role = String(m.role || '').toLowerCase();
+        if (role !== 'user' && role !== 'system') {
+            const rawField = m.raw !== undefined ? 'raw' : (m.text !== undefined ? 'text' : (m.content !== undefined ? 'content' : 'data'));
+            const origVal = String(m[rawField] ?? '');
+            if (/<ooc\b/i.test(origVal)) {
+                const stripped = stripOocBlocksFromText(origVal);
+                if (!stripped) continue;
+                const copy = { ...m };
+                if (m.raw !== undefined) copy.raw = stripOocBlocksFromText(m.raw);
+                if (m.text !== undefined) copy.text = stripOocBlocksFromText(m.text);
+                if (m.content !== undefined) copy.content = stripOocBlocksFromText(m.content);
+                if (m.data !== undefined) copy.data = stripOocBlocksFromText(m.data);
+                out.push(copy);
+                continue;
+            }
+        }
+        out.push(m);
+    }
+    return out;
+}
+
+function extractLegacyOocTurns(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    const out = [];
+    for (let i = 0; i < list.length; i += 1) {
+        const m = list[i];
+        if (!m || typeof m !== 'object') continue;
+        const role = String(m.role || '').toLowerCase();
+        if (role === 'user' || role === 'system') continue;
+        if (m.disabled === true || m.isComment === true || m.isFirstMessage === true) continue;
+        const raw = String(m.data ?? m.raw ?? m.text ?? m.content ?? '');
+        if (!isOocAssistantMessage(raw)) continue;
+        const answer = extractOocInnerText(raw);
+        if (!answer) continue;
+        const assistantMsgIndex = Number.isInteger(m.index) ? m.index : i;
+        let userMsgIndex = -1;
+        let userChatId = '';
+        let question = '';
+        if (i > 0) {
+            const prev = list[i - 1];
+            if (prev && String(prev.role || '').toLowerCase() === 'user' && prev.disabled !== true && prev.isComment !== true && prev.isFirstMessage !== true) {
+                userMsgIndex = Number.isInteger(prev.index) ? prev.index : (i - 1);
+                userChatId = prev.chatId ? String(prev.chatId) : '';
+                question = String(prev.data ?? prev.raw ?? prev.text ?? prev.content ?? '').trim();
+            }
+        }
+        out.push({
+            userMsgIndex,
+            userChatId,
+            question,
+            assistantMsgIndex,
+            assistantChatId: m.chatId ? String(m.chatId) : '',
+            answer,
+            time: Number(m.time || 0) || Date.now(),
+        });
+    }
+    return out;
+}
+
+function buildOocAutoTitle(question, answer) {
+    const cleanLine = (s) => String(s || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/^[#>*\-\s]+/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const qLine = cleanLine(String(question || '').split(/\r?\n/, 1)[0]).replace(/^@(?:기억|리브라|하야쿠|플래시백|아라야)\s*/i, '').trim();
+    const src = qLine || cleanLine(String(answer || '').split(/\r?\n/).find((l) => cleanLine(l)) || '');
+    if (!src) return 'OOC 메모';
+    return src.length > 48 ? `${src.slice(0, 47).trimEnd()}…` : src;
+}
+
+function formatSelectedOocContextBlock(entries) {
+    const selected = (Array.isArray(entries) ? entries : []).filter((e) => e && e.includeInContext && String(e.answer || e.question || '').trim());
+    if (!selected.length) return '';
+    const lines = [
+        '[OOC DIRECTOR NOTES — ACTIVE USER-PINNED GUIDANCE]',
+        'The following out-of-character notes were explicitly pinned by the user for this chatroom. Follow their agreed direction, canon clarifications, and constraints naturally inside the narrative without breaking character or mentioning OOC.',
+        '',
+    ];
+    selected.forEach((e, idx) => {
+        const title = String(e.title || '').trim() || buildOocAutoTitle(e.question, e.answer);
+        const body = String(e.answer || e.question || '').trim();
+        lines.push(`### ${idx + 1}. ${title}`);
+        if (e.question && String(e.question).trim() && String(e.answer || '').trim()) {
+            lines.push(`(User prompt: ${String(e.question).trim().replace(/\s+/g, ' ')})`);
+        }
+        lines.push(body);
+        lines.push('');
+    });
+    return lines.join('\n').trim();
+}
+
+function formatRecentOocThreadBlock(entries, maxEntries = 6) {
+    const list = (Array.isArray(entries) ? entries : [])
+        .filter((e) => e && (String(e.question || '').trim() || String(e.answer || '').trim()))
+        .slice(-Math.max(1, Number(maxEntries) || 6));
+    if (!list.length) return '';
+    const lines = [
+        '[RECENT OOC CONVERSATION — FOR OOC CONTINUITY ONLY]',
+        'Previous OOC exchanges in this chatroom (kept out of the narrative log):',
+        '',
+    ];
+    for (const e of list) {
+        const q = String(e.question || '').trim();
+        const a = String(e.answer || '').trim();
+        if (q) lines.push(`User: ${q}`);
+        if (a) lines.push(`OOC: ${a}`);
+        lines.push('');
+    }
+    return lines.join('\n').trim();
+}
+
+function isOocModeActiveFromVars(vars) {
+    return String((vars && vars.toggle_ooc_mode) ?? '0').trim() !== '0';
 }
 
 function dedupeTrailingStatusLines(text) {
@@ -6758,7 +6940,7 @@ function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', 
 function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTail, userText, charName = '', personaName = '', isRpMode = true, intimateAssetMode = false } = {}) {
     const baseMsgs = Array.isArray(builtMessages) ? builtMessages : [];
     const safeChar = charName || 'Character';
-    const TIER1_RE = /<ARAYA_MEMORY>|<LIBRA_MEMORY>|\[ACTIVE SCENE\]|\[STORY ARCS\]|\[AXIS SUMMARY\]|\[Memory\]|\[CHARACTER LORE\b|\[Character Description\]|\[Character:|\[USER PERSONA\b|\[User Persona:|\[Author's Note\]/i;
+    const TIER1_RE = /<ARAYA_MEMORY>|<LIBRA_MEMORY>|\[ACTIVE SCENE\]|\[STORY ARCS\]|\[AXIS SUMMARY\]|\[Memory\]|\[CHARACTER LORE\b|\[Character Description\]|\[Character:|\[USER PERSONA\b|\[User Persona:|\[Author's Note\]|\[OOC DIRECTOR NOTES\b/i;
     const TIER2_RE = /\[(?:Static World|World\s*\/\s*Module) Lorebook\]/i;
     const candidates = [];
     for (let i = 0; i < baseMsgs.length; i += 1) {
@@ -6795,7 +6977,7 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
     selected.sort((a, b) => a.idx - b.idx);
     const compactedContext = selected.map((s) => s.text).join('\n\n');
 
-    const histArr = Array.isArray(historyMessages) ? historyMessages : [];
+    const histArr = filterOocTurnsFromHistory(Array.isArray(historyMessages) ? historyMessages : []);
     let latestStatusData = '';
     for (let i = histArr.length - 1; i >= 0; i -= 1) {
         const hm = histArr[i];
@@ -6881,6 +7063,8 @@ function buildDirectPromptMessages({
     enabledModuleLoreUids = [],
     pinnedLoreUids = [],
     modelName = '',
+    selectedOocEntries = [],
+    oocThreadEntries = [],
 } = {}) {
     const s = snap || {};
     const rawCtx = s.charContext && typeof s.charContext === 'object'
@@ -6932,7 +7116,8 @@ function buildDirectPromptMessages({
         }
     }
 
-    const chatList = (Array.isArray(historyMessages) ? historyMessages : []).map((m) => {
+    const filteredHistoryMessages = filterOocTurnsFromHistory(Array.isArray(historyMessages) ? historyMessages : []);
+    const chatList = filteredHistoryMessages.map((m) => {
         const isUser = Boolean(m && m.role === 'user');
         const rawContent = String((m && (m.raw || m.text)) || '');
         const cleanContent = isUser ? rawContent : stripReasoningTagsFromHistory(rawContent);
@@ -7061,6 +7246,11 @@ function buildDirectPromptMessages({
         }
     }
 
+    const isOocRequest = isOocModeActiveFromVars(globalVars);
+    const oocDirectorBlock = !isOocRequest ? formatSelectedOocContextBlock(selectedOocEntries) : '';
+    const oocThreadBlock = isOocRequest ? formatRecentOocThreadBlock(oocThreadEntries, 6) : '';
+    const postAuthorOocBlock = oocDirectorBlock || oocThreadBlock;
+
     // Fallback: legacy minimal prompt when direct preset is turned off
     if (!preset || !Array.isArray(preset.promptTemplate) || !preset.promptTemplate.length) {
         const sysParts = [];
@@ -7073,6 +7263,7 @@ function buildDirectPromptMessages({
         }
         if (memoryText) sysParts.push(`[Memory]\n${memoryText}`);
         if (baseCtx.note) sysParts.push(`[Author's Note]\n${baseCtx.note}`);
+        if (postAuthorOocBlock) sysParts.push(postAuthorOocBlock);
         const gn = resolveGlobalNote('');
         if (gn) sysParts.push(gn);
         const out = [{ role: 'system', content: sysParts.join('\n\n') }, ...chatStream];
@@ -7116,6 +7307,7 @@ function buildDirectPromptMessages({
     const msgs = [];
     let sawChatBlock = false;
     let emittedPostEverything = false;
+    let emittedOocBlock = false;
 
     for (const item of preset.promptTemplate) {
         if (!item || typeof item !== 'object') continue;
@@ -7192,6 +7384,10 @@ function buildDirectPromptMessages({
                 const body = applyInnerFormat(item, cleanPresetPromptText(rawNote));
                 if (body) msgs.push({ role: resolveItemRole(item), content: body });
             }
+            if (postAuthorOocBlock && !emittedOocBlock) {
+                msgs.push({ role: 'system', content: postAuthorOocBlock });
+                emittedOocBlock = true;
+            }
             continue;
         }
         if (type === 'chat') {
@@ -7209,6 +7405,10 @@ function buildDirectPromptMessages({
             continue;
         }
         if (type === 'postEverything') {
+            if (postAuthorOocBlock && !emittedOocBlock) {
+                msgs.push({ role: 'system', content: postAuthorOocBlock });
+                emittedOocBlock = true;
+            }
             emittedPostEverything = true;
             if (item.text) {
                 const evaluated = cleanPresetPromptText(evalPresetCbs(String(item.text), baseCtx));
@@ -7238,6 +7438,10 @@ function buildDirectPromptMessages({
     if (!sawChatBlock && chatStream.length) {
         msgs.push(...chatStream);
     }
+    if (postAuthorOocBlock && !emittedOocBlock) {
+        msgs.push({ role: 'system', content: postAuthorOocBlock });
+        emittedOocBlock = true;
+    }
     if (!emittedPostEverything && loreBuckets.postEverything.length) {
         for (const pe of loreBuckets.postEverything) {
             msgs.push({ role: pe.role || 'system', content: pe.content });
@@ -7257,6 +7461,7 @@ let activePluginAdapter = null;
 let activeModuleAdapter = null;
 let activeHostRpc = null;
 let activeChatJournal = null;
+let activeOocStore = null;
 
 function syncSnapVarsFromChatObj(snap, chatObj) {
     if (!snap || !chatObj || !chatObj.scriptstate || typeof chatObj.scriptstate !== 'object') return snap;
@@ -7326,7 +7531,8 @@ async function executeDirectModelTurn({
     const presetMaxTokens = preset && preset.maxResponse;
 
     let outgoingMsgs = finalMsgs;
-    if (normalizeDirectPipelineMode(config.directPipelineMode) === 'two_pass' && preset) {
+    const effVars = resolveEffectiveToggleVars(preset, snap, config.remoteToggleValues);
+    if (normalizeDirectPipelineMode(config.directPipelineMode) === 'two_pass' && preset && !isOocModeActiveFromVars(effVars)) {
         const draftProfile = getAuxProfile() || profile;
         const terminalTail = extractTerminalSceneTail(historyMessages, 2400);
         const isRpMode = resolveEffectiveWritingRpMode(preset, snap, config.remoteToggleValues);
@@ -7505,7 +7711,7 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
         }
 
         const tCtxPreStage = adapter ? adapter.getTurnContext() : null;
-        const sourceHistory = selectSourceHistoryForTurn(tCtxPreStage, snap);
+        const sourceHistory = filterOocTurnsFromHistory(selectSourceHistoryForTurn(tCtxPreStage, snap));
         const history = selectCacheFriendlyHistory(sourceHistory, { mode: normalizeDirectHistoryMode(config.directHistoryMode) });
 
         if (adapter && effectiveUserText) {
@@ -7544,6 +7750,15 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
         }
 
         const tCtx1 = adapter ? adapter.getTurnContext() : { stagedUserChatId: '' };
+        const selectedOocEntries = activeOocStore
+            ? activeOocStore.getSelectedEntriesForTurn({
+                charIndex,
+                chatIndex,
+                charObj: tCtx1.charObj || null,
+                chatObj: tCtx1.chatObj || null,
+                snap,
+            })
+            : [];
         let msgs = buildDirectPromptMessages({
             preset,
             snap,
@@ -7555,6 +7770,7 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
             enabledModuleLoreUids: (config.enabledModuleLoreEntries && config.enabledModuleLoreEntries[loreKey]) || [],
             pinnedLoreUids: (config.pinnedLoreEntries && config.pinnedLoreEntries[loreKey]) || [],
             modelName: profile.model || '',
+            selectedOocEntries,
         });
 
         msgs = await finalizeDirectRequestMessages({
@@ -7742,8 +7958,17 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
             }
         }
         const tCtxPrior = adapter ? adapter.getTurnContext() : null;
-        const sourcePrior = selectSourceHistoryForTurn(tCtxPrior, snap, msgIndex);
+        const sourcePrior = filterOocTurnsFromHistory(selectSourceHistoryForTurn(tCtxPrior, snap, msgIndex));
         const prior = selectCacheFriendlyHistory(sourcePrior, { mode: normalizeDirectHistoryMode(config.directHistoryMode) });
+        const selectedOocEntries = activeOocStore
+            ? activeOocStore.getSelectedEntriesForTurn({
+                charIndex,
+                chatIndex,
+                charObj: (tCtxPrior && tCtxPrior.charObj) || null,
+                chatObj: (tCtxPrior && tCtxPrior.chatObj) || null,
+                snap,
+            })
+            : [];
         let msgs = buildDirectPromptMessages({
             preset,
             snap,
@@ -7754,6 +7979,7 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
             enabledModuleLoreUids: (config.enabledModuleLoreEntries && config.enabledModuleLoreEntries[loreKey]) || [],
             pinnedLoreUids: (config.pinnedLoreEntries && config.pinnedLoreEntries[loreKey]) || [],
             modelName: profile.model || '',
+            selectedOocEntries,
         });
         let finalReply = '';
         try {
@@ -7865,6 +8091,149 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
         return finalReply;
     } finally {
         if (modAdapter) modAdapter.endTurn();
+        if (adapter) adapter.endTurn();
+        state.directGenerating = false;
+    }
+}
+
+async function runDirectOocTurn({
+    charIndex,
+    chatIndex,
+    question,
+    personaMode = '1',
+    source = 'drawer',
+    snapView = state.snapshot,
+    run = null,
+} = {}) {
+    const profile = getActiveProfile();
+    if (!profile) {
+        throw new Error('OOC 질문을 실행하려면 [모델/번역] 탭에서 활성 모델 프로필을 먼저 설정해야 합니다.');
+    }
+    const cleanQuestion = String(question ?? '').trim();
+    if (!cleanQuestion) {
+        throw new Error('OOC 질문 내용을 입력해 주세요.');
+    }
+    const snap = snapView || state.snapshot;
+    const preset = resolveDirectPreset(config.directPresetId) || loadBundledLeavePreset();
+    const loreKey = getLoreCharKeyFromSnap(snap);
+    const personaCode = String(personaMode) === '2' ? '2' : '1';
+    const adapter = activePluginAdapter && (activePluginAdapter.hasEnabledPlugins() || (activeHostRpc && activeHostRpc.isConnected()))
+        ? activePluginAdapter
+        : null;
+
+    state.directGenerating = true;
+    try {
+        let tCtx0 = null;
+        if (adapter) {
+            await adapter.prepareTurn(charIndex, chatIndex, snap);
+            tCtx0 = adapter.getTurnContext();
+            if (tCtx0 && tCtx0.chatObj && typeof tCtx0.chatObj === 'object') {
+                const clonedChatObj = JSON.parse(JSON.stringify(tCtx0.chatObj));
+                clonedChatObj.useLocallySetGlobalVariables = true;
+                clonedChatObj.GLGlobalVariables = {
+                    ...(clonedChatObj.GLGlobalVariables || {}),
+                    ...(snap && snap.useLocallySetGlobalVariables && snap.localToggleValues ? snap.localToggleValues : {}),
+                    toggle_ooc_mode: personaCode,
+                };
+                if (typeof adapter.setTurnObjects === 'function') {
+                    adapter.setTurnObjects({ chatObj: clonedChatObj });
+                }
+                tCtx0 = adapter.getTurnContext();
+            }
+        }
+
+        const sourceHistory = filterOocTurnsFromHistory(selectSourceHistoryForTurn(tCtx0, snap));
+        const history = selectCacheFriendlyHistory(sourceHistory, { mode: normalizeDirectHistoryMode(config.directHistoryMode) });
+        const roomMeta = activeOocStore
+            ? activeOocStore.resolveRoomMeta({
+                charIndex,
+                chatIndex,
+                charObj: (tCtx0 && tCtx0.charObj) || null,
+                chatObj: (tCtx0 && tCtx0.chatObj) || null,
+                snap,
+            })
+            : null;
+        const oocThreadEntries = (activeOocStore && roomMeta)
+            ? activeOocStore.getRoomEntries(roomMeta.key)
+            : [];
+
+        const effectiveRemoteToggles = {
+            ...(config.remoteToggleValues || {}),
+            toggle_ooc_mode: personaCode,
+        };
+        const oocSnap = snap ? {
+            ...snap,
+            globalToggleValues: { ...(snap.globalToggleValues || {}), toggle_ooc_mode: personaCode },
+            localToggleValues: { ...(snap.localToggleValues || {}), toggle_ooc_mode: personaCode },
+        } : snap;
+
+        let msgs = buildDirectPromptMessages({
+            preset,
+            snap: oocSnap,
+            historyMessages: history,
+            userText: cleanQuestion,
+            stagedUserChatId: '',
+            remoteToggleValues: effectiveRemoteToggles,
+            disabledLoreUids: (config.disabledLoreEntries && config.disabledLoreEntries[loreKey]) || [],
+            enabledModuleLoreUids: (config.enabledModuleLoreEntries && config.enabledModuleLoreEntries[loreKey]) || [],
+            pinnedLoreUids: (config.pinnedLoreEntries && config.pinnedLoreEntries[loreKey]) || [],
+            modelName: profile.model || '',
+            oocThreadEntries,
+        });
+
+        msgs = await finalizeDirectRequestMessages({
+            msgs,
+            modAdapter: null,
+            adapter,
+            stagedUserChatId: '',
+            userText: cleanQuestion,
+        });
+
+        const finalMsgs = applyPromptOverride(msgs, profile);
+        const charName = String((snap && (snap.charName || (snap.charContext && snap.charContext.name))) || '');
+        const narrativeScopeKey = `${charIndex}:${chatIndex}:ooc`;
+        console.log(`[DirectOOC] char#${charIndex} chat#${chatIndex} persona=${personaCode} via ${profile.name} (${profile.model}) hist=${history.length}/${sourceHistory.length}${adapter ? ' +plugins(ro)' : ''}`);
+        throwIfDirectRunCancelled(run);
+
+        const result = await callLLMNonStream(profile, finalMsgs, {
+            source: 'direct_ooc',
+            streamProgress: true,
+            remotePrompt: false,
+            presetId: preset ? String(preset.id || config.directPresetId || '') : '',
+            presetName: preset ? String(preset.name || '') : '',
+            narrativeScopeKey,
+            charName,
+            presetTemperature: preset && preset.temperature,
+            presetMaxTokens: preset && preset.maxResponse,
+            interceptBody: adapter ? (b, t) => adapter.runBodyIntercepters(b, t) : undefined,
+            signal: run ? run.ctrl.signal : null,
+        });
+        throwIfDirectRunCancelled(run);
+
+        const answerText = extractOocInnerText(result && result.text);
+        if (!answerText) {
+            throw new Error('OOC 응답 본문이 비어 있습니다.');
+        }
+        if (!activeOocStore || !roomMeta) {
+            return { roomKey: '', entry: { id: '', title: buildOocAutoTitle(cleanQuestion, answerText), question: cleanQuestion, answer: answerText, personaMode: personaCode, includeInContext: false, source, createdAt: Date.now(), updatedAt: Date.now() }, entries: [], activeCount: 0 };
+        }
+        const saved = activeOocStore.addEntry(roomMeta, {
+            title: buildOocAutoTitle(cleanQuestion, answerText),
+            question: cleanQuestion,
+            answer: answerText,
+            personaMode: personaCode,
+            includeInContext: false,
+            source,
+        });
+        state.lastOocEvent = {
+            id: crypto.randomUUID(),
+            roomKey: saved.roomKey,
+            entryId: saved.entry.id,
+            source,
+            at: Date.now(),
+        };
+        return saved;
+    } finally {
         if (adapter) adapter.endTurn();
         state.directGenerating = false;
     }
@@ -9049,6 +9418,98 @@ function renderWebApp() {
     background:var(--surface); border:1px dashed var(--border);
   }
 
+  /* ===== Per-Chatroom OOC Drawer Modal ===== */
+  .ooc-hdr-btn { position:relative; }
+  .ooc-hdr-badge {
+    position:absolute; top:-4px; right:-4px; min-width:16px; height:16px; padding:0 4px;
+    border-radius:999px; background:#2f684e; color:#e6f7ee; border:1px solid rgba(159,212,185,0.55);
+    font-size:10px; font-weight:800; line-height:14px; text-align:center; pointer-events:none;
+  }
+  .ooc-hdr-badge.is-legacy { background:rgba(217,119,6,0.92); color:#fff7ed; border-color:rgba(253,230,138,0.6); }
+  .ooc-hdr-badge.is-muted { background:var(--surface2); color:var(--sub); border-color:var(--border); }
+  #oocDrawerModal {
+    position:fixed; inset:0; z-index:171; background:rgba(0,0,0,0.68);
+    -webkit-backdrop-filter:blur(6px); backdrop-filter:blur(6px);
+    display:flex; align-items:center; justify-content:center; padding:12px;
+  }
+  #oocDrawerModal .ooc-drawer-dialog {
+    width:min(780px, 96vw); max-height:min(90dvh, 840px);
+    background:var(--elev); color:var(--text);
+    border:1px solid var(--border); border-radius:18px; box-shadow:var(--shadow);
+    display:flex; flex-direction:column; overflow:hidden;
+  }
+  #oocDrawerModal .ooc-drawer-head {
+    display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;
+    padding:12px 16px; border-bottom:1px solid var(--border); background:var(--surface); flex-shrink:0;
+  }
+  #oocDrawerModal .ooc-drawer-title-wrap { min-width:0; display:flex; flex-direction:column; gap:2px; }
+  #oocDrawerModal .ooc-drawer-title { font-size:15px; font-weight:800; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  #oocDrawerModal .ooc-drawer-sub { font-size:12px; color:var(--sub); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:420px; }
+  #oocDrawerModal .ooc-drawer-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  #oocDrawerModal .ooc-drawer-body {
+    flex:1; min-height:0; overflow-y:auto; padding:12px 16px;
+    display:flex; flex-direction:column; gap:10px;
+  }
+  #oocDrawerModal .ooc-legacy-banner {
+    padding:10px 12px; border-radius:12px;
+    background:rgba(217,119,6,0.1); border:1px solid rgba(217,119,6,0.34);
+    display:flex; flex-direction:column; gap:8px; font-size:12.5px; line-height:1.5;
+  }
+  #oocDrawerModal .ooc-legacy-btns { display:flex; gap:6px; flex-wrap:wrap; }
+  #oocDrawerModal .ooc-editor-box {
+    padding:12px; border-radius:12px; background:var(--surface); border:1px solid var(--border);
+    display:flex; flex-direction:column; gap:8px;
+  }
+  #oocDrawerModal .ooc-entry-card {
+    padding:12px 14px; border-radius:14px; background:var(--bg);
+    border:1px solid var(--border); display:flex; flex-direction:column; gap:8px;
+    transition:border-color 0.15s ease, background 0.15s ease;
+  }
+  #oocDrawerModal .ooc-entry-card.is-active {
+    border-color:rgba(108,196,147,0.65);
+    background:color-mix(in srgb, rgba(47,104,78,0.16) 45%, var(--bg));
+  }
+  #oocDrawerModal .ooc-entry-top {
+    display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;
+  }
+  #oocDrawerModal .ooc-entry-toggle {
+    display:inline-flex; align-items:center; gap:6px; cursor:pointer;
+    font-size:12px; font-weight:700; padding:3px 9px; border-radius:999px;
+    background:var(--surface); border:1px solid var(--border); user-select:none;
+  }
+  #oocDrawerModal .ooc-entry-card.is-active .ooc-entry-toggle {
+    background:rgba(47,104,78,0.28); border-color:rgba(108,196,147,0.55); color:#8de2b3;
+  }
+  #oocDrawerModal .ooc-entry-title { font-size:13.5px; font-weight:700; flex:1; min-width:140px; }
+  #oocDrawerModal .ooc-entry-meta { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+  #oocDrawerModal .ooc-entry-q {
+    font-size:12.5px; color:var(--sub); padding:6px 10px; border-radius:9px;
+    background:var(--surface); border-left:3px solid var(--accent);
+    white-space:pre-wrap; word-break:break-word;
+  }
+  #oocDrawerModal .ooc-entry-a {
+    font-size:13.5px; line-height:1.68; white-space:pre-wrap; word-break:break-word;
+  }
+  #oocDrawerModal .ooc-drawer-foot {
+    padding:10px 14px; border-top:1px solid var(--border); background:var(--surface);
+    display:flex; flex-direction:column; gap:8px; flex-shrink:0;
+  }
+  #oocDrawerModal .ooc-ask-bar {
+    display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap;
+  }
+  #oocDrawerModal .ooc-ask-row {
+    display:flex; gap:8px; align-items:flex-end;
+  }
+  #oocDrawerModal .ooc-ask-row textarea {
+    flex:1; min-width:0; min-height:42px; max-height:130px; resize:vertical;
+    padding:9px 11px; border-radius:12px; border:1px solid var(--border);
+    background:var(--bg); color:var(--text); font-family:inherit; font-size:14px; line-height:1.45;
+  }
+  #oocDrawerModal .ooc-empty {
+    padding:24px 12px; text-align:center; color:var(--sub); font-size:13px; line-height:1.65;
+    border:1px dashed var(--border); border-radius:14px; background:var(--surface);
+  }
+
   /* ===== Plugin Floating Control Popup (Menu-triggered) ===== */
   #pluginFloatingModal {
     position:fixed; inset:0; z-index:169; background:rgba(0,0,0,0.64);
@@ -9768,6 +10229,7 @@ function renderWebApp() {
 <div id="pluginFloatingModal" style="display:none;" role="dialog" aria-modal="true" aria-label="플러그인 플로팅 컨트롤"></div>
 <div id="chatPinnedPluginCtrl" class="rs-chat-pinned-float" style="display:none;" aria-label="플러그인 플로팅 컨트롤"></div>
 <div id="sceneCtrlModal" style="display:none;" role="dialog" aria-modal="true" aria-label="장면·삽화 제어함"></div>
+<div id="oocDrawerModal" style="display:none;" role="dialog" aria-modal="true" aria-label="OOC 보관함"></div>
 <div id="thumbPickerModal" style="display:none;" role="dialog" aria-modal="true" aria-label="봇 썸네일 변경"></div>
 <div id="scrollImgPreview" class="scroll-img-preview" style="display:none;"></div>
 <div id="chatImgLightbox" class="chat-img-lightbox" style="display:none;" role="dialog" aria-modal="true" aria-label="이미지 확대 보기"></div>
@@ -9797,6 +10259,7 @@ function renderWebApp() {
       </div>
     </div>
     <div class="h-right">
+      <button class="pill icon-pill ooc-hdr-btn" id="oocDrawerQuickBtn" title="채팅방 OOC 보관함 · 선택 컨텍스트 반영" aria-label="OOC 보관함">🍃<span class="ooc-hdr-badge" id="oocHdrBadge" style="display:none;"></span></button>
       <button class="pill icon-pill" id="sceneCtrlQuickBtn" title="장면·삽화 제어함" aria-label="장면·삽화 제어함">🎨</button>
       <button class="pill icon-pill" id="reqLogQuickBtn" title="리퀘스트 로그 보기" aria-label="리퀘스트 로그">📜</button>
       <button class="pill icon-pill" id="assetCycleBtn" title="에셋 표시 / 가리기 / 감추기" aria-label="에셋 표시 모드">🖼️</button>
@@ -12743,6 +13206,19 @@ function renderWebApp() {
       }
     }
     syncComposerBusy(Boolean(isBusy || localRequestPending));
+
+    try { if (typeof updateOocHeaderBadge === 'function') updateOocHeaderBadge(st.oocSummary || null); } catch (_) {}
+    if (st.lastOocEvent && st.lastOocEvent.id && st.lastOocEvent.id !== lastHandledOocEventId) {
+      lastHandledOocEventId = st.lastOocEvent.id;
+      const isFreshOoc = Boolean(st.lastOocEvent.at && (Date.now() - Number(st.lastOocEvent.at) < 120000));
+      if (isFreshOoc) {
+        if (typeof oocDrawerState !== 'undefined' && oocDrawerState.open && typeof refreshOocDrawerData === 'function') {
+          refreshOocDrawerData();
+        } else if (st.lastOocEvent.source === 'main_ooc') {
+          toast('🍃 OOC 응답이 채팅방 OOC 보관함에 저장되었습니다.');
+        }
+      }
+    }
 
     try { renderChatPersistenceUI(st); }
     catch (err) { console.error('[RisuStand UI] chat persistence render failed:', err); }
@@ -16349,12 +16825,17 @@ function renderWebApp() {
         const tr = await api('/api/translate', { method: 'POST', body: JSON.stringify({ text, direction: 'to_en' }) });
         if (tr.translated) text = tr.translated;
       }
-      await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ charIndex: snap.charIndex, chatIndex: snap.chatIndex, text }) });
+      return await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ charIndex: snap.charIndex, chatIndex: snap.chatIndex, text }) });
     })();
     inflightReplyRequest = run;
     try {
-      await run;
-      toast(isContinue ? '직전 상황 이어서 묘사 요청됨' : '전송됨');
+      const sendRes = await run;
+      if (sendRes && sendRes.redirectedToOoc) {
+        pendingReplyTarget = null;
+        toast('🍃 OOC 모드 활성 중: OOC 보관함에 질문 전송됨');
+      } else {
+        toast(isContinue ? '직전 상황 이어서 묘사 요청됨' : '전송됨');
+      }
       setTimeout(pollState, 350);
       setTimeout(pollState, 1200);
     } catch (e) {
@@ -16575,6 +17056,7 @@ function renderWebApp() {
     // 4) Shortcuts
     html += '<div class="card"><h3><span>⚡ 바로가기</span></h3><div class="home-shortcuts">' +
       '<button type="button" class="pill" data-home-action="logs">📜 리퀘스트 로그</button>' +
+      '<button type="button" class="pill" data-home-action="ooc">🍃 OOC 보관함</button>' +
       '<button type="button" class="pill" data-home-action="scene">🎨 장면 제어</button>' +
       '<button type="button" class="pill" data-home-action="display">Aa 화면 설정</button>' +
     '</div></div>';
@@ -16605,6 +17087,7 @@ function renderWebApp() {
       if (actEl) {
         const act = actEl.getAttribute('data-home-action');
         if (act === 'logs' && typeof openRequestLogModal === 'function') openRequestLogModal();
+        else if (act === 'ooc' && typeof openOocDrawerModal === 'function') openOocDrawerModal();
         else if (act === 'scene' && typeof openSceneCtrlModal === 'function') openSceneCtrlModal();
         else if (act === 'display') { e.stopPropagation(); setReadBar(true); }
       }
@@ -22091,6 +22574,530 @@ function renderWebApp() {
     });
   }
 
+  let lastHandledOocEventId = '';
+  const oocDrawerState = {
+    open: false,
+    loading: false,
+    asking: false,
+    roomKey: '',
+    charIndex: -1,
+    chatIndex: 0,
+    charName: '',
+    chatName: '',
+    entries: [],
+    activeCount: 0,
+    legacyTurns: [],
+    editId: null,
+    showAddForm: false,
+    personaMode: '1',
+    draftQuestion: '',
+  };
+
+  function updateOocHeaderBadge(summary) {
+    const btn = document.getElementById('oocDrawerQuickBtn');
+    const badge = document.getElementById('oocHdrBadge');
+    if (!btn || !badge) return;
+    const s = summary || {};
+    const active = Number(s.activeCount || 0);
+    const total = Number(s.totalCount || 0);
+    const legacy = Number(s.legacyCount || 0);
+    btn.classList.toggle('active', active > 0);
+    if (active > 0) {
+      badge.textContent = String(active);
+      badge.className = 'ooc-hdr-badge';
+      badge.style.display = 'inline-block';
+      btn.title = '채팅방 OOC 보관함 (' + active + '개 컨텍스트 반영 중 / 총 ' + total + '개)';
+    } else if (legacy > 0) {
+      badge.textContent = String(legacy);
+      badge.className = 'ooc-hdr-badge is-legacy';
+      badge.style.display = 'inline-block';
+      btn.title = '채팅방 OOC 보관함 (기존 채팅 OOC ' + legacy + '건 이관 가능)';
+    } else if (total > 0) {
+      badge.textContent = String(total);
+      badge.className = 'ooc-hdr-badge is-muted';
+      badge.style.display = 'inline-block';
+      btn.title = '채팅방 OOC 보관함 (총 ' + total + '개 저장됨 · 반영 OFF)';
+    } else {
+      badge.textContent = '';
+      badge.style.display = 'none';
+      btn.title = '채팅방 OOC 보관함 · 선택 컨텍스트 반영';
+    }
+  }
+
+  function formatOocBodyHtml(text) {
+    return esc(String(text || '')).replace(/\\*\\*([^*\\r\\n]+)\\*\\*/g, '<strong>$1</strong>');
+  }
+
+  function closeOocDrawerModal() {
+    oocDrawerState.open = false;
+    oocDrawerState.editId = null;
+    oocDrawerState.showAddForm = false;
+    const modal = document.getElementById('oocDrawerModal');
+    if (modal) {
+      modal.style.display = 'none';
+      modal.innerHTML = '';
+    }
+  }
+
+  async function refreshOocDrawerData({ scrollBottom = false } = {}) {
+    const snap = lastState && lastState.snapshot;
+    const ci = (snap && Number(snap.charIndex) >= 0) ? Number(snap.charIndex) : oocDrawerState.charIndex;
+    const chi = (snap && Number(snap.charIndex) >= 0) ? Number(snap.chatIndex || 0) : oocDrawerState.chatIndex;
+    if (ci < 0) {
+      oocDrawerState.loading = false;
+      renderOocDrawerModal();
+      return;
+    }
+    oocDrawerState.loading = true;
+    renderOocDrawerModal();
+    try {
+      const res = await api('/api/ooc/entries?charIndex=' + encodeURIComponent(ci) + '&chatIndex=' + encodeURIComponent(chi));
+      oocDrawerState.roomKey = res.roomKey || '';
+      oocDrawerState.charIndex = Number(res.charIndex ?? ci);
+      oocDrawerState.chatIndex = Number(res.chatIndex ?? chi);
+      oocDrawerState.charName = res.charName || (snap && snap.charName) || '';
+      oocDrawerState.chatName = res.chatName || (snap && snap.chatName) || '';
+      oocDrawerState.entries = Array.isArray(res.entries) ? res.entries : [];
+      oocDrawerState.activeCount = Number(res.activeCount || 0);
+      oocDrawerState.legacyTurns = Array.isArray(res.legacyTurns) ? res.legacyTurns : [];
+      updateOocHeaderBadge({
+        roomKey: oocDrawerState.roomKey,
+        totalCount: oocDrawerState.entries.length,
+        activeCount: oocDrawerState.activeCount,
+        legacyCount: oocDrawerState.legacyTurns.length,
+      });
+    } catch (err) {
+      toast('OOC 보관함 조회 실패: ' + (err && err.message ? err.message : String(err)));
+    } finally {
+      oocDrawerState.loading = false;
+      renderOocDrawerModal();
+      if (scrollBottom) {
+        const bodyEl = document.querySelector('#oocDrawerModal .ooc-drawer-body');
+        if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+      }
+    }
+  }
+
+  async function openOocDrawerModal() {
+    const snap = lastState && lastState.snapshot;
+    if (!snap || Number(snap.charIndex) < 0) {
+      toast('먼저 채팅방을 열어 주세요.');
+      return;
+    }
+    oocDrawerState.open = true;
+    oocDrawerState.editId = null;
+    oocDrawerState.showAddForm = false;
+    await refreshOocDrawerData();
+  }
+
+  function renderOocDrawerModal() {
+    if (!oocDrawerState.open) return;
+    const modal = document.getElementById('oocDrawerModal');
+    if (!modal) return;
+    const entries = Array.isArray(oocDrawerState.entries) ? oocDrawerState.entries : [];
+    const legacy = Array.isArray(oocDrawerState.legacyTurns) ? oocDrawerState.legacyTurns : [];
+    const editTarget = oocDrawerState.editId ? entries.find((e) => e && e.id === oocDrawerState.editId) : null;
+    const showEditor = Boolean(oocDrawerState.showAddForm || editTarget);
+
+    const legacyHtml = legacy.length
+      ? '<div class="ooc-legacy-banner">' +
+          '<div><b>🧹 기존 채팅 OOC ' + legacy.length + '건 발견</b> — 서사 요청에서는 이미 자동 제외되지만, 보관함으로 복사하거나 채팅방에서 정리해 분리할 수 있습니다.</div>' +
+          '<div class="ooc-legacy-btns">' +
+            '<button type="button" class="pill" data-ooc-migrate="copy">📥 보관함으로 복사</button>' +
+            '<button type="button" class="pill" data-ooc-migrate="move">🧹 보관함으로 이동 (채팅에서 삭제)</button>' +
+          '</div>' +
+        '</div>'
+      : '';
+
+    let editorHtml = '';
+    if (showEditor) {
+      const edTitle = editTarget ? String(editTarget.title || '') : '';
+      const edQ = editTarget ? String(editTarget.question || '') : '';
+      const edA = editTarget ? String(editTarget.answer || '') : '';
+      const edInc = editTarget ? Boolean(editTarget.includeInContext) : true;
+      editorHtml =
+        '<div class="ooc-editor-box">' +
+          '<div style="font-size:13px; font-weight:800;">' + (editTarget ? '✏️ OOC 항목 편집' : '📝 새 OOC 디렉팅 메모 추가') + '</div>' +
+          '<input class="f-inp" id="oocEditTitle" placeholder="제목 (비워 두면 자동 생성)" value="' + esc(edTitle) + '" />' +
+          '<input class="f-inp" id="oocEditQuestion" placeholder="질문 / 요약 메모 (선택)" value="' + esc(edQ) + '" />' +
+          '<textarea class="f-inp" id="oocEditAnswer" rows="4" placeholder="컨텍스트에 반영할 설정·디렉팅 내용을 입력하세요...">' + esc(edA) + '</textarea>' +
+          '<label style="display:flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer;">' +
+            '<input type="checkbox" id="oocEditInclude"' + (edInc ? ' checked' : '') + ' />' +
+            '<span>컨텍스트 반영 ON</span>' +
+          '</label>' +
+          '<div class="btn-row" style="margin-top:2px;">' +
+            '<button type="button" class="btn" data-ooc-save-edit="1">💾 저장</button>' +
+            '<button type="button" class="btn sec" data-ooc-cancel-edit="1">취소</button>' +
+          '</div>' +
+        '</div>';
+    }
+
+    const sourceLabel = (src) => {
+      if (src === 'migrated') return '이관';
+      if (src === 'manual') return '메모';
+      if (src === 'main_ooc') return '메인 OOC';
+      return 'OOC';
+    };
+
+    const cardsHtml = entries.length
+      ? entries.map((e, idx) => {
+          const activeCls = e.includeInContext ? ' is-active' : '';
+          const ts = e.updatedAt ? new Date(e.updatedAt).toLocaleString('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+          const qHtml = e.question
+            ? '<div class="ooc-entry-q"><b>Q.</b> ' + esc(e.question) + '</div>'
+            : '';
+          return '<div class="ooc-entry-card' + activeCls + '">' +
+            '<div class="ooc-entry-top">' +
+              '<label class="ooc-entry-toggle">' +
+                '<input type="checkbox" data-ooc-toggle="' + esc(e.id) + '"' + (e.includeInContext ? ' checked' : '') + ' />' +
+                '<span>' + (e.includeInContext ? '반영 ON' : '반영 OFF') + '</span>' +
+              '</label>' +
+              '<div class="ooc-entry-title">#' + (idx + 1) + ' ' + esc(e.title || 'OOC 메모') + '</div>' +
+              '<div class="ooc-entry-meta">' +
+                '<span class="badge">' + esc(sourceLabel(e.source)) + '</span>' +
+                (ts ? '<span style="font-size:11px; color:var(--sub);">' + esc(ts) + '</span>' : '') +
+                '<button type="button" class="pill" data-ooc-edit="' + esc(e.id) + '" title="편집">✏️</button>' +
+                '<button type="button" class="pill" data-ooc-del="' + esc(e.id) + '" title="삭제">🗑️</button>' +
+              '</div>' +
+            '</div>' +
+            qHtml +
+            '<div class="ooc-entry-a">' + formatOocBodyHtml(e.answer || '') + '</div>' +
+          '</div>';
+        }).join('')
+      : '<div class="ooc-empty">' +
+          (oocDrawerState.loading
+            ? 'OOC 보관함을 불러오는 중...'
+            : '이 채팅방에 저장된 OOC 기록이 아직 없습니다.<br/>아래 입력창으로 <b>본 채팅이나 ARAYA 기억을 오염시키지 않고</b> 설정·전개를 물어보거나, <b>+ 직접 메모</b>로 디렉팅을 고정해 두세요.') +
+        '</div>';
+
+    const roomLabel = (oocDrawerState.charName ? displayBotName(oocDrawerState.charName) : '현재 채팅방') +
+      (oocDrawerState.chatName ? ' · ' + oocDrawerState.chatName : '');
+
+    modal.innerHTML =
+      '<div class="ooc-drawer-dialog">' +
+        '<div class="ooc-drawer-head">' +
+          '<div class="ooc-drawer-title-wrap">' +
+            '<div class="ooc-drawer-title">' +
+              '<span>🍃 OOC 보관함</span>' +
+              '<span class="badge">' + oocDrawerState.activeCount + ' 반영 / ' + entries.length + ' 저장</span>' +
+            '</div>' +
+            '<div class="ooc-drawer-sub">' + esc(roomLabel) + '</div>' +
+          '</div>' +
+          '<div class="ooc-drawer-actions">' +
+            (entries.length
+              ? '<button type="button" class="pill" data-ooc-toggle-all="1">전체 ON</button>' +
+                '<button type="button" class="pill" data-ooc-toggle-all="0">전체 OFF</button>'
+              : '') +
+            '<button type="button" class="pill" data-ooc-add-note="1">+ 직접 메모</button>' +
+            '<button type="button" class="pill" data-ooc-close="1">✕ 닫기</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="ooc-drawer-body">' +
+          legacyHtml +
+          editorHtml +
+          cardsHtml +
+        '</div>' +
+        '<div class="ooc-drawer-foot">' +
+          '<div class="ooc-ask-bar">' +
+            '<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">' +
+              '<select class="f-inp" id="oocPersonaSel" style="width:auto; min-height:30px; padding:3px 8px; font-size:12px;">' +
+                '<option value="1"' + (oocDrawerState.personaMode === '1' ? ' selected' : '') + '>🍃 방랑 사서 리브</option>' +
+                '<option value="2"' + (oocDrawerState.personaMode === '2' ? ' selected' : '') + '>💬 담백한 어시스턴트</option>' +
+              '</select>' +
+              '<button type="button" class="pill" data-ooc-prefix="@기억 ">@기억 조회</button>' +
+            '</div>' +
+            '<span style="font-size:11px; color:var(--sub);">서사 기록·장기기억과 분리되어 저장됩니다</span>' +
+          '</div>' +
+          '<div class="ooc-ask-row">' +
+            '<textarea id="oocAskInput" rows="2" placeholder="OOC로 질문하거나 설정을 상의하세요 (Enter 전송 · Shift+Enter 줄바꿈)">' + esc(oocDrawerState.draftQuestion || '') + '</textarea>' +
+            '<button type="button" class="btn" id="oocAskSendBtn" style="min-height:42px; flex-shrink:0;">' + (oocDrawerState.asking ? '⏹️ 중단' : '🍃 질문') + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    modal.style.display = 'flex';
+  }
+
+  async function submitOocAsk() {
+    if (oocDrawerState.asking) {
+      await cancelReplyRequest();
+      return;
+    }
+    const inp = document.getElementById('oocAskInput');
+    const q = inp ? inp.value.trim() : '';
+    if (!q) {
+      toast('질문 내용을 입력해 주세요.');
+      return;
+    }
+    const sel = document.getElementById('oocPersonaSel');
+    if (sel) oocDrawerState.personaMode = sel.value === '2' ? '2' : '1';
+    oocDrawerState.draftQuestion = q;
+    oocDrawerState.asking = true;
+    const btn = document.getElementById('oocAskSendBtn');
+    if (btn) btn.textContent = '⏹️ 중단';
+    try {
+      const res = await api('/api/ooc/ask', {
+        method: 'POST',
+        body: JSON.stringify({
+          charIndex: oocDrawerState.charIndex,
+          chatIndex: oocDrawerState.chatIndex,
+          question: q,
+          personaMode: oocDrawerState.personaMode,
+        }),
+      });
+      if (res && res.cancelled) {
+        toast('OOC 질문이 취소되었습니다.');
+        return;
+      }
+      oocDrawerState.draftQuestion = '';
+      oocDrawerState.entries = Array.isArray(res.entries) ? res.entries : oocDrawerState.entries;
+      oocDrawerState.activeCount = Number(res.activeCount || 0);
+      toast('🍃 OOC 응답이 보관함에 저장되었습니다.');
+    } catch (err) {
+      toast('OOC 질문 실패: ' + (err && err.message ? err.message : String(err)));
+    } finally {
+      oocDrawerState.asking = false;
+      renderOocDrawerModal();
+      const bodyEl = document.querySelector('#oocDrawerModal .ooc-drawer-body');
+      if (bodyEl && !oocDrawerState.draftQuestion) bodyEl.scrollTop = bodyEl.scrollHeight;
+      updateOocHeaderBadge({
+        roomKey: oocDrawerState.roomKey,
+        totalCount: oocDrawerState.entries.length,
+        activeCount: oocDrawerState.activeCount,
+        legacyCount: oocDrawerState.legacyTurns.length,
+      });
+    }
+  }
+
+  const oocQuickBtnEl = document.getElementById('oocDrawerQuickBtn');
+  if (oocQuickBtnEl) oocQuickBtnEl.onclick = openOocDrawerModal;
+  const oocModalEl = document.getElementById('oocDrawerModal');
+  if (oocModalEl) {
+    oocModalEl.addEventListener('change', async (e) => {
+      if (e.target && e.target.id === 'oocPersonaSel') {
+        oocDrawerState.personaMode = e.target.value === '2' ? '2' : '1';
+        return;
+      }
+      const tog = e.target && e.target.closest && e.target.closest('[data-ooc-toggle]');
+      if (tog) {
+        const id = tog.getAttribute('data-ooc-toggle');
+        const nextVal = Boolean(tog.checked);
+        try {
+          const res = await api('/api/ooc/entry/toggle', {
+            method: 'POST',
+            body: JSON.stringify({
+              charIndex: oocDrawerState.charIndex,
+              chatIndex: oocDrawerState.chatIndex,
+              roomKey: oocDrawerState.roomKey,
+              id,
+              includeInContext: nextVal,
+            }),
+          });
+          oocDrawerState.entries = Array.isArray(res.entries) ? res.entries : oocDrawerState.entries;
+          oocDrawerState.activeCount = Number(res.activeCount || 0);
+          renderOocDrawerModal();
+          updateOocHeaderBadge({
+            roomKey: oocDrawerState.roomKey,
+            totalCount: oocDrawerState.entries.length,
+            activeCount: oocDrawerState.activeCount,
+            legacyCount: oocDrawerState.legacyTurns.length,
+          });
+        } catch (err) {
+          toast('반영 토글 실패: ' + err.message);
+          renderOocDrawerModal();
+        }
+      }
+    });
+
+    oocModalEl.addEventListener('input', (e) => {
+      if (e.target && e.target.id === 'oocAskInput') {
+        oocDrawerState.draftQuestion = e.target.value;
+      }
+    });
+
+    oocModalEl.addEventListener('keydown', (e) => {
+      if (e.target && e.target.id === 'oocAskInput' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        submitOocAsk();
+      }
+    });
+
+    oocModalEl.addEventListener('click', async (e) => {
+      if (e.target === oocModalEl || e.target.closest('[data-ooc-close]')) {
+        closeOocDrawerModal();
+        return;
+      }
+      if (e.target.closest('#oocAskSendBtn')) {
+        await submitOocAsk();
+        return;
+      }
+      const prefixBtn = e.target.closest('[data-ooc-prefix]');
+      if (prefixBtn) {
+        const prefix = prefixBtn.getAttribute('data-ooc-prefix') || '@기억 ';
+        const inp = document.getElementById('oocAskInput');
+        if (inp) {
+          const cur = inp.value || '';
+          inp.value = cur.startsWith(prefix) ? cur.slice(prefix.length) : (prefix + cur);
+          oocDrawerState.draftQuestion = inp.value;
+          inp.focus();
+        }
+        return;
+      }
+      if (e.target.closest('[data-ooc-add-note]')) {
+        oocDrawerState.editId = null;
+        oocDrawerState.showAddForm = !oocDrawerState.showAddForm;
+        renderOocDrawerModal();
+        return;
+      }
+      if (e.target.closest('[data-ooc-cancel-edit]')) {
+        oocDrawerState.editId = null;
+        oocDrawerState.showAddForm = false;
+        renderOocDrawerModal();
+        return;
+      }
+      if (e.target.closest('[data-ooc-save-edit]')) {
+        const titleEl = document.getElementById('oocEditTitle');
+        const qEl = document.getElementById('oocEditQuestion');
+        const aEl = document.getElementById('oocEditAnswer');
+        const incEl = document.getElementById('oocEditInclude');
+        const answerVal = aEl ? aEl.value.trim() : '';
+        const questionVal = qEl ? qEl.value.trim() : '';
+        if (!answerVal && !questionVal) {
+          toast('내용을 입력해 주세요.');
+          return;
+        }
+        try {
+          const res = await api('/api/ooc/entry/save', {
+            method: 'POST',
+            body: JSON.stringify({
+              charIndex: oocDrawerState.charIndex,
+              chatIndex: oocDrawerState.chatIndex,
+              roomKey: oocDrawerState.roomKey,
+              id: oocDrawerState.editId || '',
+              title: titleEl ? titleEl.value.trim() : '',
+              question: questionVal,
+              answer: answerVal,
+              includeInContext: incEl ? Boolean(incEl.checked) : true,
+            }),
+          });
+          oocDrawerState.editId = null;
+          oocDrawerState.showAddForm = false;
+          oocDrawerState.entries = Array.isArray(res.entries) ? res.entries : oocDrawerState.entries;
+          oocDrawerState.activeCount = Number(res.activeCount || 0);
+          renderOocDrawerModal();
+          updateOocHeaderBadge({
+            roomKey: oocDrawerState.roomKey,
+            totalCount: oocDrawerState.entries.length,
+            activeCount: oocDrawerState.activeCount,
+            legacyCount: oocDrawerState.legacyTurns.length,
+          });
+          toast('💾 OOC 항목을 저장했습니다.');
+        } catch (err) {
+          toast('저장 실패: ' + err.message);
+        }
+        return;
+      }
+      const editBtn = e.target.closest('[data-ooc-edit]');
+      if (editBtn) {
+        const id = editBtn.getAttribute('data-ooc-edit');
+        oocDrawerState.showAddForm = false;
+        oocDrawerState.editId = (oocDrawerState.editId === id) ? null : id;
+        renderOocDrawerModal();
+        return;
+      }
+      const delBtn = e.target.closest('[data-ooc-del]');
+      if (delBtn) {
+        const id = delBtn.getAttribute('data-ooc-del');
+        if (!confirm('이 OOC 항목을 보관함에서 삭제할까요?')) return;
+        try {
+          const res = await api('/api/ooc/entry/delete', {
+            method: 'POST',
+            body: JSON.stringify({
+              charIndex: oocDrawerState.charIndex,
+              chatIndex: oocDrawerState.chatIndex,
+              roomKey: oocDrawerState.roomKey,
+              id,
+            }),
+          });
+          oocDrawerState.entries = Array.isArray(res.entries) ? res.entries : [];
+          oocDrawerState.activeCount = Number(res.activeCount || 0);
+          if (oocDrawerState.editId === id) oocDrawerState.editId = null;
+          renderOocDrawerModal();
+          updateOocHeaderBadge({
+            roomKey: oocDrawerState.roomKey,
+            totalCount: oocDrawerState.entries.length,
+            activeCount: oocDrawerState.activeCount,
+            legacyCount: oocDrawerState.legacyTurns.length,
+          });
+        } catch (err) {
+          toast('삭제 실패: ' + err.message);
+        }
+        return;
+      }
+      const togAllBtn = e.target.closest('[data-ooc-toggle-all]');
+      if (togAllBtn) {
+        const nextAll = togAllBtn.getAttribute('data-ooc-toggle-all') === '1';
+        try {
+          const res = await api('/api/ooc/entry/toggle', {
+            method: 'POST',
+            body: JSON.stringify({
+              charIndex: oocDrawerState.charIndex,
+              chatIndex: oocDrawerState.chatIndex,
+              roomKey: oocDrawerState.roomKey,
+              all: true,
+              includeInContext: nextAll,
+            }),
+          });
+          oocDrawerState.entries = Array.isArray(res.entries) ? res.entries : [];
+          oocDrawerState.activeCount = Number(res.activeCount || 0);
+          renderOocDrawerModal();
+          updateOocHeaderBadge({
+            roomKey: oocDrawerState.roomKey,
+            totalCount: oocDrawerState.entries.length,
+            activeCount: oocDrawerState.activeCount,
+            legacyCount: oocDrawerState.legacyTurns.length,
+          });
+        } catch (err) {
+          toast('전체 토글 실패: ' + err.message);
+        }
+        return;
+      }
+      const migBtn = e.target.closest('[data-ooc-migrate]');
+      if (migBtn) {
+        const mode = migBtn.getAttribute('data-ooc-migrate') === 'move' ? 'move' : 'copy';
+        if (mode === 'move' && !confirm('기존 채팅의 OOC 질문/답변을 보관함으로 옮기고 채팅방에서는 삭제할까요?')) return;
+        try {
+          const res = await api('/api/ooc/migrate', {
+            method: 'POST',
+            body: JSON.stringify({
+              charIndex: oocDrawerState.charIndex,
+              chatIndex: oocDrawerState.chatIndex,
+              mode,
+              includeInContext: false,
+            }),
+          });
+          oocDrawerState.entries = Array.isArray(res.entries) ? res.entries : oocDrawerState.entries;
+          oocDrawerState.activeCount = Number(res.activeCount || 0);
+          oocDrawerState.legacyTurns = Array.isArray(res.legacyTurns) ? res.legacyTurns : [];
+          renderOocDrawerModal();
+          updateOocHeaderBadge({
+            roomKey: oocDrawerState.roomKey,
+            totalCount: oocDrawerState.entries.length,
+            activeCount: oocDrawerState.activeCount,
+            legacyCount: oocDrawerState.legacyTurns.length,
+          });
+          if (mode === 'move') {
+            toast('🧹 OOC ' + res.migratedCount + '건 이관 · 메시지 ' + res.removedCount + '개 정리 완료');
+            setTimeout(pollState, 250);
+          } else {
+            toast('📥 OOC ' + res.migratedCount + '건을 보관함으로 복사했습니다.');
+          }
+        } catch (err) {
+          toast('이관 실패: ' + err.message);
+        }
+      }
+    });
+  }
+
   if (token) tryLogin(token);
 </script>
 </body>
@@ -22301,7 +23308,7 @@ function restartRelay({ guardUpdate }) {
 }
 
 // ================= HTTP Server =================
-function createRelayServer({ token, limiter = createAuthRateLimiter(), configOverride = null, chatJournalPath = null, pluginStoragePath = null } = {}) {
+function createRelayServer({ token, limiter = createAuthRateLimiter(), configOverride = null, chatJournalPath = null, pluginStoragePath = null, oocStorePath = null } = {}) {
     const resolvedToken = token !== undefined ? String(token) : (TOKEN || (TOKEN = loadOrCreateToken(ROOT_DIR)));
     const requireAuth = makeRequireAuth(resolvedToken, limiter);
     const requireProxyAuth = makeRequireProxyAuth(resolvedToken, limiter);
@@ -22311,7 +23318,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
     const prevCustomPresetsCache = customPresetsCache;
     const resolvedJournalPath = chatJournalPath || CHAT_JOURNAL_PATH;
     const resolvedPluginStoragePath = pluginStoragePath || (configOverride ? '' : PLUGIN_STORAGE_PATH);
+    const resolvedOocStorePath = oocStorePath || OOC_STORE_PATH;
     const journalPersistDisabled = Boolean(configOverride && !chatJournalPath);
+    const oocStorePersistDisabled = Boolean(configOverride && !oocStorePath);
     if (configOverride) {
         config = {
             ...defaultConfig(),
@@ -22398,6 +23407,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
     const prevHostRpc = activeHostRpc;
     const prevGenerationTracker = activeGenerationTracker;
     const prevChatJournal = activeChatJournal;
+    const prevOocStore = activeOocStore;
     activeHostRpc = hostRpc;
 
     const JOURNAL_MAX_ENTRIES = 40;
@@ -22912,6 +23922,280 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
         },
     };
     activeChatJournal = chatJournalManager;
+
+    const loadOocStore = () => {
+        const empty = { version: 1, rooms: {} };
+        if (oocStorePersistDisabled || !resolvedOocStorePath || !fs.existsSync(resolvedOocStorePath)) {
+            return empty;
+        }
+        try {
+            const raw = JSON.parse(fs.readFileSync(resolvedOocStorePath, 'utf8'));
+            if (!raw || typeof raw !== 'object') return empty;
+            return {
+                version: 1,
+                rooms: (raw.rooms && typeof raw.rooms === 'object' && !Array.isArray(raw.rooms)) ? raw.rooms : {},
+            };
+        } catch (e) {
+            console.warn('[OocStore] 로드 실패, 새로 시작:', e && e.message ? e.message : e);
+            return empty;
+        }
+    };
+    const oocStore = loadOocStore();
+    const saveOocStore = () => {
+        if (oocStorePersistDisabled || !resolvedOocStorePath) return;
+        const tmp = `${resolvedOocStorePath}.rs-tmp-${crypto.randomBytes(6).toString('hex')}`;
+        try {
+            fs.writeFileSync(tmp, JSON.stringify(oocStore, null, 2), { encoding: 'utf8', mode: 0o600 });
+            fs.renameSync(tmp, resolvedOocStorePath);
+        } catch (e) {
+            try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+            console.warn('[OocStore] 저장 실패:', e && e.message ? e.message : e);
+        }
+    };
+
+    const oocStoreManager = {
+        resolveRoomMeta({ charIndex = -1, chatIndex = 0, charObj = null, chatObj = null, snap = null } = {}) {
+            const refSnap = snap || state.baseSnapshot || state.snapshot;
+            const ci = Number.isInteger(Number(charIndex)) && Number(charIndex) >= 0
+                ? Number(charIndex)
+                : (refSnap && Number.isInteger(Number(refSnap.charIndex)) ? Number(refSnap.charIndex) : -1);
+            const chi = Number.isInteger(Number(chatIndex)) && Number(chatIndex) >= 0
+                ? Number(chatIndex)
+                : (refSnap && Number.isInteger(Number(refSnap.chatIndex)) ? Number(refSnap.chatIndex) : 0);
+            const meta = resolveChatMetaForJournal({ charIndex: ci, chatIndex: chi, charObj, chatObj });
+            const snapMatch = refSnap && Number(refSnap.charIndex) === ci;
+            const snapChatMatch = snapMatch && Number(refSnap.chatIndex) === chi;
+            const chaId = String(meta.chaId || (snapMatch && refSnap.charContext && refSnap.charContext.charId) || (ci >= 0 ? `idx:${ci}` : 'default')).trim();
+            const chatId = String(meta.chatId || (snapChatMatch && refSnap.chatUuid) || `chat:${chi}`).trim();
+            const charName = String(meta.charName || (snapMatch && refSnap.charName) || '').trim();
+            const chatName = String(meta.chatName || (snapChatMatch && refSnap.chatName) || `Chat ${chi + 1}`).trim();
+            const key = makeChatJournalKey(chaId, chatId);
+            return { key, chaId, chatId, charIndex: ci, chatIndex: chi, charName, chatName };
+        },
+
+        ensureRoom(meta) {
+            const key = typeof meta === 'string' ? meta : (meta && meta.key ? meta.key : '');
+            if (!key) return null;
+            if (!oocStore.rooms[key] || typeof oocStore.rooms[key] !== 'object') {
+                oocStore.rooms[key] = {
+                    key,
+                    chaId: (meta && meta.chaId) || '',
+                    chatId: (meta && meta.chatId) || '',
+                    charName: (meta && meta.charName) || '',
+                    chatName: (meta && meta.chatName) || '',
+                    entries: [],
+                    updatedAt: Date.now(),
+                };
+            } else if (meta && typeof meta === 'object') {
+                if (meta.charName) oocStore.rooms[key].charName = meta.charName;
+                if (meta.chatName) oocStore.rooms[key].chatName = meta.chatName;
+            }
+            if (!Array.isArray(oocStore.rooms[key].entries)) oocStore.rooms[key].entries = [];
+            return oocStore.rooms[key];
+        },
+
+        getRoomEntries(key) {
+            const room = key && oocStore.rooms[key];
+            return (room && Array.isArray(room.entries)) ? room.entries.slice() : [];
+        },
+
+        getSelectedEntries(key) {
+            return this.getRoomEntries(key).filter((e) => e && e.includeInContext);
+        },
+
+        getSelectedEntriesForTurn({ charIndex, chatIndex, charObj = null, chatObj = null, snap = null } = {}) {
+            const meta = this.resolveRoomMeta({ charIndex, chatIndex, charObj, chatObj, snap });
+            return this.getSelectedEntries(meta.key);
+        },
+
+        getSummaryForSnapshot(snap = state.snapshot) {
+            if (!snap || Number(snap.charIndex) < 0) {
+                return { roomKey: '', totalCount: 0, activeCount: 0, legacyCount: 0 };
+            }
+            const meta = this.resolveRoomMeta({ charIndex: snap.charIndex, chatIndex: snap.chatIndex, snap });
+            const entries = this.getRoomEntries(meta.key);
+            const activeCount = entries.filter((e) => e && e.includeInContext).length;
+            const jEntry = chatJournal.entries[meta.key];
+            const msgSource = (jEntry && jEntry.chatObj && Array.isArray(jEntry.chatObj.message) && (!Array.isArray(snap.messages) || jEntry.chatObj.message.length >= snap.messages.length))
+                ? jEntry.chatObj.message
+                : (Array.isArray(snap.messages) ? snap.messages : []);
+            const legacyCount = extractLegacyOocTurns(msgSource).length;
+            return {
+                roomKey: meta.key,
+                totalCount: entries.length,
+                activeCount,
+                legacyCount,
+            };
+        },
+
+        addEntry(meta, { title = '', question = '', answer = '', personaMode = '1', includeInContext = false, source = 'drawer', legacyMsgIds = [] } = {}) {
+            const room = this.ensureRoom(meta);
+            if (!room) throw new Error('채팅방 키를 확인할 수 없습니다.');
+            const now = Date.now();
+            const cleanQ = String(question ?? '').trim();
+            const cleanA = String(answer ?? '').trim();
+            const cleanTitle = String(title ?? '').trim() || buildOocAutoTitle(cleanQ, cleanA);
+            const entry = {
+                id: crypto.randomUUID(),
+                title: cleanTitle,
+                question: cleanQ,
+                answer: cleanA,
+                personaMode: String(personaMode || '1'),
+                includeInContext: Boolean(includeInContext),
+                source: String(source || 'drawer'),
+                legacyMsgIds: Array.isArray(legacyMsgIds) ? legacyMsgIds.filter(Boolean).map(String) : [],
+                createdAt: now,
+                updatedAt: now,
+            };
+            room.entries.push(entry);
+            room.updatedAt = now;
+            saveOocStore();
+            return {
+                roomKey: room.key,
+                entry,
+                entries: room.entries.slice(),
+                activeCount: room.entries.filter((e) => e && e.includeInContext).length,
+            };
+        },
+
+        updateEntry(key, id, patch = {}) {
+            const room = key && oocStore.rooms[key];
+            if (!room || !Array.isArray(room.entries)) throw new Error('OOC 보관함을 찾을 수 없습니다.');
+            const entry = room.entries.find((e) => e && e.id === String(id || ''));
+            if (!entry) throw new Error('수정할 OOC 항목을 찾을 수 없습니다.');
+            if (patch.question !== undefined) entry.question = String(patch.question ?? '').trim();
+            if (patch.answer !== undefined) entry.answer = String(patch.answer ?? '').trim();
+            if (patch.title !== undefined) {
+                const t = String(patch.title ?? '').trim();
+                entry.title = t || buildOocAutoTitle(entry.question, entry.answer);
+            }
+            if (typeof patch.includeInContext === 'boolean') {
+                entry.includeInContext = patch.includeInContext;
+            }
+            entry.updatedAt = Date.now();
+            room.updatedAt = entry.updatedAt;
+            saveOocStore();
+            return {
+                roomKey: room.key,
+                entry,
+                entries: room.entries.slice(),
+                activeCount: room.entries.filter((e) => e && e.includeInContext).length,
+            };
+        },
+
+        toggleEntry(key, id, includeInContext) {
+            const room = key && oocStore.rooms[key];
+            if (!room || !Array.isArray(room.entries)) throw new Error('OOC 보관함을 찾을 수 없습니다.');
+            const entry = room.entries.find((e) => e && e.id === String(id || ''));
+            if (!entry) throw new Error('OOC 항목을 찾을 수 없습니다.');
+            entry.includeInContext = typeof includeInContext === 'boolean' ? includeInContext : !entry.includeInContext;
+            entry.updatedAt = Date.now();
+            room.updatedAt = entry.updatedAt;
+            saveOocStore();
+            return {
+                roomKey: room.key,
+                entries: room.entries.slice(),
+                activeCount: room.entries.filter((e) => e && e.includeInContext).length,
+            };
+        },
+
+        toggleAll(key, includeInContext) {
+            const room = key && oocStore.rooms[key];
+            if (!room || !Array.isArray(room.entries)) {
+                return { roomKey: String(key || ''), entries: [], activeCount: 0 };
+            }
+            const nextVal = Boolean(includeInContext);
+            const now = Date.now();
+            for (const entry of room.entries) {
+                if (entry) {
+                    entry.includeInContext = nextVal;
+                    entry.updatedAt = now;
+                }
+            }
+            room.updatedAt = now;
+            saveOocStore();
+            return {
+                roomKey: room.key,
+                entries: room.entries.slice(),
+                activeCount: room.entries.filter((e) => e && e.includeInContext).length,
+            };
+        },
+
+        deleteEntry(key, id) {
+            const room = key && oocStore.rooms[key];
+            if (!room || !Array.isArray(room.entries)) throw new Error('OOC 보관함을 찾을 수 없습니다.');
+            const before = room.entries.length;
+            room.entries = room.entries.filter((e) => e && e.id !== String(id || ''));
+            if (room.entries.length === before) throw new Error('삭제할 OOC 항목을 찾을 수 없습니다.');
+            room.updatedAt = Date.now();
+            saveOocStore();
+            return {
+                roomKey: room.key,
+                entries: room.entries.slice(),
+                activeCount: room.entries.filter((e) => e && e.includeInContext).length,
+            };
+        },
+
+        migrateLegacyTurns(meta, legacyTurns = [], { includeInContext = false } = {}) {
+            const room = this.ensureRoom(meta);
+            if (!room) throw new Error('채팅방 키를 확인할 수 없습니다.');
+            let migratedCount = 0;
+            const existingMsgIds = new Set();
+            const existingTextKeys = new Set();
+            for (const e of room.entries) {
+                if (!e) continue;
+                for (const mid of (Array.isArray(e.legacyMsgIds) ? e.legacyMsgIds : [])) {
+                    if (mid) existingMsgIds.add(String(mid));
+                }
+                existingTextKeys.add(`${String(e.question || '').trim()}::${String(e.answer || '').trim()}`);
+            }
+            const now = Date.now();
+            for (const lt of (Array.isArray(legacyTurns) ? legacyTurns : [])) {
+                if (!lt || !lt.answer) continue;
+                const msgIds = [lt.userChatId, lt.assistantChatId].filter(Boolean).map(String);
+                const textKey = `${String(lt.question || '').trim()}::${String(lt.answer || '').trim()}`;
+                const dupById = msgIds.length > 0 && msgIds.some((id) => existingMsgIds.has(id));
+                const dupByText = existingTextKeys.has(textKey);
+                if (dupById || dupByText) continue;
+                room.entries.push({
+                    id: crypto.randomUUID(),
+                    title: buildOocAutoTitle(lt.question, lt.answer),
+                    question: String(lt.question || '').trim(),
+                    answer: String(lt.answer || '').trim(),
+                    personaMode: '1',
+                    includeInContext: Boolean(includeInContext),
+                    source: 'migrated',
+                    legacyMsgIds: msgIds,
+                    createdAt: Number(lt.time || 0) || now,
+                    updatedAt: now,
+                });
+                for (const mid of msgIds) existingMsgIds.add(mid);
+                existingTextKeys.add(textKey);
+                migratedCount += 1;
+            }
+            if (migratedCount > 0) {
+                room.updatedAt = Date.now();
+                saveOocStore();
+            }
+            return {
+                roomKey: room.key,
+                migratedCount,
+                entries: room.entries.slice(),
+                activeCount: room.entries.filter((e) => e && e.includeInContext).length,
+            };
+        },
+
+        dropChat(chaId, chatId) {
+            const key = makeChatJournalKey(chaId, chatId);
+            if (oocStore.rooms[key]) {
+                delete oocStore.rooms[key];
+                saveOocStore();
+                return true;
+            }
+            return false;
+        },
+    };
+    activeOocStore = oocStoreManager;
 
     let llmHookDepth = 0;
     const activityState = {
@@ -24014,6 +25298,8 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 pluginFloatingUi: pluginAdapter.getFloatingUiState(),
                 botThumbs: publicBotThumbs(),
                 chatPersistence: chatJournalManager.buildPublicPersistenceState(),
+                oocSummary: oocStoreManager.getSummaryForSnapshot(state.snapshot),
+                lastOocEvent: state.lastOocEvent,
             };
             if (reqCv === null || reqCv !== state.catalogVersion) payload.catalog = state.catalog;
             const toLightClientSnapshot = (snapObj) => {
@@ -24275,8 +25561,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     if (catChats.length <= 1) {
                         return sendJson(res, 400, { error: '마지막 남은 채팅방은 삭제할 수 없습니다.' }, req);
                     }
-                    // Drop the shadow journal entry so auto-replay never restores a deleted room into a shifted index.
+                    // Drop the shadow journal & OOC store entries so auto-replay never restores a deleted room into a shifted index.
                     chatJournalManager.dropChat(String(catChar.chaId || catChar.index), delChatId);
+                    oocStoreManager.dropChat(String(catChar.chaId || catChar.index), delChatId);
                     // Optimistically reflect the removal so the home list updates before the PC catalog round-trip.
                     catChar.chats = catChats
                         .filter((ch) => ch && String(ch.id || '') !== delChatId)
@@ -24397,6 +25684,30 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     localToggleValues: state.snapshot.localToggleValues ? { ...state.snapshot.localToggleValues } : {},
                     chatVariables: state.snapshot.chatVariables ? { ...state.snapshot.chatVariables } : {},
                 };
+
+                // Check if OOC mode is active in toggles — if so, route into the dedicated OOC drawer store (never polluting chat.message)
+                const activePresetForSend = resolveDirectPreset(config.directPresetId);
+                const effSendVars = resolveEffectiveToggleVars(activePresetForSend, snapView, config.remoteToggleValues);
+                if (isOocModeActiveFromVars(effSendVars)) {
+                    const oocPersonaCode = String(effSendVars.toggle_ooc_mode || '1') === '2' ? '2' : '1';
+                    runCancellableDirectTurn('ooc', (run) => runDirectOocTurn({
+                        charIndex,
+                        chatIndex,
+                        question: text,
+                        personaMode: oocPersonaCode,
+                        source: 'main_ooc',
+                        snapView,
+                        run,
+                    })).catch((err) => {
+                        if (isDirectCancelError(err)) {
+                            console.log(`[DirectOOC] char#${charIndex} chat#${chatIndex} cancelled by user`);
+                            return;
+                        }
+                        console.error('[DirectOOC Error]', err.message);
+                        state.lastDirectError = { message: err && err.message ? err.message : String(err), at: Date.now() };
+                    });
+                    return sendJson(res, 200, { ok: true, mode: 'ooc_drawer', redirectedToOoc: true, sentText: text }, req);
+                }
 
                 // Non-PC-active character: execute via Relay Router & persist back to RisuAI DB
                 runCancellableDirectTurn('chat', (run) => runDirectRemoteChat(charIndex, chatIndex, text, snapView, run)).catch((err) => {
@@ -25504,6 +26815,295 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             }
         }
 
+        // 8c-2) Per-Chatroom OOC Drawer & Selective Context Store APIs
+        const resolveOocRouteTarget = (rawCharIdx, rawChatIdx) => {
+            const snap = state.baseSnapshot || state.snapshot;
+            const cIdx = (rawCharIdx !== undefined && rawCharIdx !== null && rawCharIdx !== '' && Number.isInteger(Number(rawCharIdx)) && Number(rawCharIdx) >= 0)
+                ? Number(rawCharIdx)
+                : (snap && Number.isInteger(Number(snap.charIndex)) ? Number(snap.charIndex) : -1);
+            const chIdx = (rawChatIdx !== undefined && rawChatIdx !== null && rawChatIdx !== '' && Number.isInteger(Number(rawChatIdx)) && Number(rawChatIdx) >= 0)
+                ? Number(rawChatIdx)
+                : (snap && Number.isInteger(Number(snap.chatIndex)) ? Number(snap.chatIndex) : 0);
+            if (!Number.isInteger(cIdx) || cIdx < 0) {
+                throw new Error('먼저 채팅방을 선택해 주세요.');
+            }
+            const roomMeta = oocStoreManager.resolveRoomMeta({ charIndex: cIdx, chatIndex: chIdx, snap });
+            return { charIndex: cIdx, chatIndex: chIdx, roomMeta, snap };
+        };
+
+        const getRoomLegacyMessagesFromCacheOrSnap = (roomMeta, charIndex, chatIndex) => {
+            const jEntry = chatJournal.entries[roomMeta.key];
+            const snap = state.baseSnapshot || state.snapshot;
+            const snapMatches = Boolean(snap && Number(snap.charIndex) === charIndex && Number(snap.chatIndex) === chatIndex);
+            const snapMsgs = snapMatches && Array.isArray(snap.messages) ? snap.messages : [];
+            const jMsgs = (jEntry && jEntry.chatObj && Array.isArray(jEntry.chatObj.message)) ? jEntry.chatObj.message : [];
+            return jMsgs.length >= snapMsgs.length ? jMsgs : snapMsgs;
+        };
+
+        if (pathname === '/api/ooc/entries' && req.method === 'GET') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const { charIndex, chatIndex, roomMeta } = resolveOocRouteTarget(
+                    urlObj.searchParams.get('charIndex'),
+                    urlObj.searchParams.get('chatIndex')
+                );
+                const entries = oocStoreManager.getRoomEntries(roomMeta.key);
+                const activeCount = entries.filter((e) => e && e.includeInContext).length;
+                const rawMsgs = getRoomLegacyMessagesFromCacheOrSnap(roomMeta, charIndex, chatIndex);
+                const legacyTurns = extractLegacyOocTurns(rawMsgs);
+                return sendJson(res, 200, {
+                    ok: true,
+                    roomKey: roomMeta.key,
+                    charIndex,
+                    chatIndex,
+                    charName: roomMeta.charName,
+                    chatName: roomMeta.chatName,
+                    entries,
+                    activeCount,
+                    legacyTurns,
+                }, req);
+            } catch (e) {
+                return sendJson(res, 400, { error: e.message }, req);
+            }
+        }
+
+        if (pathname === '/api/ooc/ask' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const { charIndex, chatIndex, snap } = resolveOocRouteTarget(body.charIndex, body.chatIndex);
+                const question = String(body.question ?? '').trim();
+                if (!question) {
+                    return sendJson(res, 400, { error: 'OOC 질문 내용을 입력해 주세요.' }, req);
+                }
+                if (state.directGenerating) {
+                    return sendJson(res, 409, { error: '이미 응답을 생성 중입니다.' }, req);
+                }
+                if (!getActiveProfile()) {
+                    return sendJson(res, 400, { error: 'OOC 질문을 실행하려면 [모델/번역] 탭에서 활성 모델 프로필을 먼저 설정해야 합니다.' }, req);
+                }
+                const personaMode = String(body.personaMode || '1') === '2' ? '2' : '1';
+                const snapView = (snap && Number(snap.charIndex) === charIndex && Number(snap.chatIndex) === chatIndex)
+                    ? {
+                        charIndex: snap.charIndex,
+                        charName: snap.charName,
+                        fmIndex: snap.fmIndex,
+                        totalMessages: snap.totalMessages,
+                        charContext: snap.charContext ? { ...snap.charContext } : null,
+                        messages: Array.isArray(snap.messages) ? snap.messages.slice() : [],
+                        customToggleBlocks: Array.isArray(snap.customToggleBlocks) ? snap.customToggleBlocks.slice() : [],
+                        useLocallySetGlobalVariables: Boolean(snap.useLocallySetGlobalVariables),
+                        globalToggleValues: snap.globalToggleValues ? { ...snap.globalToggleValues } : {},
+                        localToggleValues: snap.localToggleValues ? { ...snap.localToggleValues } : {},
+                        chatVariables: snap.chatVariables ? { ...snap.chatVariables } : {},
+                    }
+                    : null;
+                const saved = await runCancellableDirectTurn('ooc', (run) => runDirectOocTurn({
+                    charIndex,
+                    chatIndex,
+                    question,
+                    personaMode,
+                    source: 'drawer',
+                    snapView,
+                    run,
+                }));
+                return sendJson(res, 200, {
+                    ok: true,
+                    roomKey: saved.roomKey,
+                    entry: saved.entry,
+                    entries: saved.entries,
+                    activeCount: saved.activeCount,
+                }, req);
+            } catch (e) {
+                if (isDirectCancelError(e)) {
+                    return sendJson(res, 200, { ok: false, cancelled: true, error: e.message }, req);
+                }
+                return sendJson(res, 500, { error: e && e.message ? e.message : String(e) }, req);
+            }
+        }
+
+        if (pathname === '/api/ooc/entry/save' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const { roomMeta } = resolveOocRouteTarget(body.charIndex, body.chatIndex);
+                const id = String(body.id || '').trim();
+                const roomKey = String(body.roomKey || roomMeta.key || '').trim();
+                if (id) {
+                    const patch = {};
+                    if (body.title !== undefined) patch.title = body.title;
+                    if (body.question !== undefined) patch.question = body.question;
+                    if (body.answer !== undefined) patch.answer = body.answer;
+                    if (typeof body.includeInContext === 'boolean') patch.includeInContext = body.includeInContext;
+                    const updated = oocStoreManager.updateEntry(roomKey, id, patch);
+                    return sendJson(res, 200, { ok: true, ...updated }, req);
+                }
+                const answer = String(body.answer ?? '').trim();
+                const question = String(body.question ?? '').trim();
+                if (!answer && !question) {
+                    return sendJson(res, 400, { error: '메모 내용을 입력해 주세요.' }, req);
+                }
+                const added = oocStoreManager.addEntry(roomMeta, {
+                    title: body.title,
+                    question,
+                    answer: answer || question,
+                    personaMode: String(body.personaMode || '1'),
+                    includeInContext: body.includeInContext !== undefined ? Boolean(body.includeInContext) : true,
+                    source: 'manual',
+                });
+                return sendJson(res, 200, { ok: true, ...added }, req);
+            } catch (e) {
+                return sendJson(res, 400, { error: e.message }, req);
+            }
+        }
+
+        if (pathname === '/api/ooc/entry/toggle' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const { roomMeta } = resolveOocRouteTarget(body.charIndex, body.chatIndex);
+                const roomKey = String(body.roomKey || roomMeta.key || '').trim();
+                if (body.all) {
+                    const out = oocStoreManager.toggleAll(roomKey, Boolean(body.includeInContext));
+                    return sendJson(res, 200, { ok: true, ...out }, req);
+                }
+                const id = String(body.id || '').trim();
+                if (!id) return sendJson(res, 400, { error: 'Missing OOC entry id' }, req);
+                const out = oocStoreManager.toggleEntry(
+                    roomKey,
+                    id,
+                    typeof body.includeInContext === 'boolean' ? body.includeInContext : undefined
+                );
+                return sendJson(res, 200, { ok: true, ...out }, req);
+            } catch (e) {
+                return sendJson(res, 400, { error: e.message }, req);
+            }
+        }
+
+        if (pathname === '/api/ooc/entry/delete' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const { roomMeta } = resolveOocRouteTarget(body.charIndex, body.chatIndex);
+                const roomKey = String(body.roomKey || roomMeta.key || '').trim();
+                const id = String(body.id || '').trim();
+                if (!id) return sendJson(res, 400, { error: 'Missing OOC entry id' }, req);
+                const out = oocStoreManager.deleteEntry(roomKey, id);
+                return sendJson(res, 200, { ok: true, ...out }, req);
+            } catch (e) {
+                return sendJson(res, 400, { error: e.message }, req);
+            }
+        }
+
+        if (pathname === '/api/ooc/migrate' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const { charIndex, chatIndex, roomMeta, snap } = resolveOocRouteTarget(body.charIndex, body.chatIndex);
+                const mode = String(body.mode || 'copy').toLowerCase() === 'move' ? 'move' : 'copy';
+                if (mode === 'move' && (state.directGenerating || state.generating)) {
+                    return sendJson(res, 409, { error: '응답 생성 중에는 채팅에서 OOC 메시지를 삭제할 수 없습니다.' }, req);
+                }
+                let tCtx = null;
+                let turnPrepared = false;
+                if (pluginAdapter && (pluginAdapter.hasEnabledPlugins() || hostRpc.isConnected())) {
+                    try {
+                        await pluginAdapter.prepareTurn(charIndex, chatIndex, snap);
+                        turnPrepared = true;
+                        tCtx = pluginAdapter.getTurnContext();
+                    } catch (_) {}
+                }
+                try {
+                    const effectiveMeta = (tCtx && (tCtx.charObj || tCtx.chatObj))
+                        ? oocStoreManager.resolveRoomMeta({ charIndex, chatIndex, charObj: tCtx.charObj, chatObj: tCtx.chatObj, snap })
+                        : roomMeta;
+                    const chatObj = tCtx && tCtx.chatObj && Array.isArray(tCtx.chatObj.message) ? tCtx.chatObj : null;
+                    const rawMsgs = chatObj
+                        ? chatObj.message
+                        : getRoomLegacyMessagesFromCacheOrSnap(effectiveMeta, charIndex, chatIndex);
+                    const legacyTurns = extractLegacyOocTurns(rawMsgs);
+                    const migRes = oocStoreManager.migrateLegacyTurns(effectiveMeta, legacyTurns, {
+                        includeInContext: Boolean(body.includeInContext),
+                    });
+
+                    let removedCount = 0;
+                    if (mode === 'move' && legacyTurns.length > 0) {
+                        const idxSet = new Set();
+                        for (const lt of legacyTurns) {
+                            if (Number.isInteger(lt.assistantMsgIndex) && lt.assistantMsgIndex >= 0) idxSet.add(lt.assistantMsgIndex);
+                            if (Number.isInteger(lt.userMsgIndex) && lt.userMsgIndex >= 0) idxSet.add(lt.userMsgIndex);
+                        }
+                        const descIndices = Array.from(idxSet).sort((a, b) => b - a);
+                        if (descIndices.length > 0) {
+                            if (hostRpc.isConnected() && chatObj) {
+                                const clonedChat = JSON.parse(JSON.stringify(chatObj));
+                                for (const idx of descIndices) {
+                                    if (idx >= 0 && idx < clonedChat.message.length) {
+                                        clonedChat.message.splice(idx, 1);
+                                        removedCount += 1;
+                                    }
+                                }
+                                const rpcResult = await hostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), clonedChat]);
+                                if (pluginAdapter) pluginAdapter.invalidateReadCache();
+                                chatJournalManager.recordCommit({
+                                    charIndex,
+                                    chatIndex,
+                                    charObj: tCtx ? tCtx.charObj : null,
+                                    chatObj: clonedChat,
+                                    source: 'ooc_migrate',
+                                    rpcResult,
+                                });
+                            } else {
+                                for (const idx of descIndices) {
+                                    queueCommand('delete_message', { charIndex, chatIndex, msgIndex: idx });
+                                    chatJournalManager.applyLocalCommand({
+                                        type: 'delete_message',
+                                        payload: { charIndex, chatIndex, msgIndex: idx },
+                                    });
+                                    removedCount += 1;
+                                }
+                            }
+                            for (const targetSnap of [state.snapshot, state.baseSnapshot]) {
+                                if (targetSnap && Number(targetSnap.charIndex) === charIndex && Number(targetSnap.chatIndex) === chatIndex && Array.isArray(targetSnap.messages)) {
+                                    targetSnap.messages = targetSnap.messages
+                                        .filter((m) => m && !idxSet.has(Number(m.index)))
+                                        .map((m) => {
+                                            const mIdx = Number(m.index);
+                                            const shift = descIndices.reduce((acc, ri) => (ri < mIdx ? acc + 1 : acc), 0);
+                                            return shift > 0 ? { ...m, index: mIdx - shift } : m;
+                                        });
+                                    if (typeof targetSnap.totalMessages === 'number') {
+                                        targetSnap.totalMessages = Math.max(0, targetSnap.totalMessages - descIndices.length);
+                                    }
+                                }
+                            }
+                            if (state.snapshot && Number(state.snapshot.charIndex) === charIndex && Number(state.snapshot.chatIndex) === chatIndex) {
+                                state.snapshotVersion += 1;
+                            }
+                        }
+                    }
+
+                    const remainingRaw = mode === 'move'
+                        ? getRoomLegacyMessagesFromCacheOrSnap(effectiveMeta, charIndex, chatIndex)
+                        : rawMsgs;
+                    const remainingLegacy = mode === 'move' ? extractLegacyOocTurns(remainingRaw) : legacyTurns;
+                    return sendJson(res, 200, {
+                        ok: true,
+                        roomKey: migRes.roomKey,
+                        migratedCount: migRes.migratedCount,
+                        removedCount,
+                        entries: migRes.entries,
+                        activeCount: migRes.activeCount,
+                        legacyTurns: remainingLegacy,
+                    }, req);
+                } finally {
+                    if (turnPrepared && pluginAdapter) pluginAdapter.endTurn();
+                }
+            } catch (e) {
+                return sendJson(res, 500, { error: e && e.message ? e.message : String(e) }, req);
+            }
+        }
+
         // 8d) Backend Plugin Adapter & Native GUI Iframe APIs
         if (pathname === '/api/plugins' && req.method === 'GET') {
             if (!requireAuth(req, res)) return;
@@ -26317,6 +27917,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
         if (activeHostRpc === hostRpc) activeHostRpc = prevHostRpc;
         if (activeGenerationTracker === generationTracker) activeGenerationTracker = prevGenerationTracker;
         if (activeChatJournal === chatJournalManager) activeChatJournal = prevChatJournal;
+        if (activeOocStore === oocStoreManager) activeOocStore = prevOocStore;
     });
     if (prevConfig !== null) {
         server.once('close', () => {
@@ -26424,6 +28025,15 @@ module.exports = {
     stripReasoningTagsFromHistory,
     stripAuxBlocksForLoreScan,
     stripAuxBlocksFromProse,
+    isOocAssistantMessage,
+    extractOocInnerText,
+    stripOocBlocksFromText,
+    filterOocTurnsFromHistory,
+    extractLegacyOocTurns,
+    buildOocAutoTitle,
+    formatSelectedOocContextBlock,
+    formatRecentOocThreadBlock,
+    isOocModeActiveFromVars,
     dedupeTrailingStatusLines,
     extractTerminalSceneTail,
     auditDraftWithDeterministicGuards,
