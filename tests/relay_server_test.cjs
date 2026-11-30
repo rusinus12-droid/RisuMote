@@ -6495,3 +6495,108 @@ test('isStrictPrefixMessages, Layer-2 Relay Auto-Replay, safety guards, and clea
         try { fs.rmSync(tmpDirPath, { recursive: true, force: true }); } catch (_) {}
     }
 });
+
+test('two_pass Pass 1 prioritizes character lore, lorebook, ARAYA memory, and latest continuity snapshot without 14k truncation, and Pass 2 enforces canon override', () => {
+    const hugePresetRuleA = `[PRESET RULE A]\n${'R'.repeat(8500)}`;
+    const hugePresetRuleB = `[PRESET RULE B]\n${'Q'.repeat(8500)}`;
+    const personaBlock = `[USER PERSONA — 푸딩]\n${'P'.repeat(2500)}\nPERSONA_TAIL_MARKER`;
+    const charLoreTail = 'KEY_RELATIONSHIP_NEIGHBOR_704_703';
+    const charLoreBlock = `[CHARACTER LORE — 한봄이]\n[Character Description]\n${'C'.repeat(8200)}\n${charLoreTail}`;
+    const staticLoreTail = 'ROOM_704_ASSET_LIST_END';
+    const staticLoreBlock = `[Static World Lorebook]\n[Room 704 & Officetel]\n${'L'.repeat(7200)}\n${staticLoreTail}`;
+    const arayaBlock = [
+        '<ARAYA_MEMORY>',
+        '[ACTIVE SCENE]',
+        'LOC: 카페 | NEIGHBOR_FACT: 703호/704호 이웃',
+        '</ARAYA_MEMORY>',
+        '',
+        '[ARAYA_PACKET_GUIDE]',
+        '<!-- ARAYA_PKT',
+        'S: packet guide should be stripped',
+        '-->',
+        '[/ARAYA_PACKET_GUIDE]',
+    ].join('\n');
+
+    // 1) Preceding rules + persona exceed 14,000 chars, yet full char lore, static lorebook, and ARAYA memory survive
+    const pass1Msgs = relay.buildTwoPassDraftMessages({
+        builtMessages: [
+            { role: 'system', content: hugePresetRuleA },
+            { role: 'system', content: hugePresetRuleB },
+            { role: 'system', content: personaBlock },
+            { role: 'system', content: charLoreBlock },
+            { role: 'system', content: staticLoreBlock },
+            { role: 'system', content: arayaBlock },
+        ],
+        historyMessages: [
+            {
+                role: 'assistant',
+                raw: '이전 턴 본문\n<statusdata>\n📖 Leave HUD · 1일차\n• 관계: OLD_STATUS_SNAPSHOT\n</statusdata>',
+            },
+            { role: 'user', raw: '다음 행동' },
+            {
+                role: 'assistant',
+                raw: '직전 턴 본문\n<statusdata>\n📖 Leave HUD · 2일차 15:12\n• 관계: 한봄이·푸딩 — 이웃 704/703\n</statusdata>',
+            },
+        ],
+        terminalTail: '직전 턴 본문',
+        userText: '"집에서 같이 게임하자."',
+        charName: '한봄이',
+        personaName: '푸딩',
+        isRpMode: false,
+    });
+
+    const pass1Sys = pass1Msgs[0].content;
+    assert.ok(pass1Sys.includes('CANON & LORE FIDELITY'), 'Pass 1 header must include CANON & LORE FIDELITY');
+    assert.ok(pass1Sys.includes('PERSONA_TAIL_MARKER'), 'Pass 1 must keep full persona past 14k total');
+    assert.ok(pass1Sys.includes(charLoreTail), 'Pass 1 must keep full CHARACTER LORE past 6k and 14k');
+    assert.ok(pass1Sys.includes(staticLoreTail), 'Pass 1 must keep full Static World Lorebook past 6k and 14k');
+    assert.ok(pass1Sys.includes('<ARAYA_MEMORY>') && pass1Sys.includes('NEIGHBOR_FACT: 703호/704호 이웃'), 'Pass 1 must keep ARAYA_MEMORY');
+    assert.ok(!pass1Sys.includes('[ARAYA_PACKET_GUIDE]') && !pass1Sys.includes('ARAYA_PKT'), 'Pass 1 must strip ARAYA_PACKET_GUIDE');
+
+    // 3) Latest <statusdata> extracted into read-only snapshot without raw <statusdata> tags, older ones stripped from chat
+    const snapHeader = '[LATEST CONTINUITY SNAPSHOT (READ-ONLY — DO NOT EMIT <statusdata> IN PASS 1)]';
+    const snapIdx = pass1Sys.indexOf(snapHeader);
+    assert.ok(snapIdx >= 0, 'Pass 1 must include latest continuity snapshot header');
+    const snapBody = pass1Sys.slice(snapIdx + snapHeader.length);
+    assert.ok(snapBody.includes('이웃 704/703'), 'Latest statusdata snapshot must be included');
+    assert.ok(!pass1Sys.includes('OLD_STATUS_SNAPSHOT'), 'Only the most recent statusdata should be injected');
+    assert.ok(!/<\/?statusdata>/i.test(snapBody), 'Extracted continuity snapshot body must not contain raw <statusdata> tags');
+    for (const m of pass1Msgs.slice(1)) {
+        assert.ok(!/<\/?statusdata>/i.test(m.content), 'Chat messages in Pass 1 must still strip <statusdata>');
+        assert.ok(!m.content.includes('OLD_STATUS_SNAPSHOT'), 'Older statusdata must be stripped from assistant history');
+    }
+
+    // 2) When total system text exceeds 60,000 chars due to huge Tier 3 boilerplate, Tier 1 & Tier 2 survive ahead of Tier 3
+    const hugeTier3Msgs = Array.from({ length: 12 }, (_, idx) => ({
+        role: 'system',
+        content: `[TIER3 BOILERPLATE #${idx}]\n${'X'.repeat(5800)}`,
+    }));
+    const budgetedMsgs = relay.buildTwoPassDraftMessages({
+        builtMessages: [
+            ...hugeTier3Msgs,
+            { role: 'system', content: personaBlock },
+            { role: 'system', content: charLoreBlock },
+            { role: 'system', content: staticLoreBlock },
+            { role: 'system', content: arayaBlock },
+        ],
+        historyMessages: [],
+        userText: '계속',
+        charName: '한봄이',
+        personaName: '푸딩',
+    });
+    const budgetedSys = budgetedMsgs[0].content;
+    assert.ok(budgetedSys.includes('PERSONA_TAIL_MARKER'), 'Tier 1 persona must survive 60k budget overflow');
+    assert.ok(budgetedSys.includes(charLoreTail), 'Tier 1 character lore must survive 60k budget overflow');
+    assert.ok(budgetedSys.includes(staticLoreTail), 'Tier 2 lorebook must survive 60k budget overflow');
+    assert.ok(budgetedSys.includes('NEIGHBOR_FACT: 703호/704호 이웃'), 'Tier 1 ARAYA memory must survive 60k budget overflow');
+    assert.ok(!budgetedSys.includes('[TIER3 BOILERPLATE #11]'), 'Overflowing Tier 3 boilerplate should be trimmed/dropped first');
+
+    // 4) appendTwoPassPolishDirective emits CANON & CONTINUITY OVERRIDE
+    const polished = relay.appendTwoPassPolishDirective(
+        [{ role: 'system', content: 'BASE' }],
+        { draftText: '초안 본문', terminalTail: '이전 끝', audit: { ok: true, issues: [] } }
+    );
+    const pass2Dir = polished[polished.length - 1].content;
+    assert.ok(pass2Dir.includes('CANON & CONTINUITY OVERRIDE:'), 'Pass 2 directive must include CANON & CONTINUITY OVERRIDE');
+    assert.ok(pass2Dir.includes('preserve valid forward plot progress'), 'Pass 2 directive must qualify plot preservation with valid');
+});

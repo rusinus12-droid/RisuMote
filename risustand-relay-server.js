@@ -6756,8 +6756,11 @@ function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', 
 function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTail, userText, charName = '', personaName = '', isRpMode = true, intimateAssetMode = false } = {}) {
     const baseMsgs = Array.isArray(builtMessages) ? builtMessages : [];
     const safeChar = charName || 'Character';
-    const compactSys = [];
-    for (const m of baseMsgs) {
+    const TIER1_RE = /<ARAYA_MEMORY>|<LIBRA_MEMORY>|\[ACTIVE SCENE\]|\[STORY ARCS\]|\[AXIS SUMMARY\]|\[Memory\]|\[CHARACTER LORE\b|\[Character Description\]|\[Character:|\[USER PERSONA\b|\[User Persona:|\[Author's Note\]/i;
+    const TIER2_RE = /\[(?:Static World|World\s*\/\s*Module) Lorebook\]/i;
+    const candidates = [];
+    for (let i = 0; i < baseMsgs.length; i += 1) {
+        const m = baseMsgs[i];
         if (!m || m.role !== 'system') continue;
         const txt = String(m.content || '');
         if (!txt) continue;
@@ -6769,8 +6772,40 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
         if (/\[LEAVE FINAL EXECUTION CHECK\b|<statusdata>|HAYAKU SIDE-WRITE FINAL REMINDER|HAYAKU_STATE_PACKET_START/i.test(cleanSysTxt)) {
             continue;
         }
-        compactSys.push(cleanSysTxt.slice(0, 6000));
+        const tier = TIER1_RE.test(cleanSysTxt) ? 1 : (TIER2_RE.test(cleanSysTxt) ? 2 : 3);
+        const maxChars = tier <= 2 ? 24000 : 6000;
+        candidates.push({ idx: i, text: cleanSysTxt, tier, maxChars });
     }
+    const TOTAL_BUDGET = 60000;
+    const prioritized = candidates.slice().sort((a, b) => (a.tier - b.tier) || (a.idx - b.idx));
+    const selected = [];
+    let usedChars = 0;
+    for (const item of prioritized) {
+        const sepLen = selected.length ? 2 : 0;
+        const remaining = TOTAL_BUDGET - usedChars - sepLen;
+        if (remaining <= 0) break;
+        if (item.tier === 3 && remaining < 64) continue;
+        const chunk = item.text.slice(0, Math.min(item.maxChars, remaining)).trim();
+        if (!chunk) continue;
+        selected.push({ idx: item.idx, text: chunk });
+        usedChars += sepLen + chunk.length;
+    }
+    selected.sort((a, b) => a.idx - b.idx);
+    const compactedContext = selected.map((s) => s.text).join('\n\n');
+
+    const histArr = Array.isArray(historyMessages) ? historyMessages : [];
+    let latestStatusData = '';
+    for (let i = histArr.length - 1; i >= 0; i -= 1) {
+        const hm = histArr[i];
+        if (!hm || hm.role === 'user') continue;
+        const raw = String(hm.raw || hm.text || '');
+        const match = raw.match(/<statusdata>([\s\S]*?)<\/statusdata>/i);
+        if (match && match[1]) {
+            latestStatusData = match[1].replace(/<\/?statusdata>/gi, '').trim().slice(0, 1500);
+            if (latestStatusData) break;
+        }
+    }
+
     const sysPrompt = [
         `[TWO-PASS DRAFT ENGINE — PASS 1 (IN-WORLD SCENE DRAFT)]`,
         `- You are writing a clean Pass 1 scene draft for "${safeChar}"${personaName ? ` (User persona: ${personaName})` : ''}.`,
@@ -6778,6 +6813,7 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
             ? '- RP AGENCY LOCK: {{user}} performs ONLY what their latest input explicitly states. Never invent unstated {{user}} dialogue, actions, feelings, or third-person proxying ("그가/그녀가" / "he/she" / "彼/彼女").'
             : `- NOVEL MODE (ACTIVE FULL-CAST FICTION): Treat ${personaName || '{{user}}'} as an active, full lead character — NOT a silent RP observer. Actively write ${personaName || '{{user}}'}'s spoken back-and-forth dialogue, physical actions, gaze exchanges, reactions, and inner texture matching the [USER PERSONA] profile while advancing the full cast naturally and honoring explicit author reservations.`,
         '- TERMINAL-FIRST CONTINUITY: Continue seamlessly from the immediately preceding scene tail without replaying earlier turns or adding sudden contrived interruptions.',
+        '- CANON & LORE FIDELITY: Strictly honor [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and the latest continuity snapshot (relationships, shared residence/locations, known secrets, asset tags, and speech registers). Never treat an established neighbor, relationship, or known fact as newly discovered.',
         '- CHARACTER VOICE FIDELITY: Match each speaker\'s character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats.',
         '- NATURAL PHYSICAL TRANSITIONS: When a character moves into a physical context that implies attire or posture changes (e.g., entering a bath or shower to wash), show the natural undressing/transition on-screen rather than keeping them awkwardly clothed.',
         '- ANATOMICAL & SPATIAL FEASIBILITY: Strictly honor physical reach, insertion depth, occlusion, and knowledge boundaries — never have a character touch, see, or detect something physically unreachable in the current posture (e.g., feeling the enclosed tip or pinhole of a condom with external fingers while fully inserted during penetration) or leak hidden secrets they have no sensory path to learn.',
@@ -6786,11 +6822,14 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
             ? '- INTIMATE ASSET TAGS: During active sexual beats (foreplay, oral/manual, paizuri, penetration, position shifts, climax/ejaculation), emit exact registered NSFW act/position/climax image tags from the card/lorebook asset list (preserving current attire/nude segment and exact spelling including spaces or ".cum") instead of generic SFW emotion tags.'
             : '',
         '- PROSE ONLY: Output ONLY the raw in-world prose draft. Omit <thinking>, <statusdata>, character-card status lines, and trailing memory packets (Pass 2 will polish and append footers).',
-        compactSys.length ? compactSys.join('\n\n').slice(0, 14000) : '',
+        compactedContext,
+        latestStatusData
+            ? `[LATEST CONTINUITY SNAPSHOT (READ-ONLY — DO NOT EMIT <statusdata> IN PASS 1)]\n${latestStatusData}`
+            : '',
     ].filter(Boolean).join('\n\n');
 
     const msgs = [{ role: 'system', content: sysPrompt }];
-    const recentChat = (Array.isArray(historyMessages) ? historyMessages : []).slice(-6);
+    const recentChat = histArr.slice(-8);
     for (const cm of recentChat) {
         const body = stripAuxBlocksFromProse(cm && (cm.raw || cm.text));
         if (!body) continue;
@@ -6818,8 +6857,9 @@ function appendTwoPassPolishDirective(finalMsgs, { draftText = '', terminalTail 
         : 'NONE — Candidate passed all structural checks. Elevate prose cadence, sensory specificity, and strict closing footer order.';
     const directive = [
         '[TWO-PASS EDITORIAL POLISH — PASS 2 FINISHING]',
-        'Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., "아주 천천히", "very slowly", "とてもゆっくり" max 1), balancing sentence rhythm, and appending all required closing blocks in exact order (Prose -> <statusdata> -> Card Status Line -> External Memory Packet).',
+        'Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., "아주 천천히", "very slowly", "とてもゆっくり" max 1), balancing sentence rhythm, and appending all required closing blocks in exact order (Prose -> <statusdata> -> Card Status Line -> External Memory Packet).',
         'Protect each speaker\'s living voice (character sheet / Voice Guard cadence, endings like "~", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash).',
+        'CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction.',
         terminalTail ? `\n<terminal_scene_tail_anchor>\n${terminalTail.slice(-1200)}\n</terminal_scene_tail_anchor>` : '',
         `\n<deterministic_guard_audit>\n${auditBlock}\n</deterministic_guard_audit>`,
         `\n<pass1_candidate_draft>\n${String(draftText || '').slice(0, 9000)}\n</pass1_candidate_draft>`,
@@ -25931,6 +25971,7 @@ module.exports = {
     extractTerminalSceneTail,
     auditDraftWithDeterministicGuards,
     buildTwoPassDraftMessages,
+    appendTwoPassPolishDirective,
     buildDirectPromptMessages,
     loadBundledLeavePreset,
     syncBundledLeavePresetToggles,
