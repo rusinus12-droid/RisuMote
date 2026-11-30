@@ -3452,7 +3452,7 @@ test('Translator supports saved profile selection, active profile switching, sta
 test('buildDirectPromptMessages strips history <Thoughts>/<thinking> while preserving HUD, and Leave preset/Two-Pass protect living voice & natural physical transitions', () => {
     const relay = require('../risustand-relay-server.js');
     const leave = relay.loadBundledLeavePreset();
-    assert.ok(leave && Array.isArray(leave.promptTemplate) && leave.promptTemplate.length === 22);
+    assert.ok(leave && Array.isArray(leave.promptTemplate) && leave.promptTemplate.length === 24);
 
     const built = relay.buildDirectPromptMessages({
         preset: leave,

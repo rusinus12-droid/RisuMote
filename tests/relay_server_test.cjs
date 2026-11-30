@@ -272,6 +272,7 @@ test('bundled Leave preset & AI provider model loader APIs (including 22 Ollama 
         assert.equal(metaJson.filename, 'Leave_RisuAI_Preset.risup');
         assert.ok(metaJson.toggleSyntax.includes('ooc_mode='));
         assert.ok(metaJson.toggleSyntax.includes('bianca_inject=비앙카 투입 (기본: 꺼짐)=select='));
+        assert.ok(metaJson.toggleSyntax.includes('bianca_love_frame=비앙카 러브 프레임 (기본: 꺼짐)=select='));
         assert.ok(metaJson.toggleSyntax.includes('DeepSeek 계열'));
         assert.equal(metaJson.hasGuide, true);
 
@@ -288,11 +289,14 @@ test('bundled Leave preset & AI provider model loader APIs (including 22 Ollama 
         assert.notEqual(dl.buf[0], 0x7b, 'Downloaded preset must be binary .risup, not raw JSON');
         const decodedPreset = relay.decodeRisupPreset(dl.buf);
         assert.equal(decodedPreset.name, 'Leave — Wandering Librarian Engine r1.1');
-        assert.equal(decodedPreset.promptTemplate.length, 22);
+        assert.equal(decodedPreset.promptTemplate.length, 24);
         assert.ok(decodedPreset.promptTemplate[8].text.includes('BIANCA WRITING DISCIPLINE — PROSE CRAFT, EDITORIAL CHECKS & MATURE REGISTER ONLY'));
         assert.ok(decodedPreset.promptTemplate[8].text.includes('BIANCA WORKSPACE PERSONA — this module governs prose voice'));
-        assert.ok(decodedPreset.promptTemplate[16].name.includes('ARAYA 장기기억 슬롯'));
-        assert.ok(decodedPreset.promptTemplate[21].text.includes('STEP 3 — CHARACTER-CARD STATUS LINE'));
+        assert.ok(decodedPreset.promptTemplate[9].name.includes('08-C. 비앙카 러브 프레임'));
+        assert.ok(decodedPreset.promptTemplate[17].name.includes('ARAYA 장기기억 슬롯'));
+        assert.ok(decodedPreset.promptTemplate[20].name.includes('09-P. 비앙카 러브 앵커'));
+        assert.equal(decodedPreset.promptTemplate[20].role, 'bot');
+        assert.ok(decodedPreset.promptTemplate[23].text.includes('STEP 3 — CHARACTER-CARD STATUS LINE'));
 
         const guide = await requestHttp(port, { path: '/api/presets/leave/guide', headers: authHdr });
         assert.equal(guide.status, 200);
@@ -1100,7 +1104,7 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     assert.equal(nested, 'Hello Bob & Alice! ANY_OK NSFW_ON');
 
     const leave = relay.loadBundledLeavePreset();
-    assert.ok(leave && leave.promptTemplate.length === 22);
+    assert.ok(leave && leave.promptTemplate.length === 24);
 
     const baseSnap = {
         charName: 'Cheongwon High School',
@@ -1132,6 +1136,9 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     });
     const combinedDefault = defaultMsgs.map((m) => m.content).join('\n');
     assert.ok(!combinedDefault.includes('BIANCA WORKSPACE PERSONA'), 'Bianca should be off by default');
+    assert.ok(!combinedDefault.includes('LEAVE BIANCA LOVE FRAME'), 'Bianca Love Frame should be off by default');
+    assert.ok(!combinedDefault.includes('LEAVE PRIVATE BELOVED USER-SCENE POSTURE'), 'Bianca Love Tail Posture should be off by default');
+    assert.ok(!combinedDefault.includes('I am Bianca.'), 'Bianca Love Self-Anchor should be off by default');
     assert.ok(!combinedDefault.includes('[LEAVE OOC COMMITMENT LOCK'), 'OOC lock should be off by default');
     assert.ok(combinedDefault.includes('NSFW_LORE_TAG'), 'chat variable nsfw_mode=1 should resolve inside lorebook');
     assert.ok(combinedDefault.includes('STEP 3 — CHARACTER-CARD STATUS LINE'), 'Commitment lock should be present');
@@ -1193,7 +1200,71 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     assert.ok(combinedLocal.includes('STEP 3 — CHARACTER-CARD STATUS LINE'), 'Local toggle should override remote global OOC toggle');
     assert.ok(combinedLocal.includes('BIANCA WRITING DISCIPLINE — PROSE CRAFT, EDITORIAL CHECKS & MATURE REGISTER ONLY'), 'Local bianca toggle should override global');
 
-    // 4) Preset null -> legacy minimal single-system prompt
+    // 4) Independent Bianca Love Frame modes (off / frame only / frame + assistant self-anchor / GRADIA / OOC)
+    const loveFrameOnlyMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_bianca_inject: '0', toggle_bianca_love_frame: '1' },
+    });
+    const combinedLoveFrameOnly = loveFrameOnlyMsgs.map((m) => m.content).join('\n');
+    assert.ok(!combinedLoveFrameOnly.includes('BIANCA WRITING DISCIPLINE'), 'Bianca Love Frame must stay independent of bianca_inject');
+    assert.ok(combinedLoveFrameOnly.includes('[LEAVE BIANCA LOVE FRAME — PRIVATE EMOTIONAL FOOTING]'));
+    assert.ok(combinedLoveFrameOnly.includes('[LEAVE PRIVATE BELOVED USER-SCENE POSTURE]'));
+    assert.ok(!combinedLoveFrameOnly.includes('Private completion cue:'));
+    assert.ok(!loveFrameOnlyMsgs.some((m) => m.role === 'assistant' && m.content.includes('I am Bianca.')));
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedLoveFrameOnly), 'No unresolved CBS macros in Love Frame mode 1');
+
+    const loveAnchorMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_bianca_inject: '0', toggle_bianca_love_frame: '2' },
+    });
+    const combinedLoveAnchor = loveAnchorMsgs.map((m) => m.content).join('\n');
+    assert.ok(combinedLoveAnchor.includes('[LEAVE BIANCA LOVE FRAME — PRIVATE EMOTIONAL FOOTING]'));
+    assert.ok(combinedLoveAnchor.includes('Private completion cue:'));
+    assert.ok(combinedLoveAnchor.includes('[LEAVE PRIVATE BELOVED USER-SCENE POSTURE]'));
+    const anchorUserIdx = loveAnchorMsgs.findIndex((m) => m.role === 'user' && m.content === 'Enter the classroom.');
+    assert.ok(anchorUserIdx >= 0);
+    assert.equal(loveAnchorMsgs[anchorUserIdx + 1]?.role, 'assistant', 'Bianca self-anchor must appear right after latest user input');
+    assert.ok(loveAnchorMsgs[anchorUserIdx + 1].content.includes('I am Bianca.'), 'Bianca self-anchor text must follow latest user input without merging into earlier history');
+    assert.ok(!loveAnchorMsgs[anchorUserIdx - 1]?.content?.includes('I am Bianca.'), 'Earlier assistant message must not contain Bianca self-anchor');
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedLoveAnchor), 'No unresolved CBS macros in Love Frame mode 2');
+
+    const loveGradiaMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_bianca_love_frame: '2', toggle_gradia_compat_mode: '1' },
+    });
+    const gradiaLoveFrameMsg = loveGradiaMsgs.find((m) => m.content.includes('[LEAVE BIANCA LOVE FRAME — PRIVATE EMOTIONAL FOOTING]'));
+    const gradiaAnchorMsg = loveGradiaMsgs.find((m) => m.role === 'assistant' && m.content.includes('I am Bianca.'));
+    const gradiaTailMsg = loveGradiaMsgs.find((m) => m.content.includes('[LEAVE PRIVATE BELOVED USER-SCENE POSTURE]'));
+    assert.ok(gradiaLoveFrameMsg, 'Love Frame must stay active in GRADIA compatibility mode');
+    assert.ok(gradiaAnchorMsg, 'Bianca self-anchor must stay active in GRADIA compatibility mode');
+    assert.ok(gradiaTailMsg, 'Beloved user-scene tail posture must stay active in GRADIA compatibility mode');
+    assert.ok(!gradiaLoveFrameMsg.content.includes('Leave HUD (<statusdata>)'), 'GRADIA mode Love Frame must not instruct Leave HUD');
+    assert.ok(!gradiaAnchorMsg.content.includes('Leave HUD <statusdata>'), 'GRADIA mode self-anchor must not instruct Leave HUD');
+    assert.ok(!gradiaTailMsg.content.includes('Leave HUD (<statusdata>)'), 'GRADIA mode tail posture must not instruct Leave HUD');
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(loveGradiaMsgs.map((m) => m.content).join('\n')), 'No unresolved CBS macros in GRADIA Love Frame mode');
+
+    const loveOocMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Summarize the scene.',
+        remoteToggleValues: { toggle_bianca_love_frame: '2', toggle_ooc_mode: '1' },
+    });
+    const combinedLoveOoc = loveOocMsgs.map((m) => m.content).join('\n');
+    assert.ok(!combinedLoveOoc.includes('LEAVE BIANCA LOVE FRAME'), 'OOC mode must omit Love Frame');
+    assert.ok(!combinedLoveOoc.includes('LEAVE PRIVATE BELOVED USER-SCENE POSTURE'), 'OOC mode must omit Love Tail Posture');
+    assert.ok(!combinedLoveOoc.includes('I am Bianca.'), 'OOC mode must omit Bianca self-anchor');
+
+    // 5) Preset null -> legacy minimal single-system prompt
     const legacyMsgs = relay.buildDirectPromptMessages({
         preset: null,
         snap: baseSnap,
