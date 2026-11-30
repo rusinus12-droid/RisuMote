@@ -6965,6 +6965,15 @@ test('asset-fit-original defaults cropped bot assets to top/face framing without
         assert.ok(script.includes('data-rs-asset-orig-colbox'));
         assert.ok(script.includes('data-rs-asset-orig-realign'));
         assert.ok(script.includes('data-rs-asset-orig-bg'));
+        // 3) Compact mode exposes a persisted size control driven by --rs-fit-scale (hidden in original mode)
+        assert.ok(html.includes('id="afScaleRow"') && html.includes('id="afScaleDec"') && html.includes('id="afScaleInc"') && html.includes('id="afScaleReset"'));
+        assert.ok(html.includes('max-width:min(calc(320px * var(--rs-fit-scale, 1)), 100%) !important;'));
+        assert.ok(html.includes('max-height:calc(280px * var(--rs-fit-scale, 1)) !important;'));
+        assert.ok(html.includes('calc(250px * var(--rs-fit-scale, 1)), calc(var(--book-col-h, 540px) - 96px)'), 'book mode still clamps scaled assets to the column height');
+        assert.ok(script.includes("document.documentElement.style.setProperty('--rs-fit-scale', String(uiPref.assetFitScale));"));
+        assert.ok(script.includes("afScaleRow.style.display = uiPref.assetFit === 'original' ? 'none' : 'flex';"));
+        assert.ok(script.includes("localStorage.setItem('rs_asset_fit_scale', String(uiPref.assetFitScale));"));
+        assert.ok(script.includes('Math.min(2, Math.max(0.5,'), 'scale is clamped to 50%–200%');
         new vm.Script(script, { filename: 'webapp-asset-fit-original.js' });
     } finally {
         if (typeof server.closeAllConnections === 'function') server.closeAllConnections();

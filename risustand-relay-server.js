@@ -8752,7 +8752,7 @@ function renderWebApp() {
     padding-bottom:0 !important; break-inside:avoid; page-break-inside:avoid; -webkit-column-break-inside:avoid; margin:10px auto; cursor:pointer;
   }
   body.asset-fit-compact .rs-bot-html [data-rs-asset-fit-box="1"] {
-    width:fit-content !important; max-width:min(320px, 100%) !important;
+    width:fit-content !important; max-width:min(calc(320px * var(--rs-fit-scale, 1)), 100%) !important;
     height:auto !important; min-height:0 !important; max-height:none !important;
     aspect-ratio:auto !important; padding:6px !important; overflow:visible !important;
     display:flex !important; align-items:center !important; justify-content:center !important;
@@ -8761,25 +8761,25 @@ function renderWebApp() {
   body.asset-fit-compact .rs-bot-html img[data-rs-asset-fit-img="1"] {
     position:static !important; inset:auto !important; transform:none !important;
     width:auto !important; height:auto !important;
-    max-width:min(300px, 100%) !important; max-height:280px !important;
+    max-width:min(calc(300px * var(--rs-fit-scale, 1)), 100%) !important; max-height:calc(280px * var(--rs-fit-scale, 1)) !important;
     object-fit:contain !important; object-position:center center !important;
     display:block !important; margin:0 auto !important; border-radius:10px !important;
   }
   body.asset-fit-compact .rs-bot-html [data-rs-asset-fit-bg="1"] {
     background-size:contain !important; background-position:center center !important;
     background-repeat:no-repeat !important;
-    width:auto !important; max-width:min(320px, 100%) !important;
-    height:min(280px, 42vh) !important; min-height:150px !important; max-height:280px !important;
+    width:auto !important; max-width:min(calc(320px * var(--rs-fit-scale, 1)), 100%) !important;
+    height:min(calc(280px * var(--rs-fit-scale, 1)), calc(42vh * var(--rs-fit-scale, 1))) !important; min-height:calc(150px * var(--rs-fit-scale, 1)) !important; max-height:calc(280px * var(--rs-fit-scale, 1)) !important;
     aspect-ratio:var(--rs-fit-ar, 3 / 4) !important;
     padding-bottom:0 !important;
     margin-left:auto !important; margin-right:auto !important;
     border-radius:12px !important;
   }
   body.asset-fit-compact .book-columns .rs-bot-html img[data-rs-asset-fit-img="1"] {
-    max-width:100% !important; max-height:min(34vh, 250px, calc(var(--book-col-h, 540px) - 96px)) !important;
+    max-width:100% !important; max-height:min(calc(34vh * var(--rs-fit-scale, 1)), calc(250px * var(--rs-fit-scale, 1)), calc(var(--book-col-h, 540px) - 96px)) !important;
   }
   body.asset-fit-compact .book-columns .rs-bot-html [data-rs-asset-fit-bg="1"] {
-    max-width:100% !important; height:min(34vh, 250px, calc(var(--book-col-h, 540px) - 96px)) !important; max-height:min(34vh, 250px, calc(var(--book-col-h, 540px) - 96px)) !important;
+    max-width:100% !important; height:min(calc(34vh * var(--rs-fit-scale, 1)), calc(250px * var(--rs-fit-scale, 1)), calc(var(--book-col-h, 540px) - 96px)) !important; max-height:min(calc(34vh * var(--rs-fit-scale, 1)), calc(250px * var(--rs-fit-scale, 1)), calc(var(--book-col-h, 540px) - 96px)) !important;
   }
   html body.asset-fit-original #tab-chat .rs-bot-html .image-container,
   html body.asset-fit-original #tab-chat .rs-bot-html [data-rs-bg-img="1"],
@@ -10351,6 +10351,13 @@ function renderWebApp() {
           <button class="pill" id="afCompact" onclick="setAssetFit('compact')">📐 전체 축소</button>
           <button class="pill" id="afOriginal" onclick="setAssetFit('original')">✂️ 봇 원본</button>
         </div>
+        <div class="rb-grp" id="afScaleRow" style="flex-wrap:nowrap; align-items:center; margin-top:6px;">
+          <span class="rb-label" style="margin:0; flex:1;">축소 크기</span>
+          <button class="pill icon-pill" id="afScaleDec" aria-label="에셋 작게" style="font-size:13px;">−</button>
+          <span class="rb-val" id="afScaleVal">100%</span>
+          <button class="pill icon-pill" id="afScaleInc" aria-label="에셋 크게" style="font-size:13px;">+</button>
+          <button class="pill" id="afScaleReset" aria-label="에셋 크기 초기화" style="font-size:12px;">초기화</button>
+        </div>
       </div>
       <div class="rb-sec">
         <div class="rb-label">봇 정규식 UI (HTML)</div>
@@ -11162,6 +11169,10 @@ function renderWebApp() {
     lh: Number(localStorage.getItem('rs_lh')) || 1.75,
     assetMode: localStorage.getItem('rs_asset_mode') || (localStorage.getItem('rs_stealth') === '1' ? 'hide' : 'show'),
     assetFit: localStorage.getItem('rs_asset_fit') === 'original' ? 'original' : 'compact',
+    assetFitScale: (() => {
+      const v = Number(localStorage.getItem('rs_asset_fit_scale'));
+      return Number.isFinite(v) && v >= 0.5 && v <= 2 ? Math.round(v * 10) / 10 : 1;
+    })(),
     richHtml: localStorage.getItem('rs_rich_html') !== '0',
     zenMode: localStorage.getItem('rs_zen_mode') === '1',
     floatingOnChat: localStorage.getItem('rs_floating_on_chat') !== '0',
@@ -11271,6 +11282,11 @@ function renderWebApp() {
     const afOrigEl = document.getElementById('afOriginal');
     if (afCompEl) afCompEl.className = 'pill' + (uiPref.assetFit !== 'original' ? ' active' : '');
     if (afOrigEl) afOrigEl.className = 'pill' + (uiPref.assetFit === 'original' ? ' active' : '');
+    document.documentElement.style.setProperty('--rs-fit-scale', String(uiPref.assetFitScale));
+    const afScaleRow = document.getElementById('afScaleRow');
+    if (afScaleRow) afScaleRow.style.display = uiPref.assetFit === 'original' ? 'none' : 'flex';
+    const afScaleVal = document.getElementById('afScaleVal');
+    if (afScaleVal) afScaleVal.textContent = Math.round(uiPref.assetFitScale * 100) + '%';
     const rhb = document.getElementById('richHtmlBtn');
     if (rhb) {
       rhb.textContent = '✨ 봇 정규식 UI: ' + (uiPref.richHtml ? '켜짐' : '꺼짐');
@@ -11287,6 +11303,7 @@ function renderWebApp() {
     localStorage.setItem('rs_lh', String(uiPref.lh));
     localStorage.setItem('rs_asset_mode', uiPref.assetMode);
     localStorage.setItem('rs_asset_fit', uiPref.assetFit);
+    localStorage.setItem('rs_asset_fit_scale', String(uiPref.assetFitScale));
     localStorage.setItem('rs_rich_html', uiPref.richHtml ? '1' : '0');
     localStorage.setItem('rs_zen_mode', uiPref.zenMode ? '1' : '0');
     localStorage.setItem('rs_floating_on_chat', uiPref.floatingOnChat ? '1' : '0');
@@ -11352,6 +11369,19 @@ function renderWebApp() {
     }
     toast(uiPref.assetFit === 'compact' ? '에셋 표시: 전체 축소 (크롭 해제)' : '에셋 표시: 봇 원본 비율');
   };
+  window.setAssetFitScale = (scale) => {
+    const n = Number(scale);
+    const next = Math.round(Math.min(2, Math.max(0.5, Number.isFinite(n) ? n : 1)) * 10) / 10;
+    if (next === uiPref.assetFitScale) return;
+    uiPref.assetFitScale = next;
+    applyUiPrefs();
+    if (isBookMode() && typeof layoutBookSpreads === 'function') {
+      requestAnimationFrame(() => layoutBookSpreads(false));
+    }
+  };
+  document.getElementById('afScaleDec').onclick = () => window.setAssetFitScale(uiPref.assetFitScale - 0.1);
+  document.getElementById('afScaleInc').onclick = () => window.setAssetFitScale(uiPref.assetFitScale + 0.1);
+  document.getElementById('afScaleReset').onclick = () => window.setAssetFitScale(1);
   document.getElementById('assetCycleBtn').onclick = () => {
     const order = ['show', 'blur', 'hide'];
     const next = order[(order.indexOf(uiPref.assetMode) + 1) % order.length];
@@ -14461,7 +14491,7 @@ function renderWebApp() {
     const vpCs = typeof getComputedStyle === 'function' ? getComputedStyle(vp) : null;
     const vpPadY = vpCs ? ((parseFloat(vpCs.paddingTop) || 0) + (parseFloat(vpCs.paddingBottom) || 0)) : 0;
     const colH = Math.max(160, Math.floor(vp.clientHeight - vpPadY));
-    const layoutSig = [frameW, colH, singleNext ? 1 : 0, cols.scrollWidth, cols.children.length, uiPref.font, uiPref.fsize, uiPref.lh, uiPref.assetFit].join('|');
+    const layoutSig = [frameW, colH, singleNext ? 1 : 0, cols.scrollWidth, cols.children.length, uiPref.font, uiPref.fsize, uiPref.lh, uiPref.assetFit, uiPref.assetFitScale].join('|');
     if (!jumpAuto && layoutSig === lastBookLayoutSig) return;
 
     const oldPad = document.getElementById('bookEndPad');
@@ -14534,7 +14564,7 @@ function renderWebApp() {
       cols.appendChild(pad);
     }
 
-    lastBookLayoutSig = [frameW, colH, singleNext ? 1 : 0, cols.scrollWidth, cols.children.length, uiPref.font, uiPref.fsize, uiPref.lh, uiPref.assetFit].join('|');
+    lastBookLayoutSig = [frameW, colH, singleNext ? 1 : 0, cols.scrollWidth, cols.children.length, uiPref.font, uiPref.fsize, uiPref.lh, uiPref.assetFit, uiPref.assetFitScale].join('|');
 
     if (bookAnchorMode === 'last-user') {
       const msgs = (lastState && lastState.snapshot && lastState.snapshot.messages) || [];
