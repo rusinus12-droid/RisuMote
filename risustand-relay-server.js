@@ -7560,9 +7560,16 @@ async function executeDirectModelTurn({
             signal,
         });
         if (signal && signal.aborted) throw makeDirectCancelError();
+        let effectiveAuditUserText = String(userText || '').trim();
+        if (!effectiveAuditUserText && Array.isArray(historyMessages) && historyMessages.length) {
+            const lastHistMsg = historyMessages[historyMessages.length - 1];
+            if (lastHistMsg && lastHistMsg.role === 'user') {
+                effectiveAuditUserText = String(lastHistMsg.raw || lastHistMsg.text || '').trim();
+            }
+        }
         const audit = auditDraftWithDeterministicGuards(draftRes && draftRes.text, {
             prevAssistantText: terminalTail,
-            userText,
+            userText: effectiveAuditUserText,
             personaName,
             isRpMode,
             intimateAssetMode,
@@ -7622,6 +7629,13 @@ async function finalizeDirectRequestMessages({ msgs, modAdapter = null, adapter 
 // (a request ending on the previous AI reply is treated as prefill by Claude/Gemini).
 const EMPTY_INPUT_CONTINUE_TEXT = '직전 상황을 이어서 묘사하세요.';
 const DIRECT_CANCEL_MESSAGE = '사용자가 응답 요청을 취소했습니다.';
+
+function snapshotEndsWithUserMessage(snap) {
+    const msgs = snap && Array.isArray(snap.messages) ? snap.messages : [];
+    if (!msgs.length) return false;
+    const last = msgs[msgs.length - 1];
+    return Boolean(last && last.role === 'user');
+}
 
 function makeDirectCancelError() {
     const err = new Error(DIRECT_CANCEL_MESSAGE);
@@ -11042,6 +11056,13 @@ function renderWebApp() {
   // Empty input = continue the scene (kept in sync with the relay's fallback text).
   const EMPTY_CONTINUE_TEXT = ${JSON.stringify(EMPTY_INPUT_CONTINUE_TEXT)};
   const COMPOSER_IDLE_PLACEHOLDER = '메시지를 입력하세요 (비워 두고 전송하면 이어서 묘사)';
+  const COMPOSER_REUSE_USER_PLACEHOLDER = '메시지를 입력하세요 (비워 두고 전송하면 마지막 유저 입력으로 응답 요청)';
+  function isSnapshotEndingWithUser(snap) {
+    const msgs = snap && Array.isArray(snap.messages) ? snap.messages : [];
+    if (!msgs.length) return false;
+    const last = msgs[msgs.length - 1];
+    return Boolean(last && last.role === 'user');
+  }
   let composerBusy = false;
   let inflightReplyRequest = null; // Promise of the send/reroll API call still in flight
   let lastSentInput = null; // { text } typed by the user, restored into the input box when the request is cancelled
@@ -12656,14 +12677,17 @@ function renderWebApp() {
     const btn = document.getElementById('sendBtn');
     const inp = document.getElementById('msgInput');
     const bar = document.getElementById('composerBar');
+    const reuseLastUser = isSnapshotEndingWithUser(lastState && lastState.snapshot);
     if (btn) {
       // While a reply is being generated the send button becomes the cancel button.
       btn.disabled = false;
       btn.classList.toggle('is-cancel', busy);
       btn.textContent = busy ? '취소' : '전송';
-      btn.title = busy ? '응답 요청 취소' : '전송 (비워 두면 직전 상황을 이어서 묘사)';
+      btn.title = busy
+        ? '응답 요청 취소'
+        : (reuseLastUser ? '전송 (비워 두면 마지막 유저 입력으로 응답 요청)' : '전송 (비워 두면 직전 상황을 이어서 묘사)');
     }
-    if (inp) inp.placeholder = busy ? 'RisuAI에 응답을 요청 중... (취소 가능)' : COMPOSER_IDLE_PLACEHOLDER;
+    if (inp) inp.placeholder = busy ? 'RisuAI에 응답을 요청 중... (취소 가능)' : (reuseLastUser ? COMPOSER_REUSE_USER_PLACEHOLDER : COMPOSER_IDLE_PLACEHOLDER);
     if (bar) bar.classList.toggle('is-busy', busy);
   }
 
@@ -16812,7 +16836,8 @@ function renderWebApp() {
     if (!text && !hasMsgs) return toast('먼저 메시지를 입력해 주세요.');
     if (composerBusy) return toast('응답을 생성하는 중입니다. 끝난 뒤에 보내거나 취소해 주세요.');
     const typedText = text;
-    const isContinue = !text;
+    const reuseLastUser = !text && isSnapshotEndingWithUser(snap);
+    const isContinue = !text && !reuseLastUser;
     if (isContinue) text = EMPTY_CONTINUE_TEXT;
     lastSentInput = { text: typedText };
     inp.value = '';
@@ -16820,7 +16845,7 @@ function renderWebApp() {
     markLocalRequestPending(true);
     armPendingReplyFollow(snap);
     const run = (async () => {
-      if (routerCfg && routerCfg.translator && routerCfg.translator.autoTranslateInput) {
+      if (text && routerCfg && routerCfg.translator && routerCfg.translator.autoTranslateInput) {
         toast('영어로 번역 후 전송 중...');
         const tr = await api('/api/translate', { method: 'POST', body: JSON.stringify({ text, direction: 'to_en' }) });
         if (tr.translated) text = tr.translated;
@@ -16834,7 +16859,7 @@ function renderWebApp() {
         pendingReplyTarget = null;
         toast('🍃 OOC 모드 활성 중: OOC 보관함에 질문 전송됨');
       } else {
-        toast(isContinue ? '직전 상황 이어서 묘사 요청됨' : '전송됨');
+        toast(reuseLastUser ? '마지막 유저 입력으로 응답 요청됨' : (isContinue ? '직전 상황 이어서 묘사 요청됨' : '전송됨'));
       }
       setTimeout(pollState, 350);
       setTimeout(pollState, 1200);
@@ -25641,8 +25666,13 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 let text = String(body.text ?? '').trim();
                 const charIndex = Number(body.charIndex);
                 const chatIndex = Number(body.chatIndex);
-                // Empty input on a chat that already has messages = "continue the scene"; send it as a real user line.
-                if (!text && state.snapshot && Array.isArray(state.snapshot.messages) && state.snapshot.messages.length) {
+                const snapMsgs = (state.snapshot && Array.isArray(state.snapshot.messages)) ? state.snapshot.messages : [];
+                const endsWithUser = snapshotEndsWithUserMessage(state.snapshot);
+                const reusedLastUser = Boolean(!text && endsWithUser);
+                // Empty input:
+                // - If the chat already ends with a user turn, keep text empty to reuse that trailing user turn without appending a duplicate message.
+                // - Otherwise (chat ends with a char/assistant turn), substitute EMPTY_INPUT_CONTINUE_TEXT so models get a real user turn instead of prefilling the previous AI reply.
+                if (!text && snapMsgs.length && !endsWithUser) {
                     text = EMPTY_INPUT_CONTINUE_TEXT;
                 }
 
@@ -25654,10 +25684,10 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     state.nativeRequestPendingSince = Date.now();
                     state.nativeRequestDispatched = false;
                     queueCommand('send_chat', { charIndex, chatIndex, text });
-                    return sendJson(res, 200, { ok: true, mode: 'native_risu' }, req);
+                    return sendJson(res, 200, { ok: true, mode: 'native_risu', sentText: text, reusedLastUser }, req);
                 }
 
-                if (!text && (!state.snapshot || !Array.isArray(state.snapshot.messages) || !state.snapshot.messages.length)) {
+                if (!text && !snapMsgs.length) {
                     return sendJson(res, 400, { error: '보낼 메시지를 입력해 주세요.' }, req);
                 }
                 if (state.directGenerating) {
@@ -25689,6 +25719,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 const activePresetForSend = resolveDirectPreset(config.directPresetId);
                 const effSendVars = resolveEffectiveToggleVars(activePresetForSend, snapView, config.remoteToggleValues);
                 if (isOocModeActiveFromVars(effSendVars)) {
+                    if (!text) {
+                        return sendJson(res, 400, { error: 'OOC 질문 내용을 입력해 주세요.' }, req);
+                    }
                     const oocPersonaCode = String(effSendVars.toggle_ooc_mode || '1') === '2' ? '2' : '1';
                     runCancellableDirectTurn('ooc', (run) => runDirectOocTurn({
                         charIndex,
@@ -25718,7 +25751,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     console.error('[DirectChat Error]', err.message);
                     state.lastDirectError = { message: err && err.message ? err.message : String(err), at: Date.now() };
                 });
-                return sendJson(res, 200, { ok: true, mode: 'direct_router', sentText: text }, req);
+                return sendJson(res, 200, { ok: true, mode: 'direct_router', sentText: text, reusedLastUser }, req);
             } catch (e) {
                 return sendJson(res, 500, { error: e.message }, req);
             }

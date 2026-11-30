@@ -6754,7 +6754,7 @@ test('empty input sends the continuation line, and reply requests can be cancell
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const { port } = server.address();
     const hdrs = { 'X-RisuStand-Token': tok, 'Content-Type': 'application/json' };
-    const pcPoll = async (isPcActive) => JSON.parse((await requestHttp(port, {
+    const pcPoll = async (isPcActive, messages = [{ index: 0, role: 'char', raw: 'Welcome.' }]) => JSON.parse((await requestHttp(port, {
         method: 'POST',
         path: '/api/pc/poll',
         headers: hdrs,
@@ -6762,7 +6762,7 @@ test('empty input sends the continuation line, and reply requests can be cancell
             bridgeVersion: '2.0.0',
             generating: false,
             supportsBatchCommands: true,
-            catalog: { characters: [{ index: 0, name: 'TestChar', chats: [{ index: 0, id: 'c0', name: 'Chat 1', msgCount: 1 }] }] },
+            catalog: { characters: [{ index: 0, name: 'TestChar', chats: [{ index: 0, id: 'c0', name: 'Chat 1', msgCount: messages.length }] }] },
             snapshot: {
                 charIndex: 0,
                 chatIndex: 0,
@@ -6771,8 +6771,8 @@ test('empty input sends the continuation line, and reply requests can be cancell
                 isPcActive,
                 chatVariables: {},
                 charContext: { name: 'TestChar', desc: '' },
-                totalMessages: 1,
-                messages: [{ index: 0, role: 'char', raw: 'Welcome.' }],
+                totalMessages: messages.length,
+                messages,
             },
         }),
     })).body);
@@ -6787,16 +6787,19 @@ test('empty input sends the continuation line, and reply requests can be cancell
     const post = (p, body) => requestHttp(port, { method: 'POST', path: p, headers: hdrs, body: JSON.stringify(body) });
 
     try {
-        // Web app carries the same continuation text as the relay fallback
+        // Web app carries the same continuation text as the relay fallback and detects trailing user turns
         const page = await requestHttp(port, { path: '/' });
         assert.ok(page.body.includes(`const EMPTY_CONTINUE_TEXT = ${JSON.stringify(CONTINUE_TEXT)};`));
+        assert.ok(page.body.includes('isSnapshotEndingWithUser'));
 
         await pcPoll(false);
 
-        // 1) Empty input -> model gets a real trailing user turn with the continuation line, and it is persisted
+        // 1) Empty input when ending on char -> model gets a real trailing user turn with the continuation line, and it is persisted
         const sendRes = await post('/api/chat/send', { charIndex: 0, chatIndex: 0, text: '' });
         assert.equal(sendRes.status, 200);
-        assert.equal(JSON.parse(sendRes.body).sentText, CONTINUE_TEXT);
+        const sendJson1 = JSON.parse(sendRes.body);
+        assert.equal(sendJson1.sentText, CONTINUE_TEXT);
+        assert.equal(sendJson1.reusedLastUser, false);
         await waitIdle();
         assert.equal(captured.length, 1);
         const sentMsgs = captured[0].messages;
@@ -6808,13 +6811,42 @@ test('empty input sends the continuation line, and reply requests can be cancell
         assert.equal(append1.payload.messages[0].role, 'user');
         assert.equal(append1.payload.messages[0].data, CONTINUE_TEXT);
 
+        // 1b) Empty input when already ending on a user turn -> reuse that trailing user message without appending a continuation line
+        await pcPoll(false, [
+            { index: 0, role: 'char', raw: 'Welcome.' },
+            { index: 1, role: 'user', raw: 'Existing user turn.' },
+        ]);
+        const reuseSendRes = await post('/api/chat/send', { charIndex: 0, chatIndex: 0, text: '' });
+        assert.equal(reuseSendRes.status, 200);
+        const reuseSendJson = JSON.parse(reuseSendRes.body);
+        assert.equal(reuseSendJson.sentText, '');
+        assert.equal(reuseSendJson.reusedLastUser, true);
+        await waitIdle();
+        assert.equal(captured.length, 2);
+        const reuseMsgs = captured[1].messages;
+        assert.equal(reuseMsgs[reuseMsgs.length - 1].role, 'user');
+        assert.equal(reuseMsgs[reuseMsgs.length - 1].content, 'Existing user turn.');
+        assert.ok(!reuseMsgs.some((m) => String(m.content || '').includes(CONTINUE_TEXT)), 'reused user turn must not inject continuation text');
+        const pollReuse = await pcPoll(false, [
+            { index: 0, role: 'char', raw: 'Welcome.' },
+            { index: 1, role: 'user', raw: 'Existing user turn.' },
+        ]);
+        const appendReuse = (pollReuse.commands || []).find((c) => c.type === 'append_messages');
+        assert.ok(appendReuse, 'assistant reply should be queued');
+        assert.equal(appendReuse.payload.messages.length, 1, 'must only append the assistant reply, not a duplicate user turn');
+        assert.equal(appendReuse.payload.messages[0].role, 'char');
+        assert.equal(appendReuse.payload.messages[0].data, 'Continued scene.');
+
+        // Reset snapshot to ending on char for the cancel sub-tests below
+        await pcPoll(false);
+
         // 2) Nothing to cancel
         assert.equal((await post('/api/chat/cancel', {})).status, 409);
 
         // 3) Cancel an in-flight direct-router request: no reply is persisted and no error is surfaced
         assert.equal((await post('/api/chat/send', { charIndex: 0, chatIndex: 0, text: 'SLOW please' })).status, 200);
-        for (let i = 0; i < 100 && captured.length < 2; i += 1) await new Promise((r) => setTimeout(r, 20));
-        assert.equal(captured.length, 2, 'slow request should reach the model before cancelling');
+        for (let i = 0; i < 100 && captured.length < 3; i += 1) await new Promise((r) => setTimeout(r, 20));
+        assert.equal(captured.length, 3, 'slow request should reach the model before cancelling');
         const cancelRes = await post('/api/chat/cancel', {});
         assert.equal(cancelRes.status, 200);
         const cancelJson = JSON.parse(cancelRes.body);

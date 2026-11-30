@@ -868,15 +868,16 @@ test('Relay server includes book page jump UI and valid client script', async ()
             req.end();
         });
 
-        // Establish active PC snapshot
+        // Establish active PC snapshot ending on a character reply
         await reqJson('POST', '/api/pc/poll', {
             bridgeVersion: '2.0.0', generating: false, supportsBatchCommands: true,
-            snapshot: { charIndex: 0, chatIndex: 0, isPcActive: true, messages: [{ index: 0, role: 'user', text: 'hello' }] },
+            snapshot: { charIndex: 0, chatIndex: 0, isPcActive: true, messages: [{ index: 0, role: 'char', text: 'hello' }] },
         });
         // Empty send becomes the "continue the scene" line and sets generating: true until PC poll completes post-dispatch
         const sendRes = await reqJson('POST', '/api/chat/send', { charIndex: 0, chatIndex: 0, text: '' });
         assert.equal(sendRes.status, 200);
         assert.equal(sendRes.json.mode, 'native_risu');
+        assert.equal(sendRes.json.reusedLastUser, false);
         const stBefore = await reqJson('GET', '/api/state');
         assert.equal(stBefore.json.generating, true);
 
@@ -891,6 +892,24 @@ test('Relay server includes book page jump UI and valid client script', async ()
         await reqJson('POST', '/api/pc/poll', { bridgeVersion: '2.0.0', generating: false, supportsBatchCommands: true });
         const stDone = await reqJson('GET', '/api/state');
         assert.equal(stDone.json.generating, false);
+
+        // Snapshot ending on an existing user message -> empty send keeps payload.text empty to reuse it
+        await reqJson('POST', '/api/pc/poll', {
+            bridgeVersion: '2.0.0', generating: false, supportsBatchCommands: true,
+            snapshot: {
+                charIndex: 0, chatIndex: 0, isPcActive: true,
+                messages: [{ index: 0, role: 'char', text: 'hello' }, { index: 1, role: 'user', text: 'existing user message' }],
+            },
+        });
+        const reuseRes = await reqJson('POST', '/api/chat/send', { charIndex: 0, chatIndex: 0, text: '' });
+        assert.equal(reuseRes.status, 200);
+        assert.equal(reuseRes.json.mode, 'native_risu');
+        assert.equal(reuseRes.json.reusedLastUser, true);
+        assert.equal(reuseRes.json.sentText, '');
+        const pollReuse = await reqJson('POST', '/api/pc/poll', { bridgeVersion: '2.0.0', generating: false, supportsBatchCommands: true });
+        assert.equal(pollReuse.json.commands[0].type, 'send_chat');
+        assert.equal(pollReuse.json.commands[0].payload.text, '');
+        await reqJson('POST', '/api/pc/poll', { bridgeVersion: '2.0.0', generating: false, supportsBatchCommands: true });
     } finally {
         await new Promise((r) => server.close(r));
     }
