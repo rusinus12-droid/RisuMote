@@ -873,7 +873,7 @@ test('Relay server includes book page jump UI and valid client script', async ()
             bridgeVersion: '2.0.0', generating: false, supportsBatchCommands: true,
             snapshot: { charIndex: 0, chatIndex: 0, isPcActive: true, messages: [{ index: 0, role: 'user', text: 'hello' }] },
         });
-        // Empty retry send succeeds and sets generating: true until PC poll completes post-dispatch
+        // Empty send becomes the "continue the scene" line and sets generating: true until PC poll completes post-dispatch
         const sendRes = await reqJson('POST', '/api/chat/send', { charIndex: 0, chatIndex: 0, text: '' });
         assert.equal(sendRes.status, 200);
         assert.equal(sendRes.json.mode, 'native_risu');
@@ -883,7 +883,7 @@ test('Relay server includes book page jump UI and valid client script', async ()
         // PC picks up command
         const poll1 = await reqJson('POST', '/api/pc/poll', { bridgeVersion: '2.0.0', generating: false, supportsBatchCommands: true });
         assert.equal(poll1.json.commands[0].type, 'send_chat');
-        assert.equal(poll1.json.commands[0].payload.text, '');
+        assert.equal(poll1.json.commands[0].payload.text, '직전 상황을 이어서 묘사하세요.');
         const stWhile = await reqJson('GET', '/api/state');
         assert.equal(stWhile.json.generating, true);
 

@@ -1274,6 +1274,8 @@ const state = {
     nativeRequestPendingSince: 0,
     nativeRequestDispatched: false,
     directGenerating: false,
+    directRun: null, // { id, kind, ctrl, startedAt } while a direct-router turn is in flight (cancellable)
+    lastDirectRun: null, // { id, kind, outcome: 'done' | 'cancelled' | 'error', at }
     lastDirectError: null,
     lastTriggerEvent: null,
     catalogVersion: 0,
@@ -7315,6 +7317,7 @@ async function executeDirectModelTurn({
     chatIndex,
     source = 'direct_chat',
     adapter = null,
+    signal = null,
 }) {
     const charName = String((snap && (snap.charName || (snap.charContext && snap.charContext.name))) || '');
     const personaName = String((snap && snap.charContext && snap.charContext.personaName) || 'User');
@@ -7348,7 +7351,9 @@ async function executeDirectModelTurn({
             charName,
             presetTemperature,
             presetMaxTokens: Math.min(4096, Number(presetMaxTokens) || 4096),
+            signal,
         });
+        if (signal && signal.aborted) throw makeDirectCancelError();
         const audit = auditDraftWithDeterministicGuards(draftRes && draftRes.text, {
             prevAssistantText: terminalTail,
             userText,
@@ -7377,6 +7382,7 @@ async function executeDirectModelTurn({
         presetTemperature,
         presetMaxTokens,
         interceptBody: adapter ? (b, t) => adapter.runBodyIntercepters(b, t) : undefined,
+        signal,
     });
 }
 
@@ -7406,7 +7412,52 @@ async function finalizeDirectRequestMessages({ msgs, modAdapter = null, adapter 
 }
 
 // ================= Direct Remote Chat (for non-PC-active chars) =================
-async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = state.snapshot) {
+// Sent in place of an empty input so every model gets a real user turn to continue from
+// (a request ending on the previous AI reply is treated as prefill by Claude/Gemini).
+const EMPTY_INPUT_CONTINUE_TEXT = '직전 상황을 이어서 묘사하세요.';
+const DIRECT_CANCEL_MESSAGE = '사용자가 응답 요청을 취소했습니다.';
+
+function makeDirectCancelError() {
+    const err = new Error(DIRECT_CANCEL_MESSAGE);
+    err.code = 'RS_DIRECT_CANCELLED';
+    return err;
+}
+
+function isDirectCancelError(err) {
+    return Boolean(err && err.code === 'RS_DIRECT_CANCELLED');
+}
+
+function isDirectRunCancelled(run) {
+    return Boolean(run && run.ctrl && run.ctrl.signal.aborted);
+}
+
+function throwIfDirectRunCancelled(run) {
+    if (isDirectRunCancelled(run)) throw makeDirectCancelError();
+}
+
+// Wraps a direct-router turn so /api/chat/cancel can abort it. Nothing is persisted before the
+// reply is ready, so a cancel that lands before the commit leaves the chat untouched.
+async function runCancellableDirectTurn(kind, fn) {
+    const run = { id: crypto.randomBytes(6).toString('hex'), kind, ctrl: new AbortController(), startedAt: Date.now() };
+    state.directRun = run;
+    let outcome = 'error';
+    try {
+        const out = await fn(run);
+        outcome = 'done';
+        return out;
+    } catch (err) {
+        if (isDirectRunCancelled(run)) {
+            outcome = 'cancelled';
+            throw makeDirectCancelError();
+        }
+        throw err;
+    } finally {
+        if (state.directRun === run) state.directRun = null;
+        state.lastDirectRun = { id: run.id, kind, outcome, at: Date.now() };
+    }
+}
+
+async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = state.snapshot, run = null) {
     const profile = getActiveProfile();
     if (!profile) {
         throw new Error('PC에서 현재 열려있지 않은 봇과 대화하려면 [모델/번역] 탭에서 활성 모델 프로필을 먼저 설정해야 합니다.');
@@ -7518,6 +7569,7 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
         console.log(`[DirectChat] char#${charIndex} chat#${chatIndex} via ${profile.name} (${profile.model}) preset=${preset ? preset.name : 'off'} hist=${history.length}/${sourceHistory.length}(${normalizeDirectHistoryMode(config.directHistoryMode)}) pipe=${normalizeDirectPipelineMode(config.directPipelineMode)}${adapter ? ' +plugins' : ''}`);
         let result;
         try {
+            throwIfDirectRunCancelled(run);
             result = await executeDirectModelTurn({
                 profile,
                 preset,
@@ -7530,7 +7582,9 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
                 chatIndex,
                 source: 'direct_chat',
                 adapter,
+                signal: run ? run.ctrl.signal : null,
             });
+            throwIfDirectRunCancelled(run);
         } catch (err) {
             if (adapter) adapter.unstageUserTurnMessage();
             throw err;
@@ -7544,6 +7598,11 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
             finalReply = await adapter.runAfterRequest(finalReply, 'model');
         }
         finalReply = dedupeTrailingStatusLines(finalReply);
+        // Last cancel checkpoint: past this point the reply is written into the chat.
+        if (isDirectRunCancelled(run)) {
+            if (adapter) adapter.unstageUserTurnMessage();
+            throwIfDirectRunCancelled(run);
+        }
 
         if (adapter) {
             const tCtxPre = adapter.getTurnContext();
@@ -7624,7 +7683,7 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
     }
 }
 
-async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = state.snapshot) {
+async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = state.snapshot, run = null) {
     const profile = getActiveProfile();
     if (!profile) {
         throw new Error('PC에서 현재 열려있지 않은 봇을 리롤하려면 [모델/번역] 탭에서 활성 모델 프로필을 먼저 설정해야 합니다.');
@@ -7708,6 +7767,7 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
 
             const finalMsgs = applyPromptOverride(msgs, profile);
             console.log(`[DirectReroll] char#${charIndex} chat#${chatIndex} msg#${msgIndex} via ${profile.name} (${profile.model}) preset=${preset ? preset.name : 'off'} hist=${prior.length}/${sourcePrior.length}${adapter ? ' +plugins' : ''}`);
+            throwIfDirectRunCancelled(run);
             const result = await executeDirectModelTurn({
                 profile,
                 preset,
@@ -7720,6 +7780,7 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
                 chatIndex,
                 source: 'direct_reroll',
                 adapter,
+                signal: run ? run.ctrl.signal : null,
             });
             finalReply = result.text;
             if (modAdapter) {
@@ -7729,6 +7790,8 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
                 finalReply = await adapter.runAfterRequest(finalReply, 'model');
             }
             finalReply = dedupeTrailingStatusLines(finalReply);
+            // Last cancel checkpoint before the rerolled reply replaces the old one (catch restores the tail).
+            throwIfDirectRunCancelled(run);
         } catch (err) {
             if (adapter) {
                 restoreRerollTail(adapter.getTurnContext().chatObj, null);
@@ -9275,6 +9338,7 @@ function renderWebApp() {
   }
   .send-btn:active { transform: scale(0.95); }
   .send-btn:disabled { opacity:0.4; cursor:default; }
+  .send-btn.is-cancel { background:var(--danger); color:#fff; }
 
   /* ===== Bottom Nav ===== */
   :where(#app) > nav.tabbar .nav-logo { display:none; }
@@ -9779,8 +9843,8 @@ function renderWebApp() {
   <div class="composer" id="composerBar" style="display:none;">
     <div id="liveGenBar" class="live-gen-bar" aria-live="polite"></div>
     <button class="pill" id="inTrBtn" title="입력 한→영 자동 번역">한→영</button>
-    <textarea id="msgInput" rows="1" placeholder="메시지를 입력하세요..."></textarea>
-    <button class="send-btn" id="sendBtn">전송</button>
+    <textarea id="msgInput" rows="1" placeholder="메시지를 입력하세요 (비워 두고 전송하면 이어서 묘사)"></textarea>
+    <button class="send-btn" id="sendBtn" title="전송 (비워 두면 직전 상황을 이어서 묘사)">전송</button>
   </div>
 
   <!-- TAB 2: HOME (DASHBOARD & BOT LIBRARY) -->
@@ -10489,6 +10553,13 @@ function renderWebApp() {
   let lastDirectErrAt = 0;
   let localRequestPending = false;
   let localRequestTimer = null;
+  // Empty input = continue the scene (kept in sync with the relay's fallback text).
+  const EMPTY_CONTINUE_TEXT = ${JSON.stringify(EMPTY_INPUT_CONTINUE_TEXT)};
+  const COMPOSER_IDLE_PLACEHOLDER = '메시지를 입력하세요 (비워 두고 전송하면 이어서 묘사)';
+  let composerBusy = false;
+  let inflightReplyRequest = null; // Promise of the send/reroll API call still in flight
+  let lastSentInput = null; // { text } typed by the user, restored into the input box when the request is cancelled
+  let awaitingCancelRunId = '';
   let pollTimer = null;
   let isStatePolling = false;
   let knownCatalogVer = -1;
@@ -12094,11 +12165,18 @@ function renderWebApp() {
 
   function syncComposerBusy(isBusy) {
     const busy = Boolean(isBusy);
+    composerBusy = busy;
     const btn = document.getElementById('sendBtn');
     const inp = document.getElementById('msgInput');
     const bar = document.getElementById('composerBar');
-    if (btn) btn.disabled = busy;
-    if (inp) inp.placeholder = busy ? 'RisuAI에 응답을 요청 중...' : '메시지를 입력하세요...';
+    if (btn) {
+      // While a reply is being generated the send button becomes the cancel button.
+      btn.disabled = false;
+      btn.classList.toggle('is-cancel', busy);
+      btn.textContent = busy ? '취소' : '전송';
+      btn.title = busy ? '응답 요청 취소' : '전송 (비워 두면 직전 상황을 이어서 묘사)';
+    }
+    if (inp) inp.placeholder = busy ? 'RisuAI에 응답을 요청 중... (취소 가능)' : COMPOSER_IDLE_PLACEHOLDER;
     if (bar) bar.classList.toggle('is-busy', busy);
   }
 
@@ -12616,6 +12694,15 @@ function renderWebApp() {
       pendingReplyTarget = null;
       if (localRequestTimer) { clearTimeout(localRequestTimer); localRequestTimer = null; }
       toast('응답 오류: ' + (st.lastDirectError.message || '실패'));
+    }
+    if (awaitingCancelRunId && st.lastDirectRun && st.lastDirectRun.id === awaitingCancelRunId) {
+      if (st.lastDirectRun.outcome === 'cancelled') {
+        onReplyRequestCancelled(st.lastDirectRun.kind);
+      } else {
+        awaitingCancelRunId = '';
+        lastSentInput = null;
+        if (st.lastDirectRun.outcome === 'done') toast('취소가 늦어 응답이 이미 저장되었습니다. 필요하면 삭제나 ⏪ 롤백을 사용하세요.');
+      }
     }
     if (st.lastTriggerEvent && st.lastTriggerEvent.id && st.lastTriggerEvent.id !== lastHandledTriggerEventId) {
       markTriggerEventHandled(st.lastTriggerEvent.id);
@@ -14825,15 +14912,21 @@ function renderWebApp() {
       const snap = lastState && lastState.snapshot;
       if (!snap || snap.charIndex < 0) return;
       const msgIndex = Number(rerollBtn.getAttribute('data-reroll-msg'));
+      if (composerBusy) { toast('응답을 생성하는 중입니다. 끝난 뒤에 다시 시도하거나 취소해 주세요.'); return; }
+      lastSentInput = null;
       markLocalRequestPending(true);
+      const run = api('/api/chat/reroll', { method: 'POST', body: JSON.stringify({ charIndex: snap.charIndex, chatIndex: snap.chatIndex, msgIndex }) });
+      inflightReplyRequest = run;
       try {
-        await api('/api/chat/reroll', { method: 'POST', body: JSON.stringify({ charIndex: snap.charIndex, chatIndex: snap.chatIndex, msgIndex }) });
-        toast('응답 다시 생성 중...');
+        await run;
+        toast('응답 다시 생성 중... (취소 가능)');
         setTimeout(pollState, 350);
         setTimeout(pollState, 1200);
       } catch (err) {
         markLocalRequestPending(false);
         toast('리롤 오류: ' + err.message);
+      } finally {
+        if (inflightReplyRequest === run) inflightReplyRequest = null;
       }
       return;
     }
@@ -16160,27 +16253,83 @@ function renderWebApp() {
     if (!snap || snap.charIndex < 0) return toast('먼저 봇을 선택해 주세요.');
     const hasMsgs = Array.isArray(snap.messages) && snap.messages.length > 0;
     if (!text && !hasMsgs) return toast('먼저 메시지를 입력해 주세요.');
+    if (composerBusy) return toast('응답을 생성하는 중입니다. 끝난 뒤에 보내거나 취소해 주세요.');
+    const typedText = text;
+    const isContinue = !text;
+    if (isContinue) text = EMPTY_CONTINUE_TEXT;
+    lastSentInput = { text: typedText };
     inp.value = '';
     autoGrowInput();
     markLocalRequestPending(true);
     armPendingReplyFollow(snap);
-    try {
-      if (text && routerCfg && routerCfg.translator && routerCfg.translator.autoTranslateInput) {
+    const run = (async () => {
+      if (routerCfg && routerCfg.translator && routerCfg.translator.autoTranslateInput) {
         toast('영어로 번역 후 전송 중...');
         const tr = await api('/api/translate', { method: 'POST', body: JSON.stringify({ text, direction: 'to_en' }) });
         if (tr.translated) text = tr.translated;
       }
       await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ charIndex: snap.charIndex, chatIndex: snap.chatIndex, text }) });
-      toast(text ? '전송됨' : '응답 재요청 중...');
+    })();
+    inflightReplyRequest = run;
+    try {
+      await run;
+      toast(isContinue ? '직전 상황 이어서 묘사 요청됨' : '전송됨');
       setTimeout(pollState, 350);
       setTimeout(pollState, 1200);
     } catch (e) {
       pendingReplyTarget = null;
+      lastSentInput = null;
       markLocalRequestPending(false);
+      if (typedText && !inp.value) { inp.value = typedText; autoGrowInput(); }
       toast('전송 오류: ' + e.message);
+    } finally {
+      if (inflightReplyRequest === run) inflightReplyRequest = null;
     }
   }
-  document.getElementById('sendBtn').onclick = sendMessage;
+
+  async function cancelReplyRequest() {
+    const btn = document.getElementById('sendBtn');
+    if (btn) btn.disabled = true;
+    toast('응답 요청 취소 중...');
+    try {
+      // A cancel pressed right after send must not overtake the send request itself.
+      if (inflightReplyRequest) { try { await inflightReplyRequest; } catch (_) {} }
+      const res = await api('/api/chat/cancel', { method: 'POST', body: '{}' });
+      if (res && res.cancelled) {
+        onReplyRequestCancelled(res.kind);
+      } else if (res && res.pending) {
+        awaitingCancelRunId = String(res.runId || '');
+        toast('취소를 요청했습니다. 진행 중인 단계가 끝나는 대로 중단됩니다.');
+      } else {
+        lastSentInput = null;
+        toast('응답이 이미 저장되어 취소할 수 없습니다. 필요하면 삭제나 ⏪ 롤백을 사용하세요.');
+        setTimeout(pollState, 200);
+      }
+    } catch (err) {
+      toast('취소 실패: ' + (err && err.message ? err.message : String(err)));
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function onReplyRequestCancelled(kind) {
+    awaitingCancelRunId = '';
+    pendingReplyTarget = null;
+    markLocalRequestPending(false);
+    const inp = document.getElementById('msgInput');
+    if (kind !== 'reroll' && lastSentInput && lastSentInput.text && inp && !inp.value) {
+      inp.value = lastSentInput.text;
+      autoGrowInput();
+    }
+    lastSentInput = null;
+    toast(kind === 'reroll' ? '리롤을 취소했습니다.' : '응답 요청을 취소했습니다.');
+    setTimeout(pollState, 200);
+  }
+
+  document.getElementById('sendBtn').onclick = () => {
+    if (composerBusy) cancelReplyRequest();
+    else sendMessage();
+  };
   function autoGrowInput() {
     const inp = document.getElementById('msgInput');
     inp.style.height = 'auto';
@@ -23776,6 +23925,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 directGenerating: state.directGenerating,
                 liveGeneration: getLiveGenerationSnapshot(),
                 lastDirectError: state.lastDirectError,
+                lastDirectRun: state.lastDirectRun,
                 lastTriggerEvent: state.lastTriggerEvent,
                 catalogVersion: state.catalogVersion,
                 snapshotVersion: state.snapshotVersion,
@@ -24120,9 +24270,13 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             if (!requireAuth(req, res)) return;
             try {
                 const body = JSON.parse((await readBody(req)) || '{}');
-                const text = String(body.text ?? '').trim();
+                let text = String(body.text ?? '').trim();
                 const charIndex = Number(body.charIndex);
                 const chatIndex = Number(body.chatIndex);
+                // Empty input on a chat that already has messages = "continue the scene"; send it as a real user line.
+                if (!text && state.snapshot && Array.isArray(state.snapshot.messages) && state.snapshot.messages.length) {
+                    text = EMPTY_INPUT_CONTINUE_TEXT;
+                }
 
                 const hasRelayProfile = Boolean(getActiveProfile());
                 const hasBackendPlugins = Boolean(pluginAdapter && pluginAdapter.hasEnabledPlugins());
@@ -24164,14 +24318,49 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 };
 
                 // Non-PC-active character: execute via Relay Router & persist back to RisuAI DB
-                runDirectRemoteChat(charIndex, chatIndex, text, snapView).catch((err) => {
+                runCancellableDirectTurn('chat', (run) => runDirectRemoteChat(charIndex, chatIndex, text, snapView, run)).catch((err) => {
+                    if (isDirectCancelError(err)) {
+                        console.log(`[DirectChat] char#${charIndex} chat#${chatIndex} cancelled by user`);
+                        return;
+                    }
                     console.error('[DirectChat Error]', err.message);
                     state.lastDirectError = { message: err && err.message ? err.message : String(err), at: Date.now() };
                 });
-                return sendJson(res, 200, { ok: true, mode: 'direct_router' }, req);
+                return sendJson(res, 200, { ok: true, mode: 'direct_router', sentText: text }, req);
             } catch (e) {
                 return sendJson(res, 500, { error: e.message }, req);
             }
+        }
+
+        // 6a) Cancel an in-flight reply request (send or reroll)
+        if (pathname === '/api/chat/cancel' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            const run = state.directRun;
+            if (run) {
+                if (!run.ctrl.signal.aborted) run.ctrl.abort(makeDirectCancelError());
+                // Wait briefly for the turn to unwind so the client learns whether the cancel landed before the commit.
+                const deadline = Date.now() + 5000;
+                while (state.directRun === run && Date.now() < deadline) {
+                    await new Promise((r) => setTimeout(r, 40));
+                }
+                const last = state.lastDirectRun && state.lastDirectRun.id === run.id ? state.lastDirectRun : null;
+                if (!last) {
+                    return sendJson(res, 202, { ok: true, mode: 'direct_router', kind: run.kind, runId: run.id, cancelled: false, pending: true }, req);
+                }
+                return sendJson(res, 200, { ok: true, mode: 'direct_router', kind: run.kind, runId: run.id, cancelled: last.outcome === 'cancelled', outcome: last.outcome }, req);
+            }
+            // PC-active native request that the PC has not picked up yet: just drop it from the queue.
+            const qIdx = state.commandQueue.findIndex((c) => c && (c.type === 'send_chat' || c.type === 'reroll_message'));
+            if (qIdx >= 0) {
+                const [dropped] = state.commandQueue.splice(qIdx, 1);
+                state.nativeRequestPendingSince = 0;
+                state.nativeRequestDispatched = false;
+                return sendJson(res, 200, { ok: true, mode: 'native_risu', kind: dropped.type === 'send_chat' ? 'chat' : 'reroll', cancelled: true }, req);
+            }
+            if (state.nativeRequestDispatched || state.generating) {
+                return sendJson(res, 409, { error: 'PC RisuAI가 이미 응답을 생성 중이라 원격으로 취소할 수 없습니다. PC RisuAI에서 중지해 주세요.' }, req);
+            }
+            return sendJson(res, 409, { error: '취소할 응답 요청이 없습니다.' }, req);
         }
 
         // 6b) Smart Chat Reroll (Native RisuAI for PC-active bot, Direct Router for other bots)
@@ -24222,7 +24411,11 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     chatVariables: state.snapshot.chatVariables ? { ...state.snapshot.chatVariables } : {},
                 };
 
-                runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView).catch((err) => {
+                runCancellableDirectTurn('reroll', (run) => runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView, run)).catch((err) => {
+                    if (isDirectCancelError(err)) {
+                        console.log(`[DirectReroll] char#${charIndex} chat#${chatIndex} msg#${msgIndex} cancelled by user`);
+                        return;
+                    }
                     console.error('[DirectReroll Error]', err.message);
                     state.lastDirectError = { message: err && err.message ? err.message : String(err), at: Date.now() };
                 });

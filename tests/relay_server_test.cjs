@@ -6628,3 +6628,156 @@ test('two_pass Pass 1 prioritizes character lore, lorebook, ARAYA memory, and la
     assert.ok(pass2Dir.includes('CANON & CONTINUITY OVERRIDE:'), 'Pass 2 directive must include CANON & CONTINUITY OVERRIDE');
     assert.ok(pass2Dir.includes('preserve valid forward plot progress'), 'Pass 2 directive must qualify plot preservation with valid');
 });
+
+test('empty input sends the continuation line, and reply requests can be cancelled (direct router + queued native)', async () => {
+    const CONTINUE_TEXT = '직전 상황을 이어서 묘사하세요.';
+    const captured = [];
+    const pendingTimers = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            captured.push(body);
+            const lastUser = [...(body.messages || [])].reverse().find((m) => m && m.role === 'user');
+            const reply = () => {
+                if (res.writableEnded || res.destroyed) return;
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({
+                    id: 'cancel-test',
+                    model: body.model || 'mock-model',
+                    choices: [{ index: 0, message: { role: 'assistant', content: 'Continued scene.' }, finish_reason: 'stop' }],
+                }));
+            };
+            if (lastUser && String(lastUser.content || '').includes('SLOW')) pendingTimers.push(setTimeout(reply, 3000));
+            else reply();
+        });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const upstreamPort = upstream.address().port;
+
+    const tok = 'cancel-test-token';
+    const server = relay.createRelayServer({
+        token: tok,
+        configOverride: {
+            activeProfileId: 'mock-c',
+            directPresetId: 'off',
+            remoteDirectOnly: false,
+            remoteToggleValues: {},
+            presetToggles: [],
+            profiles: [{
+                id: 'mock-c',
+                name: 'MockCancel',
+                providerType: 'openai_compat',
+                baseUrl: `http://127.0.0.1:${upstreamPort}/v1/chat/completions`,
+                apiKey: 'mock-key',
+                model: 'mock-model',
+                temperature: '',
+                maxTokens: '',
+                overrideMode: 'off',
+                systemOverride: '',
+            }],
+            translator: { useActiveProfile: true, autoTranslateOutput: false, autoTranslateInput: false },
+        },
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const hdrs = { 'X-RisuStand-Token': tok, 'Content-Type': 'application/json' };
+    const pcPoll = async (isPcActive) => JSON.parse((await requestHttp(port, {
+        method: 'POST',
+        path: '/api/pc/poll',
+        headers: hdrs,
+        body: JSON.stringify({
+            bridgeVersion: '2.0.0',
+            generating: false,
+            supportsBatchCommands: true,
+            catalog: { characters: [{ index: 0, name: 'TestChar', chats: [{ index: 0, id: 'c0', name: 'Chat 1', msgCount: 1 }] }] },
+            snapshot: {
+                charIndex: 0,
+                chatIndex: 0,
+                charName: 'TestChar',
+                chatName: 'Chat 1',
+                isPcActive,
+                chatVariables: {},
+                charContext: { name: 'TestChar', desc: '' },
+                totalMessages: 1,
+                messages: [{ index: 0, role: 'char', raw: 'Welcome.' }],
+            },
+        }),
+    })).body);
+    const getState = async () => JSON.parse((await requestHttp(port, { path: '/api/state', headers: hdrs })).body);
+    const waitIdle = async () => {
+        for (let i = 0; i < 100; i += 1) {
+            if (!(await getState()).directGenerating) return;
+            await new Promise((r) => setTimeout(r, 30));
+        }
+        throw new Error('direct generation did not finish');
+    };
+    const post = (p, body) => requestHttp(port, { method: 'POST', path: p, headers: hdrs, body: JSON.stringify(body) });
+
+    try {
+        // Web app carries the same continuation text as the relay fallback
+        const page = await requestHttp(port, { path: '/' });
+        assert.ok(page.body.includes(`const EMPTY_CONTINUE_TEXT = ${JSON.stringify(CONTINUE_TEXT)};`));
+
+        await pcPoll(false);
+
+        // 1) Empty input -> model gets a real trailing user turn with the continuation line, and it is persisted
+        const sendRes = await post('/api/chat/send', { charIndex: 0, chatIndex: 0, text: '' });
+        assert.equal(sendRes.status, 200);
+        assert.equal(JSON.parse(sendRes.body).sentText, CONTINUE_TEXT);
+        await waitIdle();
+        assert.equal(captured.length, 1);
+        const sentMsgs = captured[0].messages;
+        assert.equal(sentMsgs[sentMsgs.length - 1].role, 'user');
+        assert.equal(sentMsgs[sentMsgs.length - 1].content, CONTINUE_TEXT);
+        const poll1 = await pcPoll(false);
+        const append1 = (poll1.commands || []).find((c) => c.type === 'append_messages');
+        assert.ok(append1, 'continuation turn should be queued for the PC');
+        assert.equal(append1.payload.messages[0].role, 'user');
+        assert.equal(append1.payload.messages[0].data, CONTINUE_TEXT);
+
+        // 2) Nothing to cancel
+        assert.equal((await post('/api/chat/cancel', {})).status, 409);
+
+        // 3) Cancel an in-flight direct-router request: no reply is persisted and no error is surfaced
+        assert.equal((await post('/api/chat/send', { charIndex: 0, chatIndex: 0, text: 'SLOW please' })).status, 200);
+        for (let i = 0; i < 100 && captured.length < 2; i += 1) await new Promise((r) => setTimeout(r, 20));
+        assert.equal(captured.length, 2, 'slow request should reach the model before cancelling');
+        const cancelRes = await post('/api/chat/cancel', {});
+        assert.equal(cancelRes.status, 200);
+        const cancelJson = JSON.parse(cancelRes.body);
+        assert.equal(cancelJson.cancelled, true);
+        assert.equal(cancelJson.kind, 'chat');
+        const stAfter = await getState();
+        assert.equal(stAfter.directGenerating, false);
+        assert.equal(stAfter.lastDirectError, null);
+        assert.equal(stAfter.lastDirectRun.outcome, 'cancelled');
+        const poll2 = await pcPoll(false);
+        assert.equal((poll2.commands || []).some((c) => c.type === 'append_messages'), false, 'cancelled turn must not be persisted');
+
+        // 4) PC-active native request still in the queue -> dropped
+        await pcPoll(true);
+        assert.equal(JSON.parse((await post('/api/chat/send', { charIndex: 0, chatIndex: 0, text: 'native hi' })).body).mode, 'native_risu');
+        const nCancel = await post('/api/chat/cancel', {});
+        assert.equal(nCancel.status, 200);
+        const nJson = JSON.parse(nCancel.body);
+        assert.deepEqual({ mode: nJson.mode, kind: nJson.kind, cancelled: nJson.cancelled }, { mode: 'native_risu', kind: 'chat', cancelled: true });
+        const poll3 = await pcPoll(true);
+        assert.equal((poll3.commands || []).some((c) => c.type === 'send_chat'), false, 'cancelled native request must not reach the PC');
+
+        // 5) Once the PC picked it up, it can no longer be cancelled remotely
+        await post('/api/chat/send', { charIndex: 0, chatIndex: 0, text: 'native again' });
+        const poll4 = await pcPoll(true);
+        assert.ok((poll4.commands || []).some((c) => c.type === 'send_chat'));
+        const lateCancel = await post('/api/chat/cancel', {});
+        assert.equal(lateCancel.status, 409);
+        assert.match(JSON.parse(lateCancel.body).error, /PC RisuAI/);
+    } finally {
+        pendingTimers.forEach((t) => clearTimeout(t));
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        if (typeof upstream.closeAllConnections === 'function') upstream.closeAllConnections();
+        await new Promise((r) => server.close(r));
+        await new Promise((r) => upstream.close(r));
+    }
+});
