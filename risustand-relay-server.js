@@ -66,6 +66,7 @@ const PLUGIN_STORAGE_PATH = path.join(ROOT_DIR, '.risustand-plugin-storage.json'
 const PLUGIN_LEDGER_PATH = path.join(ROOT_DIR, '.risustand-plugin-ledger.json');
 const CHAT_JOURNAL_PATH = path.join(ROOT_DIR, '.risustand-chat-journal.json');
 const OOC_STORE_PATH = path.join(ROOT_DIR, '.risustand-ooc-store.json');
+const TRANSLATIONS_PATH = path.join(ROOT_DIR, '.risustand-translations.json');
 const THUMBS_DIR = process.env.RISUSTAND_THUMBS_DIR || path.join(ROOT_DIR, '.risustand-thumbs');
 let configPersistDisabled = false;
 
@@ -4375,6 +4376,164 @@ async function translateText(text, direction = 'to_target') {
         translationCache.set(cacheKey, out);
     }
     return out;
+}
+
+// ================= Persistent Segment Translation Store =================
+// Translations are stored apart from the chat (the original message is never modified). Keys are
+// content-addressed by the client (target language + rendered text segments), so they survive refresh
+// and device switches, never drift when message indices shift, and go stale automatically when the
+// source text changes (edit / reroll).
+const TRANSLATION_KEY_RE = /^[A-Za-z0-9_:-]{6,120}$/;
+const TRANSLATION_MAX_SEGMENTS = 800;
+const TRANSLATION_MAX_TOTAL_CHARS = 80000;
+const TRANSLATION_CHUNK_SIZE = 60;
+
+function isValidTranslationKey(key) {
+    return typeof key === 'string' && TRANSLATION_KEY_RE.test(key);
+}
+
+function createTranslationStore({ filePath = '', maxEntries = 4000, isPersistDisabled = () => false } = {}) {
+    const entries = new Map();
+    const cap = Math.max(50, Number(maxEntries) || 4000);
+    let loaded = false;
+    let persistTimer = null;
+
+    function ensureLoaded() {
+        if (loaded) return;
+        loaded = true;
+        if (!filePath || isPersistDisabled()) return;
+        try {
+            if (!fs.existsSync(filePath)) return;
+            const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            const src = raw && typeof raw === 'object' && raw.entries && typeof raw.entries === 'object' ? raw.entries : {};
+            for (const [k, v] of Object.entries(src)) {
+                if (!isValidTranslationKey(k) || !v || !Array.isArray(v.segments)) continue;
+                entries.set(k, { segments: v.segments.map((s) => String(s ?? '')), at: Number(v.at) || 0 });
+            }
+        } catch (e) {
+            console.warn('[Translations] 저장된 번역 로드 실패:', e && e.message ? e.message : String(e));
+        }
+    }
+
+    function persistNow() {
+        persistTimer = null;
+        if (!filePath || isPersistDisabled()) return;
+        const tmp = `${filePath}.rs-tmp-${crypto.randomBytes(6).toString('hex')}`;
+        try {
+            fs.mkdirSync(path.dirname(filePath), { recursive: true });
+            fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries: Object.fromEntries(entries.entries()) }), { encoding: 'utf8', mode: 0o600 });
+            fs.renameSync(tmp, filePath);
+        } catch (e) {
+            try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+            console.warn('[Translations] 번역 파일 기록 실패:', e && e.message ? e.message : String(e));
+        }
+    }
+
+    function schedulePersist() {
+        if (!filePath || isPersistDisabled() || persistTimer) return;
+        persistTimer = setTimeout(persistNow, 800);
+        if (persistTimer && typeof persistTimer.unref === 'function') persistTimer.unref();
+    }
+
+    function get(key) {
+        ensureLoaded();
+        const hit = isValidTranslationKey(key) ? entries.get(key) : null;
+        return hit ? hit.segments.slice() : null;
+    }
+
+    function set(key, segments) {
+        ensureLoaded();
+        if (!isValidTranslationKey(key) || !Array.isArray(segments)) return false;
+        entries.delete(key);
+        entries.set(key, { segments: segments.map((s) => String(s ?? '')), at: Date.now() });
+        while (entries.size > cap) {
+            const oldest = entries.keys().next().value;
+            if (oldest === undefined) break;
+            entries.delete(oldest);
+        }
+        schedulePersist();
+        return true;
+    }
+
+    function lookup(keys) {
+        const found = {};
+        for (const k of Array.isArray(keys) ? keys.slice(0, 400) : []) {
+            const segs = get(k);
+            if (segs) found[k] = segs;
+        }
+        return found;
+    }
+
+    return {
+        get,
+        set,
+        lookup,
+        size: () => { ensureLoaded(); return entries.size; },
+        // Writes only when a save is pending, so a never-loaded store can't clobber the file.
+        flush: () => { if (persistTimer) { clearTimeout(persistTimer); persistNow(); } },
+    };
+}
+
+function parseMarkedTranslationSegments(text, count) {
+    const out = new Array(count).fill(null);
+    const parts = String(text || '').split(/⟦(\d+)⟧/);
+    for (let i = 1; i < parts.length; i += 2) {
+        const idx = Number(parts[i]) - 1;
+        if (Number.isInteger(idx) && idx >= 0 && idx < count && out[idx] === null) {
+            out[idx] = String(parts[i + 1] || '').trim();
+        }
+    }
+    return out;
+}
+
+// Translates an ordered list of visible text segments while keeping a 1:1 mapping, so the client can
+// swap each rendered text node (including regex-UI markup) in place. Segments the model drops or merges
+// fall back to an individual translation; empty results keep the source text.
+async function translateSegments(segments, direction = 'to_target') {
+    const list = (Array.isArray(segments) ? segments : []).map((s) => String(s ?? ''));
+    const result = new Array(list.length).fill('');
+    const tr = config.translator || {};
+    const profile = resolveTranslatorProfile();
+    if (!profile) {
+        throw new Error('번역에 사용할 모델이 설정되지 않았습니다. [모델/번역] 탭에서 모델 프로필 또는 번역기 키를 설정하세요.');
+    }
+    const targetLang = direction === 'to_en' ? 'English' : (tr.targetLang || 'Korean');
+    const sysPrompt = [
+        `Translate each segment naturally into ${targetLang}.`,
+        'Each segment starts with a marker like ⟦1⟧. Output every marker exactly once, in the same order, each followed by its translation.',
+        'Segments are consecutive fragments of one rendered message (some split mid-sentence by formatting); translate them with that shared context but never merge, split, reorder, or drop markers.',
+        'Keep names, numbers, symbols, and emoji as they are. Output ONLY the markers and translations — no notes.',
+        tr.prompt ? `Additional translation guidance: ${tr.prompt}` : '',
+    ].filter(Boolean).join('\n');
+
+    const pending = [];
+    for (let i = 0; i < list.length; i += 1) {
+        if (/\p{L}/u.test(list[i])) pending.push(i);
+        else result[i] = list[i].trim();
+    }
+    for (let start = 0; start < pending.length; start += TRANSLATION_CHUNK_SIZE) {
+        const chunk = pending.slice(start, start + TRANSLATION_CHUNK_SIZE);
+        const body = chunk.map((srcIdx, j) => `⟦${j + 1}⟧ ${list[srcIdx].trim()}`).join('\n');
+        let parsed = new Array(chunk.length).fill(null);
+        try {
+            const res = await callLLMNonStream(profile, [
+                { role: 'system', content: sysPrompt },
+                { role: 'user', content: body },
+            ], { forceTemperature: 0.2, timeoutMs: 90000, source: 'translate' });
+            parsed = parseMarkedTranslationSegments(res && res.text, chunk.length);
+        } catch (e) {
+            if (start === 0 && chunk.length === pending.length) throw e;
+        }
+        for (let j = 0; j < chunk.length; j += 1) {
+            const srcIdx = chunk[j];
+            let value = parsed[j];
+            if (!value) {
+                try { value = await translateText(list[srcIdx], direction); } catch (_) { value = ''; }
+            }
+            result[srcIdx] = value || list[srcIdx].trim();
+        }
+    }
+    return result;
 }
 
 // ================= RisuAI Preset CBS Evaluator & Prompt Builder =================
@@ -10360,6 +10519,10 @@ function renderWebApp() {
         </div>
       </div>
       <div class="rb-sec">
+        <div class="rb-label">번역 보기</div>
+        <button class="pill" id="alwaysTrBtn" style="align-self:flex-start;" title="번역문이 저장된 메시지는 버튼을 누르지 않아도 번역문으로 표시">🌐 항상 번역 보기: 꺼짐</button>
+      </div>
+      <div class="rb-sec">
         <div class="rb-label">봇 정규식 UI (HTML)</div>
         <button class="pill" id="richHtmlBtn" style="align-self:flex-start;">✨ 봇 정규식 UI: 켜짐</button>
       </div>
@@ -11174,6 +11337,7 @@ function renderWebApp() {
       return Number.isFinite(v) && v >= 0.5 && v <= 2 ? Math.round(v * 10) / 10 : 1;
     })(),
     richHtml: localStorage.getItem('rs_rich_html') !== '0',
+    alwaysTranslated: localStorage.getItem('rs_always_tr') === '1',
     zenMode: localStorage.getItem('rs_zen_mode') === '1',
     floatingOnChat: localStorage.getItem('rs_floating_on_chat') !== '0',
     floatingPlace: localStorage.getItem('rs_floating_place') || 'chat-end',
@@ -11292,6 +11456,11 @@ function renderWebApp() {
       rhb.textContent = '✨ 봇 정규식 UI: ' + (uiPref.richHtml ? '켜짐' : '꺼짐');
       rhb.className = 'pill' + (uiPref.richHtml ? ' active' : '');
     }
+    const atb = document.getElementById('alwaysTrBtn');
+    if (atb) {
+      atb.textContent = '🌐 항상 번역 보기: ' + (uiPref.alwaysTranslated ? '켜짐' : '꺼짐');
+      atb.className = 'pill' + (uiPref.alwaysTranslated ? ' active' : '');
+    }
     const zmb = document.getElementById('zenModeBtn');
     if (zmb) {
       zmb.className = 'pill icon-pill' + (uiPref.zenMode ? ' active' : '');
@@ -11305,6 +11474,7 @@ function renderWebApp() {
     localStorage.setItem('rs_asset_fit', uiPref.assetFit);
     localStorage.setItem('rs_asset_fit_scale', String(uiPref.assetFitScale));
     localStorage.setItem('rs_rich_html', uiPref.richHtml ? '1' : '0');
+    localStorage.setItem('rs_always_tr', uiPref.alwaysTranslated ? '1' : '0');
     localStorage.setItem('rs_zen_mode', uiPref.zenMode ? '1' : '0');
     localStorage.setItem('rs_floating_on_chat', uiPref.floatingOnChat ? '1' : '0');
     localStorage.setItem('rs_floating_place', String(uiPref.floatingPlace || 'chat-end'));
@@ -11345,6 +11515,15 @@ function renderWebApp() {
     if (lastState) applyState(lastState);
     else renderChat();
     toast('봇 정규식 UI: ' + (uiPref.richHtml ? '켜짐' : '꺼짐'));
+  };
+  document.getElementById('alwaysTrBtn').onclick = () => {
+    uiPref.alwaysTranslated = !uiPref.alwaysTranslated;
+    // Per-message flips are relative to the global mode, so reset them when the mode changes.
+    shownTranslations.clear();
+    trStateVer += 1;
+    applyUiPrefs();
+    renderChat();
+    toast('항상 번역 보기: ' + (uiPref.alwaysTranslated ? '켜짐 (번역문이 있으면 바로 표시)' : '꺼짐'));
   };
   window.toggleImgReveal = (el) => { if (el) el.classList.toggle('revealed'); };
   window.setAssetMode = (mode) => {
@@ -11498,6 +11677,180 @@ function renderWebApp() {
       h = Math.imul(h, 16777619);
     }
     return (h >>> 0).toString(36);
+  }
+
+  // ---------- Segment translation ----------
+  // The original message is never modified. Each visible text node of the rendered body (including bot
+  // regex-UI markup and the HUD) is translated 1:1 and swapped in place, so layout and assets survive.
+  // Translations live in the relay's persistent store under a content key (target language + source
+  // segments): stable across refresh/devices, immune to index shifts, and stale-proof on edit/reroll.
+  const TR_SKIP_TAGS = new Set(['STYLE', 'SCRIPT', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'TEXTAREA']);
+  const TR_LETTER_RE = /\\p{L}/u;
+  const trInfoCache = new Map();
+  const trSourceByKey = new Map();
+  const trMissing = new Set();
+  const trFailed = new Set();
+  const trLookupQueue = new Set();
+  const trLookupInflight = new Set();
+  let trLookupTimer = null;
+  let trStateVer = 0;
+  function trTargetLang() {
+    return String((routerCfg && routerCfg.translator && routerCfg.translator.targetLang) || 'Korean');
+  }
+  function trHashAlt(s) {
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = Math.imul(h, 33) ^ s.charCodeAt(i);
+    return (h >>> 0).toString(36);
+  }
+  function trContentKey(lang, segments) {
+    const s = lang + '\\u0002' + segments.join('\\u0001');
+    return 't1_' + hashStr(s) + trHashAlt(s) + s.length.toString(36);
+  }
+  function parseTrHtml(html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = String(html || '');
+    return tpl;
+  }
+  function collectTrTextNodes(root) {
+    const out = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = walker.nextNode())) {
+      const v = n.nodeValue;
+      if (!v || !TR_LETTER_RE.test(v)) continue;
+      let p = n.parentNode;
+      let skip = false;
+      while (p && p !== root) {
+        if (p.nodeType === 1 && TR_SKIP_TAGS.has(String(p.nodeName).toUpperCase())) { skip = true; break; }
+        p = p.parentNode;
+      }
+      if (!skip) out.push(n);
+    }
+    return out;
+  }
+  function getTrInfo(bodyHtml) {
+    const lang = trTargetLang();
+    const html = String(bodyHtml || '');
+    const ck = lang + '|' + html.length + '|' + hashStr(html) + trHashAlt(html);
+    let info = trInfoCache.get(ck);
+    if (!info) {
+      info = { key: '', segments: [] };
+      try {
+        const segments = collectTrTextNodes(parseTrHtml(html).content).map((node) => node.nodeValue);
+        if (segments.length) info = { key: trContentKey(lang, segments), segments };
+      } catch (_) {}
+      if (trInfoCache.size > 300) trInfoCache.clear();
+      trInfoCache.set(ck, info);
+    }
+    if (info.key) {
+      if (trSourceByKey.size > 600) trSourceByKey.clear();
+      trSourceByKey.set(info.key, info.segments);
+    }
+    return info;
+  }
+  function applyTrSegments(bodyHtml, translated) {
+    try {
+      const tpl = parseTrHtml(bodyHtml);
+      const nodes = collectTrTextNodes(tpl.content);
+      if (!Array.isArray(translated) || nodes.length !== translated.length) return null;
+      nodes.forEach((node, i) => {
+        const v = node.nodeValue || '';
+        const lead = (v.match(/^\\s*/) || [''])[0];
+        const trail = (v.match(/\\s*$/) || [''])[0];
+        const t = String(translated[i] ?? '').trim();
+        node.nodeValue = t ? lead + t + trail : v;
+      });
+      return tpl.innerHTML;
+    } catch (_) {
+      return null;
+    }
+  }
+  // state: none (no translation yet) | pending | available (stored, original shown) | shown (translation shown)
+  function resolveTrView(bodyHtml) {
+    const info = getTrInfo(bodyHtml);
+    if (!info.key) return { key: '', state: 'none', html: bodyHtml };
+    const segs = localTranslations.get(info.key);
+    if (segs === undefined && !trMissing.has(info.key) && !trLookupInflight.has(info.key)) queueTrLookup(info.key);
+    if (segs === 'pending') return { key: info.key, state: 'pending', html: bodyHtml };
+    if (!Array.isArray(segs)) return { key: info.key, state: 'none', html: bodyHtml };
+    const flipped = shownTranslations.has(info.key);
+    const wantTr = uiPref.alwaysTranslated ? !flipped : flipped;
+    if (!wantTr) return { key: info.key, state: 'available', html: bodyHtml };
+    const translatedHtml = applyTrSegments(bodyHtml, segs);
+    return translatedHtml
+      ? { key: info.key, state: 'shown', html: translatedHtml }
+      : { key: info.key, state: 'available', html: bodyHtml };
+  }
+  function queueTrLookup(key) {
+    if (!key || trLookupQueue.has(key)) return;
+    trLookupQueue.add(key);
+    if (!trLookupTimer) trLookupTimer = setTimeout(flushTrLookup, 120);
+  }
+  async function flushTrLookup() {
+    trLookupTimer = null;
+    const keys = Array.from(trLookupQueue).slice(0, 200);
+    if (!keys.length) return;
+    keys.forEach((k) => { trLookupQueue.delete(k); trLookupInflight.add(k); });
+    let foundAny = false;
+    let missingAdded = false;
+    try {
+      const r = await api('/api/translations/lookup', { method: 'POST', body: JSON.stringify({ keys }) });
+      const found = (r && r.found) || {};
+      for (const k of keys) {
+        if (Array.isArray(found[k])) {
+          if (!Array.isArray(localTranslations.get(k))) { localTranslations.set(k, found[k]); foundAny = true; }
+        } else if (localTranslations.get(k) === undefined) {
+          trMissing.add(k);
+          missingAdded = true;
+        }
+      }
+    } catch (_) {
+      // Lookup failed (offline/auth); keys stay unknown and are retried on a later render.
+    } finally {
+      keys.forEach((k) => trLookupInflight.delete(k));
+    }
+    const autoTrOn = Boolean(routerCfg && routerCfg.translator && routerCfg.translator.autoTranslateOutput);
+    if (foundAny || (missingAdded && autoTrOn)) {
+      trStateVer += 1;
+      renderChat();
+    }
+    if (trLookupQueue.size && !trLookupTimer) trLookupTimer = setTimeout(flushTrLookup, 120);
+  }
+  async function requestTranslation(key, { reveal = false, silent = false } = {}) {
+    const segments = trSourceByKey.get(key);
+    if (!key || !segments || localTranslations.get(key) === 'pending') return;
+    localTranslations.set(key, 'pending');
+    trStateVer += 1;
+    renderChat();
+    try {
+      const r = await api('/api/translations/segments', { method: 'POST', body: JSON.stringify({ key, segments }) });
+      if (r && Array.isArray(r.segments) && r.segments.length === segments.length) {
+        localTranslations.set(key, r.segments);
+        trMissing.delete(key);
+        trFailed.delete(key);
+        if (reveal) {
+          if (uiPref.alwaysTranslated) shownTranslations.delete(key);
+          else shownTranslations.add(key);
+        }
+      } else {
+        localTranslations.delete(key);
+        trFailed.add(key);
+        if (!silent) toast('번역 실패: 응답 형식 오류');
+      }
+    } catch (e) {
+      localTranslations.delete(key);
+      trFailed.add(key);
+      if (!silent) toast('번역 실패: ' + (e && e.message ? e.message : String(e)));
+    }
+    trStateVer += 1;
+    renderChat();
+  }
+  // Auto-translate only the newest bot reply (never the whole history), once its store lookup came back empty.
+  function maybeAutoTranslate(trView, eligible) {
+    if (!eligible || !trView || !trView.key || trView.state !== 'none') return;
+    if (!trMissing.has(trView.key) || trFailed.has(trView.key)) return;
+    const key = trView.key;
+    setTimeout(() => { requestTranslation(key, { reveal: true, silent: true }); }, 0);
   }
 
   function esc(s) {
@@ -12837,7 +13190,7 @@ function renderWebApp() {
     const msgs = snap.messages || [];
     const snapVer = (st && typeof st.snapshotVersion === 'number') ? st.snapshotVersion : null;
     const fastKey = snapVer !== null
-      ? [snapVer, snap.charIndex, snap.chatIndex, snap.fmIndex, snap.firstMessageCount, msgs.length, uiPref.theme, uiPref.assetMode, uiPref.richHtml, localTranslations.size, shownTranslations.size].join('|')
+      ? [snapVer, snap.charIndex, snap.chatIndex, snap.fmIndex, snap.firstMessageCount, msgs.length, uiPref.theme, uiPref.assetMode, uiPref.richHtml, localTranslations.size, shownTranslations.size, trStateVer, uiPref.alwaysTranslated ? 1 : 0].join('|')
       : '';
     if (lastChatRenderSig && fastKey && fastKey === lastChatFastKey) {
       return;
@@ -13453,7 +13806,7 @@ function renderWebApp() {
     return msgs.reduce((mx, x) => (x && Number(x.index) > mx ? Number(x.index) : mx), -1);
   }
 
-  function renderMsgActionBarHtml(m, snap, key, showTr, isLatestChar, isBook) {
+  function renderMsgActionBarHtml(m, snap, trKey, trState, isLatestChar, isBook) {
     let acts = '';
     if (m.isFirstMessage) {
       acts += renderFirstMessageSwipeHtml(snap);
@@ -13472,8 +13825,9 @@ function renderWebApp() {
         acts += '<button class="act-btn" data-reroll-msg="' + m.index + '" title="다시 생성 (리롤)">🔄 리롤</button>';
       }
     }
-    if (m.text) {
-      acts += '<button class="act-btn" data-tr-key="' + esc(key) + '" data-tr-idx="' + m.index + '">🌐 ' + (showTr ? (isBook ? '원문' : '번역 숨김') : '번역') + '</button>';
+    if (trKey) {
+      const trLabel = trState === 'shown' ? '원문' : (trState === 'pending' ? '번역 중…' : (trState === 'available' ? '번역문' : '번역'));
+      acts += '<button class="act-btn' + (trState === 'shown' ? ' active' : '') + '" data-tr-key="' + esc(trKey) + '" data-tr-idx="' + m.index + '"' + (trState === 'pending' ? ' disabled' : '') + ' title="' + (trState === 'shown' ? '원문 보기' : '번역문 보기') + '">🌐 ' + trLabel + '</button>';
     }
     if (m.index >= 0) {
       acts += '<button class="act-btn" data-edit-msg="' + m.index + '">✏️ 수정</button>';
@@ -13537,28 +13891,28 @@ function renderWebApp() {
     if (!msgs || !msgs.length) return '<div style="color:var(--sub); font-size:13px; text-align:center; margin-top:30px;">대화가 비어 있습니다.</div>';
     const lastIdx = Number(snap.totalMessages || 0) - 1;
     const fallbackTurns = computeUATurnStats(msgs);
+    const autoTrBook = Boolean(routerCfg && routerCfg.translator && routerCfg.translator.autoTranslateOutput);
     let out = '';
     for (let mi = 0; mi < msgs.length; mi++) {
       const m = msgs[mi];
       const isUser = m.role === 'user';
       const turnNum = (typeof m.turnIndex === 'number') ? m.turnIndex : (fallbackTurns.turnByIndex[mi] || 0);
       const key = snap.charIndex + ':' + snap.chatIndex + ':' + m.index;
-      const trText = localTranslations.get(key);
-      const showTr = shownTranslations.has(key);
       const useRich = uiPref.richHtml && m.html;
-      const bodyHtml = (showTr && trText)
-        ? esc(trText)
-        : (useRich ? '<div class="rs-bot-html">' + renderBotRichHtml(m.html, snap.assetMap, collectedStyles) + '</div>' : renderInlineBody(m.text, m.images));
+      const origBodyHtml = useRich ? '<div class="rs-bot-html">' + renderBotRichHtml(m.html, snap.assetMap, collectedStyles) + '</div>' : renderInlineBody(m.text, m.images);
+      const trView = resolveTrView(origBodyHtml);
+      const bodyHtml = trView.html;
       const isLatestChar = m.index >= 0 && !isUser && (m.index === lastIdx || (lastIdx < 0 && mi === msgs.length - 1));
       const turnTagLabel = isUser
         ? ('나' + (turnNum > 0 ? ' · Turn ' + turnNum : ''))
         : (displayBotName(snap.charName) + (turnNum > 0 ? ' · Turn ' + turnNum : ' · 프롤로그'));
       out += '<div class="' + (isUser ? 'book-user-block' : 'book-char-block') + '" data-msg-idx="' + m.index + '" data-turn-num="' + turnNum + '" data-chat-id="' + esc(m.chatId || '') + '">';
       out += '<div class="book-turn-tag"><span>' + esc(turnTagLabel) + '</span>' + renderTurnTtsBtnHtml(m, key) + '</div>';
-      out += '<div>' + bodyHtml + '</div>';
+      out += '<div' + (trView.state === 'shown' ? ' class="is-translated"' : '') + '>' + bodyHtml + '</div>';
       out += renderPluginFooterHostHtml(m, snap.assetMap);
-      out += renderMsgActionBarHtml(m, snap, key, showTr, isLatestChar, true);
+      out += renderMsgActionBarHtml(m, snap, trView.key, trView.state, isLatestChar, true);
       out += '</div>';
+      maybeAutoTranslate(trView, autoTrBook && !isUser && isLatestChar);
     }
     return out;
   }
@@ -15186,23 +15540,22 @@ function renderWebApp() {
         const key = snap.charIndex + ':' + snap.chatIndex + ':' + m.index;
         const isUser = m.role === 'user';
         const turnNum = (typeof m.turnIndex === 'number') ? m.turnIndex : (fallbackTurns.turnByIndex[mi] || 0);
-        const trText = localTranslations.get(key);
-        const showTr = shownTranslations.has(key) || (autoTr && !isUser && trText);
         const useRich = uiPref.richHtml && m.html;
-        const bodyHtml = useRich
+        const origBodyHtml = useRich
           ? '<div class="rs-bot-html">' + renderBotRichHtml(m.html, snap.assetMap, collectedBotStyles) + '</div>'
           : renderInlineBody(m.text, m.images);
+        const trView = resolveTrView(origBodyHtml);
+        const bodyHtml = trView.html;
         const isLatestChar = m.index >= 0 && !isUser && (m.index === lastIdx || (lastIdx < 0 && mi === msgs.length - 1));
         const roleLabel = isUser
           ? ('나' + (turnNum > 0 ? ' · T' + turnNum : ''))
           : (displayBotName(snap.charName) + (turnNum > 0 ? ' · T' + turnNum : ' · 프롤로그'));
         html += '<div class="msg-wrap ' + (isUser ? 'user' : 'char') + '" data-msg-idx="' + m.index + '" data-turn-num="' + turnNum + '" data-chat-id="' + esc(m.chatId || '') + '">';
         html += '<div class="msg-role"><span>' + esc(roleLabel) + '</span>' + renderTurnTtsBtnHtml(m, key) + '</div>';
-        html += '<div class="msg-bubble">' + bodyHtml + renderPluginFooterHostHtml(m, snap.assetMap) + '</div>';
-        if (showTr && trText) html += '<div class="tr-box">' + esc(trText) + '</div>';
-        html += renderMsgActionBarHtml(m, snap, key, showTr, isLatestChar, false);
+        html += '<div class="msg-bubble' + (trView.state === 'shown' ? ' is-translated' : '') + '">' + bodyHtml + renderPluginFooterHostHtml(m, snap.assetMap) + '</div>';
+        html += renderMsgActionBarHtml(m, snap, trView.key, trView.state, isLatestChar, false);
         html += '</div>';
-        if (autoTr && !isUser && m.text && !localTranslations.has(key)) autoFetchTranslation(key, m.text);
+        maybeAutoTranslate(trView, autoTr && !isUser && isLatestChar);
       }
     }
     syncChatBotStyles(collectedBotStyles);
@@ -15719,29 +16072,20 @@ function renderWebApp() {
     setTimeout(pollState, 350);
   });
 
-  async function autoFetchTranslation(key, text) {
-    localTranslations.set(key, '번역 중...');
-    try {
-      const r = await api('/api/translate', { method: 'POST', body: JSON.stringify({ text: stripImgTokens(text), direction: 'to_target' }) });
-      localTranslations.set(key, r.translated || '');
-      shownTranslations.add(key);
+  window.toggleTranslate = (key) => {
+    if (!key) return;
+    const segs = localTranslations.get(key);
+    if (segs === 'pending') return;
+    if (Array.isArray(segs)) {
+      if (shownTranslations.has(key)) shownTranslations.delete(key);
+      else shownTranslations.add(key);
+      trStateVer += 1;
       renderChat();
-    } catch (e) { localTranslations.delete(key); }
-  }
-
-  window.toggleTranslate = async (key, msgIndex) => {
-    if (shownTranslations.has(key)) { shownTranslations.delete(key); renderChat(); return; }
-    if (localTranslations.has(key)) { shownTranslations.add(key); renderChat(); return; }
-    const msgs = (lastState && lastState.snapshot && lastState.snapshot.messages) || [];
-    const found = msgs.find((x) => x.index === msgIndex);
-    if (!found || !found.text) return;
+      return;
+    }
+    trFailed.delete(key);
     toast('번역 중...');
-    try {
-      const r = await api('/api/translate', { method: 'POST', body: JSON.stringify({ text: stripImgTokens(found.text), direction: 'to_target' }) });
-      localTranslations.set(key, r.translated || '');
-      shownTranslations.add(key);
-      renderChat();
-    } catch (e) { toast('번역 실패: ' + e.message); }
+    requestTranslation(key, { reveal: true });
   };
 
   // ---------- Multi-Speaker Web Audio TTS Player ----------
@@ -24693,6 +25037,11 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
         maxEntries: 500,
         isPersistDisabled: () => configPersistDisabled,
     });
+    const translationStore = createTranslationStore({
+        filePath: TRANSLATIONS_PATH,
+        maxEntries: 4000,
+        isPersistDisabled: () => configPersistDisabled,
+    });
 
     function resolveTtsLlmProfile() {
         const ttsCfg = normalizeTtsConfig(config.tts);
@@ -25908,6 +26257,40 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
         }
 
         // 7) Built-in Translator
+        if (pathname === '/api/translations/lookup' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const keys = Array.isArray(body.keys) ? body.keys.filter(isValidTranslationKey) : [];
+                return sendJson(res, 200, { ok: true, found: translationStore.lookup(keys) }, req);
+            } catch (e) {
+                return sendJson(res, 400, { error: e.message }, req);
+            }
+        }
+        if (pathname === '/api/translations/segments' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const key = String(body.key || '');
+                const segments = Array.isArray(body.segments) ? body.segments.map((s) => String(s ?? '')) : null;
+                if (!isValidTranslationKey(key) || !segments || !segments.length) {
+                    return sendJson(res, 400, { error: '번역 요청 형식이 올바르지 않습니다.' }, req);
+                }
+                const totalChars = segments.reduce((sum, s) => sum + s.length, 0);
+                if (segments.length > TRANSLATION_MAX_SEGMENTS || totalChars > TRANSLATION_MAX_TOTAL_CHARS) {
+                    return sendJson(res, 413, { error: '번역할 메시지가 너무 깁니다.' }, req);
+                }
+                const cached = body.force ? null : translationStore.get(key);
+                if (cached && cached.length === segments.length) {
+                    return sendJson(res, 200, { ok: true, key, segments: cached, cached: true }, req);
+                }
+                const translated = await translateSegments(segments, body.direction === 'to_en' ? 'to_en' : 'to_target');
+                translationStore.set(key, translated);
+                return sendJson(res, 200, { ok: true, key, segments: translated, cached: false }, req);
+            } catch (e) {
+                return sendJson(res, 500, { error: e.message }, req);
+            }
+        }
         if (pathname === '/api/translate' && req.method === 'POST') {
             if (!requireAuth(req, res)) return;
             try {
@@ -28000,6 +28383,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
     };
     server.once('close', () => {
         closeRpcState();
+        try { translationStore.flush(); } catch (_) {}
         moduleAdapter.dispose();
         void pluginAdapter.dispose();
         if (activePluginAdapter === pluginAdapter) activePluginAdapter = prevPluginAdapter;
@@ -28099,6 +28483,8 @@ module.exports = {
     sanitizeConfigForClient,
     decodeRisupPreset,
     encodeRisupPreset,
+    createTranslationStore,
+    parseMarkedTranslationSegments,
     parsePresetDefaultToggles,
     evalPresetCbs,
     parseLoreDecorators,

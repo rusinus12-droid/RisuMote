@@ -7429,3 +7429,112 @@ test('Per-chatroom OOC Drawer API, persistence, migration (copy & move), main OO
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('segment translations: persistent content-keyed store, marker protocol with fallback, lookup/segments API, and web app wiring', async () => {
+    const os = require('node:os');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-translations-'));
+    const storePath = path.join(tmpDir, 'translations.json');
+
+    // 1) Store persists across instances, caps entries, and validates keys
+    const storeA = relay.createTranslationStore({ filePath: storePath, maxEntries: 50 });
+    assert.equal(storeA.set('bad key!', ['x']), false, 'invalid keys are rejected');
+    assert.equal(storeA.set('t1_alpha01', ['안녕', '세계']), true);
+    storeA.flush();
+    const storeB = relay.createTranslationStore({ filePath: storePath, maxEntries: 50 });
+    assert.deepEqual(storeB.get('t1_alpha01'), ['안녕', '세계'], 'translations survive a reload');
+    assert.deepEqual(storeB.lookup(['t1_alpha01', 't1_missing']), { t1_alpha01: ['안녕', '세계'] });
+    for (let i = 0; i < 60; i += 1) storeB.set(`t1_cap${String(i).padStart(4, '0')}`, [String(i)]);
+    assert.equal(storeB.size(), 50, 'store is capped');
+    assert.equal(storeB.get('t1_alpha01'), null, 'oldest entries are evicted first');
+    const neverLoaded = relay.createTranslationStore({ filePath: storePath });
+    neverLoaded.flush();
+    assert.ok(fs.readFileSync(storePath, 'utf8').includes('t1_alpha01'), 'flush without pending writes never clobbers the file');
+
+    // 2) Marker parser keeps a strict 1:1 mapping and ignores duplicates/out-of-range markers
+    assert.deepEqual(relay.parseMarkedTranslationSegments('⟦1⟧ 하나\n⟦3⟧ 셋\n⟦1⟧ 중복\n⟦9⟧ 범위밖', 3), ['하나', null, '셋']);
+
+    // 3) API: translate segments via a mock LLM (marker 2 dropped -> per-segment fallback), then cached lookup
+    const calls = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const userMsg = [...(body.messages || [])].reverse().find((m) => m.role === 'user');
+            const input = String((userMsg && userMsg.content) || '');
+            calls.push(input);
+            let content;
+            if (input.includes('⟦')) {
+                content = input.split('\n')
+                    .filter((line) => !line.startsWith('⟦2⟧'))
+                    .map((line) => line.replace(/^(⟦\d+⟧)\s*(.*)$/, '$1 KO:$2'))
+                    .join('\n');
+            } else {
+                content = `KO1:${input}`;
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ id: 'tr', model: 'mock', choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] }));
+        });
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const tok = 'translation-store-token';
+    const server = relay.createRelayServer({
+        token: tok,
+        configOverride: {
+            activeProfileId: 'mock-tr',
+            profiles: [{
+                id: 'mock-tr', name: 'MockTr', providerType: 'openai_compat',
+                baseUrl: `http://127.0.0.1:${upstream.address().port}/v1/chat/completions`,
+                apiKey: 'k', model: 'mock', temperature: '', maxTokens: '', overrideMode: 'off', systemOverride: '',
+            }],
+            translator: { useActiveProfile: true, autoTranslateOutput: false, autoTranslateInput: false, targetLang: 'Korean' },
+        },
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const hdrs = { 'X-RisuStand-Token': tok, 'Content-Type': 'application/json' };
+    const post = async (p, body) => {
+        const r = await requestHttp(port, { method: 'POST', path: p, headers: hdrs, body: JSON.stringify(body) });
+        return { status: r.status, json: JSON.parse(r.body || '{}') };
+    };
+    try {
+        const key = 't1_msgkey01';
+        const segments = ['  She smiled.  ', 'HUD: Night', '42 ✨', 'Come here.'];
+        const first = await post('/api/translations/segments', { key, segments });
+        assert.equal(first.status, 200);
+        assert.equal(first.json.cached, false);
+        assert.deepEqual(first.json.segments, ['KO:She smiled.', 'KO1:HUD: Night', '42 ✨', 'KO:Come here.'],
+            'dropped marker falls back to a single translation; letterless segments are kept as-is');
+        assert.equal(calls.length, 2, 'one batched marker call + one fallback call');
+
+        const lookup = await post('/api/translations/lookup', { keys: [key, 't1_unknown1', '!!bad'] });
+        assert.deepEqual(lookup.json.found, { [key]: first.json.segments });
+
+        const second = await post('/api/translations/segments', { key, segments });
+        assert.equal(second.json.cached, true, 'stored translation is reused without another LLM call');
+        assert.equal(calls.length, 2);
+
+        assert.equal((await post('/api/translations/segments', { key: 'bad key', segments })).status, 400);
+        assert.equal((await post('/api/translations/segments', { key, segments: [] })).status, 400);
+
+        // 4) Web app: text-node swap rendering, persistent lookup, always-translated option, newest-only auto translate
+        const page = await requestHttp(port, { path: '/' });
+        const script = page.body.match(/<script>([\s\S]*?)<\/script>/)[1];
+        new vm.Script(script, { filename: 'webapp-translation.js' });
+        assert.ok(script.includes('function resolveTrView(bodyHtml)'));
+        assert.ok(script.includes('function applyTrSegments(bodyHtml, translated)'));
+        assert.ok(script.includes("'/api/translations/lookup'") && script.includes("'/api/translations/segments'"));
+        assert.ok(script.includes('const wantTr = uiPref.alwaysTranslated ? !flipped : flipped;'), 'always-translated mode shows stored translations without a click');
+        assert.ok(script.includes("alwaysTranslated: localStorage.getItem('rs_always_tr') === '1'"));
+        assert.ok(page.body.includes('id="alwaysTrBtn"'));
+        assert.ok(script.includes('maybeAutoTranslate(trView, autoTr && !isUser && isLatestChar);'), 'auto translate is limited to the newest bot reply');
+        assert.ok(!script.includes('tr-box'), 'translation replaces the original instead of appending a box');
+        assert.ok(!script.includes('autoFetchTranslation'));
+    } finally {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        if (typeof upstream.closeAllConnections === 'function') upstream.closeAllConnections();
+        await new Promise((r) => server.close(r));
+        await new Promise((r) => upstream.close(r));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
