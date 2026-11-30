@@ -5838,6 +5838,7 @@ function evaluateLorebookEntries({
                 ? cleanPresetPromptText(expandIdentityCbs(evalPresetCbs(String(raw.comment), cbsCtx), cbsCtx))
                 : '';
             const formatted = commentTitle ? `[${commentTitle}]\n${evaluated}` : evaluated;
+            const isAlwaysOrPinned = Boolean(raw.alwaysActive || item.pinned || dec.forceState === 'activate');
             activeMap.set(item.idx, {
                 idx: item.idx,
                 insertorder: item.insertorder,
@@ -5848,9 +5849,11 @@ function evaluateLorebookEntries({
                 isStaticAlwaysActive,
                 content: formatted,
                 rawEvaluated: evaluated,
+                title: commentTitle,
+                // Activated by keywords in the recent scene (not always-on / pinned / forced).
+                sceneTriggered: !isAlwaysOrPinned,
             });
             addedInPass = true;
-            const isAlwaysOrPinned = Boolean(raw.alwaysActive || item.pinned || dec.forceState === 'activate');
             const allowRecursiveEmit = isAlwaysOrPinned ? (dec.recursive === true) : (dec.recursive !== false);
             if (allowRecursiveEmit) {
                 recursiveTexts.push(evaluated);
@@ -7376,7 +7379,15 @@ function buildDirectPromptMessages({
                 ? (emittedStaticLore ? dynamicNormalLoreText : normalLoreText)
                 : normalLoreText;
             if (loreContent) {
-                const body = applyInnerFormat(item, cleanPresetPromptText(`[World / Module Lorebook]\n${loreContent}`));
+                const loreItemsInBlock = splitStaticLoreForCache && emittedStaticLore ? dynamicNormalLoreItems : loreBuckets.normal;
+                const sceneTitles = Array.from(new Set(loreItemsInBlock
+                    .filter((x) => x && x.sceneTriggered && x.title)
+                    .map((x) => String(x.title).trim())
+                    .filter(Boolean))).slice(0, 12);
+                const sceneNote = sceneTitles.length
+                    ? `\n\n[Scene-triggered this turn: ${sceneTitles.join(' · ')}] — called up by the current scene; surface these first as in-hand texture.`
+                    : '';
+                const body = applyInnerFormat(item, cleanPresetPromptText(`[World / Module Lorebook]\n${loreContent}${sceneNote}`));
                 if (body) msgs.push({ role: resolveItemRole(item), content: body });
             }
             continue;

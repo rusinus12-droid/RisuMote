@@ -1282,6 +1282,37 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     assert.ok(!combinedLoveOoc.includes('LEAVE BIANCA WORKING POSTURE'), 'OOC mode must omit Love Tail Posture');
     assert.ok(!combinedLoveOoc.includes('I am Bianca'), 'OOC mode must omit Bianca self-anchor');
 
+    // 4b) Living presence: lore surfacing + signature texture rules, and scene-triggered lore marker
+    const combinedDefaultRules = defaultMsgs.map((m) => m.content).join('\n');
+    assert.ok(combinedDefaultRules.includes("3. Lore Surfacing (Show, Don't Brief)"), 'Core AIDE must actively surface lore texture');
+    assert.ok(combinedDefaultRules.includes('8. Living Presence & Signature Texture'), 'Core AIDE must include living presence rules');
+    assert.ok(combinedDefaultRules.includes('Restraint cuts redundant commentary, never texture'), 'Prose polish must not strip texture');
+    const loreSnap = {
+        ...baseSnap,
+        charContext: {
+            ...baseSnap.charContext,
+            moduleLore: undefined,
+            loreEntries: [
+                { key: '', alwaysActive: true, comment: 'World Canon', content: 'Static world rules.' },
+                { key: 'lantern market', comment: 'Lantern Market', content: 'A night market lit by paper lanterns.' },
+                { key: 'sellsword guild', comment: 'Sellsword Guild', content: 'Guild of sellswords.' },
+            ],
+        },
+    };
+    const loreMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: loreSnap,
+        historyMessages: [{ index: 0, role: 'user', raw: 'We head to the lantern market.' }, { index: 1, role: 'char', raw: 'Lights sway.' }],
+        userText: 'Look around.',
+        remoteToggleValues: {},
+    });
+    const dynamicLoreMsg = loreMsgs.find((m) => m.content.includes('[World / Module Lorebook]'));
+    assert.ok(dynamicLoreMsg, 'dynamic lorebook block should be emitted');
+    assert.ok(dynamicLoreMsg.content.includes('[Lantern Market]'));
+    assert.ok(dynamicLoreMsg.content.includes('[Scene-triggered this turn: Lantern Market]'), 'keyword-triggered entries are marked for this turn');
+    assert.ok(!dynamicLoreMsg.content.includes('World Canon'), 'always-active entries are not marked as scene-triggered');
+    assert.ok(!loreMsgs.some((m) => m.content.includes('Sellsword Guild')), 'untriggered entries stay out');
+
     // 5) Preset null -> legacy minimal single-system prompt
     const legacyMsgs = relay.buildDirectPromptMessages({
         preset: null,
