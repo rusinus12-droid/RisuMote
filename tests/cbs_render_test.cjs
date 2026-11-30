@@ -1715,3 +1715,405 @@ test('risustand.js evalCBS supports {{source::user/char}}, comparison aliases, t
         await harness.cleanup();
     }
 });
+
+async function bootWalTestRisu({ db, characters, initialStorage, getCurrentCharacterIndex, onRpcBatchResult, relayEnabled = true }) {
+    const storage = new Map(initialStorage || [
+        ['risustand_perms_prompted_v3', `${CURRENT_VERSION}:${Date.now()}`],
+        ['risustand_remote_bridge_v2', JSON.stringify({
+            enabled: relayEnabled,
+            relayUrl: 'http://127.0.0.1:8787',
+            token: 'wal-test-token',
+            includeImages: false,
+            pollIntervalMs: 1200,
+        })],
+    ]);
+    const polls = [];
+    const queuedRpcCalls = [];
+    const queuedCommands = [];
+    let unloadCb = null;
+    const timers = new Set();
+    const trackTimer = (id) => { timers.add(id); return id; };
+    const untrackTimer = (id) => { timers.delete(id); clearTimeout(id); clearInterval(id); };
+
+    const context = {
+        risuai: undefined,
+        console,
+        crypto,
+        btoa: (bin) => Buffer.from(bin, 'binary').toString('base64'),
+        Uint8Array,
+        ArrayBuffer,
+        structuredClone,
+        Blob,
+        URL,
+        setTimeout: (fn, ms) => trackTimer(setTimeout(fn, ms)),
+        clearTimeout: (id) => untrackTimer(id),
+        setInterval: (fn, ms) => trackTimer(setInterval(fn, ms)),
+        clearInterval: (id) => untrackTimer(id),
+    };
+    const risuai = {
+        pluginStorage: {
+            getItem: async (k) => (storage.has(k) ? storage.get(k) : null),
+            setItem: async (k, v) => {
+                if (v === null || v === undefined) storage.delete(k);
+                else storage.set(k, v);
+            },
+            removeItem: async (k) => { storage.delete(k); },
+        },
+        getRootDocument: async () => null,
+        changeColorScheme: async () => {},
+        changeTextTheme: async () => {},
+        setColorScheme: async () => {},
+        setCustomTextTheme: async () => {},
+        registerButton: async () => {},
+        registerSetting: async () => {},
+        addRisuChatListener: async () => {},
+        removeRisuChatListener: async () => {},
+        createMutationObserver: async () => ({ observe: async () => {}, disconnect: async () => {} }),
+        onUnload: async (fn) => { unloadCb = fn; },
+        getDatabase: async (keys) => {
+            const out = {};
+            for (const k of keys) out[k] = structuredClone(db[k]);
+            return out;
+        },
+        setDatabaseLite: async (patch) => { Object.assign(db, patch); },
+        getCurrentCharacterIndex: typeof getCurrentCharacterIndex === 'function' ? getCurrentCharacterIndex : async () => -1,
+        getCurrentChatIndex: async () => 0,
+        getCharacter: async () => (characters[0] ? structuredClone(characters[0]) : null),
+        getCharacterFromIndex: async (i) => (characters[i] ? structuredClone(characters[i]) : null),
+        setCharacterToIndex: async (i, c) => { characters[i] = structuredClone(c); },
+        getChatFromIndex: async (cIdx, chIdx) => ((characters[cIdx] && characters[cIdx].chats[chIdx]) ? structuredClone(characters[cIdx].chats[chIdx]) : null),
+        setChatToIndex: async (cIdx, chIdx, chatObj) => { characters[cIdx].chats[chIdx] = structuredClone(chatObj); },
+        readImage: async () => null,
+        readInlay: async () => null,
+        sendChat: async () => {},
+        nativeFetch: async (url, opts) => {
+            const u = String(url);
+            if (u.endsWith('/api/pc/poll')) {
+                const body = JSON.parse(opts.body);
+                polls.push(body);
+                const rpcCalls = queuedRpcCalls.splice(0, queuedRpcCalls.length);
+                const cmds = queuedCommands.splice(0, queuedCommands.length);
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ ok: true, relayVersion: '1.2.3', rpcCalls, commands: cmds }),
+                };
+            }
+            if (u.endsWith('/api/pc/rpc-result')) {
+                const body = JSON.parse(opts.body);
+                if (typeof onRpcBatchResult === 'function') onRpcBatchResult(body.results);
+                return { ok: true, status: 200, json: async () => ({ ok: true }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true, calls: [] }) };
+        },
+    };
+    context.risuai = risuai;
+    context.globalThis = context;
+
+    const src = fs.readFileSync(path.join(REPO, 'risustand.js'), 'utf8');
+    vm.runInNewContext(src, context, { filename: 'risustand.js' });
+
+    if (relayEnabled) {
+        for (let i = 0; i < 60 && polls.length === 0; i += 1) {
+            await new Promise((r) => setTimeout(r, 20));
+        }
+    } else {
+        await new Promise((r) => setTimeout(r, 80));
+    }
+
+    const cleanup = async () => {
+        if (unloadCb) await unloadCb();
+        for (const id of timers) { clearTimeout(id); clearInterval(id); }
+        timers.clear();
+    };
+
+    return { storage, polls, queuedRpcCalls, queuedCommands, cleanup };
+}
+
+test('Chat WAL writes on non-PC-active edits, auto-replays rollbacks & edits & new chats on boot (even relay offline), blocks conflicts, and cleans up on PC open', async () => {
+    const makeDb = () => ({
+        enabledModules: [],
+        modules: [],
+        personas: [{ name: 'User', personaPrompt: '' }],
+        selectedPersona: 0,
+        customscript: [],
+        globalChatVariables: {},
+        characters: [],
+    });
+
+    // --- Part 1: Non-PC-active write creates WAL entry with baseFingerprint, then cleans up when PC opens bot ---
+    let currentPcIdx = -1;
+    let rpcResults = null;
+    const chars1 = [{
+        chaId: 'cha-wal-1',
+        name: 'Hanbom',
+        firstMessage: 'hi',
+        alternateGreetings: [],
+        chatPage: 0,
+        chats: [{
+            id: 'chat-wal-1',
+            name: 'Chat 1',
+            fmIndex: -1,
+            scriptstate: {},
+            message: [{ role: 'char', data: 'initial greeting', chatId: 'm0' }],
+        }],
+    }];
+    const db1 = makeDb();
+    db1.characters = chars1;
+
+    const h1 = await bootWalTestRisu({
+        db: db1,
+        characters: chars1,
+        getCurrentCharacterIndex: async () => currentPcIdx,
+        onRpcBatchResult: (res) => { rpcResults = res; },
+    });
+    let savedWalStorage = null;
+    try {
+        const updatedChat = structuredClone(chars1[0].chats[0]);
+        updatedChat.message.push(
+            { role: 'user', data: 'remote turn 1', chatId: 'm1' },
+            { role: 'char', data: 'remote reply 1', chatId: 'm2' }
+        );
+        h1.queuedRpcCalls.push({ id: 'rpc-set-1', op: 'db.setChat', args: [0, 0, updatedChat] });
+        for (let i = 0; i < 80 && !rpcResults; i += 1) {
+            await new Promise((r) => setTimeout(r, 30));
+        }
+        assert.ok(Array.isArray(rpcResults), 'db.setChat RPC should complete');
+        const pollCountAfterRpc = h1.polls.length;
+        assert.equal(rpcResults[0].ok, true);
+        assert.equal(rpcResults[0].value.pcActive, false);
+        assert.equal(rpcResults[0].value.walProtected, true);
+        assert.equal(rpcResults[0].value.walFailed, false);
+
+        const idxRaw = h1.storage.get('risustand_chat_wal_index_v1');
+        assert.ok(idxRaw, 'WAL index should be written to pluginStorage');
+        const idxObj = JSON.parse(idxRaw);
+        const walKey = 'cha-wal-1::chat-wal-1';
+        assert.ok(idxObj[walKey]);
+        assert.equal(idxObj[walKey].messageCount, 3);
+        assert.equal(idxObj[walKey].baseFingerprint.len, 1);
+        assert.equal(idxObj[walKey].tailFingerprint.len, 3);
+        assert.ok(h1.storage.get(`risustand_chat_wal_v1:${walKey}`));
+
+        // Snapshot storage for simulated crash/restart replay tests
+        savedWalStorage = Array.from(h1.storage.entries());
+
+        // Wait for the poll triggered AFTER writeChatVerified to confirm unpersistedChars carries walProtected: true
+        for (let i = 0; i < 80 && h1.polls.length <= pollCountAfterRpc; i += 1) {
+            await new Promise((r) => setTimeout(r, 30));
+        }
+        const pollWithWal = [...h1.polls].reverse().find((p) => Array.isArray(p.unpersistedChars) && p.unpersistedChars.length > 0);
+        assert.ok(pollWithWal);
+        assert.equal(pollWithWal.unpersistedChars[0].walProtected, true);
+        assert.equal(pollWithWal.unpersistedChars[0].walFailed, false);
+
+        // Simulate PC user opening the bot and staying for >= PC_PERSIST_SETTLE_MS (2500ms)
+        currentPcIdx = 0;
+        let cleared = false;
+        for (let i = 0; i < 60; i += 1) {
+            await new Promise((r) => setTimeout(r, 100));
+            const latestPoll = h1.polls[h1.polls.length - 1];
+            if (!h1.storage.has('risustand_chat_wal_index_v1') && latestPoll && Array.isArray(latestPoll.unpersistedChars) && latestPoll.unpersistedChars.length === 0) {
+                cleared = true;
+                break;
+            }
+        }
+        assert.equal(cleared, true, 'Opening bot on PC and settling must clear unpersistedChars and WAL');
+        assert.equal(h1.storage.has(`risustand_chat_wal_v1:${walKey}`), false);
+    } finally {
+        await h1.cleanup();
+    }
+
+    // --- Part 2: Boot Auto-Replay (prefix rollback) works even when relayEnabled === false ---
+    const rolledBackChars = [{
+        chaId: 'cha-wal-1',
+        name: 'Hanbom',
+        firstMessage: 'hi',
+        alternateGreetings: [],
+        chatPage: 0,
+        chats: [{
+            id: 'chat-wal-1',
+            name: 'Chat 1',
+            fmIndex: -1,
+            scriptstate: {},
+            message: [{ role: 'char', data: 'initial greeting', chatId: 'm0' }],
+        }],
+    }];
+    const db2 = makeDb();
+    db2.characters = rolledBackChars;
+    const h2 = await bootWalTestRisu({
+        db: db2,
+        characters: rolledBackChars,
+        initialStorage: savedWalStorage,
+        relayEnabled: false,
+    });
+    try {
+        assert.equal(rolledBackChars[0].chats[0].message.length, 3, 'Boot WAL replay must restore all 3 messages even with relay offline');
+        assert.equal(rolledBackChars[0].chats[0].message[2].data, 'remote reply 1');
+        assert.ok(h2.storage.has('risustand_chat_wal_index_v1'), 'WAL must stay retained across consecutive restarts until PC opens bot');
+    } finally {
+        await h2.cleanup();
+    }
+
+    // --- Part 3: Boot Auto-Replay for same-length message edits via baseFingerprint ---
+    const editChars = [{
+        chaId: 'cha-edit-1',
+        name: 'EditBot',
+        chatPage: 0,
+        chats: [{
+            id: 'chat-edit-1',
+            name: 'Chat E',
+            fmIndex: -1,
+            scriptstate: {},
+            message: [{ role: 'char', data: 'orig text', chatId: 'e0' }],
+        }],
+    }];
+    const db3 = makeDb();
+    db3.characters = editChars;
+    let editRpcRes = null;
+    const h3 = await bootWalTestRisu({
+        db: db3,
+        characters: editChars,
+        getCurrentCharacterIndex: async () => -1,
+        onRpcBatchResult: (res) => { editRpcRes = res; },
+    });
+    let editWalStorage = null;
+    try {
+        const editedChat = structuredClone(editChars[0].chats[0]);
+        editedChat.message[0].data = 'remotely edited text';
+        h3.queuedRpcCalls.push({ id: 'rpc-edit-1', op: 'db.setChat', args: [0, 0, editedChat] });
+        for (let i = 0; i < 80 && !editRpcRes; i += 1) {
+            await new Promise((r) => setTimeout(r, 30));
+        }
+        assert.equal(editRpcRes[0].ok, true);
+        editWalStorage = Array.from(h3.storage.entries());
+    } finally {
+        await h3.cleanup();
+    }
+
+    const editRollbackChars = [{
+        chaId: 'cha-edit-1',
+        name: 'EditBot',
+        chatPage: 0,
+        chats: [{
+            id: 'chat-edit-1',
+            name: 'Chat E',
+            fmIndex: -1,
+            scriptstate: {},
+            message: [{ role: 'char', data: 'orig text', chatId: 'e0' }],
+        }],
+    }];
+    const h3Replay = await bootWalTestRisu({
+        db: makeDb(),
+        characters: editRollbackChars,
+        initialStorage: editWalStorage,
+        relayEnabled: false,
+    });
+    try {
+        assert.equal(editRollbackChars[0].chats[0].message[0].data, 'remotely edited text', 'Matching baseFingerprint should replay edits');
+    } finally {
+        await h3Replay.cleanup();
+    }
+
+    // --- Part 4: Conflict Safety Guard refuses overwrite when PC diverged independently ---
+    const divergedChars = [{
+        chaId: 'cha-edit-1',
+        name: 'EditBot',
+        chatPage: 0,
+        chats: [{
+            id: 'chat-edit-1',
+            name: 'Chat E',
+            fmIndex: -1,
+            scriptstate: {},
+            message: [{ role: 'char', data: 'pc edited independently', chatId: 'e0' }],
+        }],
+    }];
+    const h4 = await bootWalTestRisu({
+        db: makeDb(),
+        characters: divergedChars,
+        initialStorage: editWalStorage,
+        relayEnabled: false,
+    });
+    try {
+        assert.equal(divergedChars[0].chats[0].message[0].data, 'pc edited independently', 'Diverged PC chat must NOT be overwritten');
+        const conflictIdx = JSON.parse(h4.storage.get('risustand_chat_wal_index_v1'));
+        assert.equal(conflictIdx['cha-edit-1::chat-edit-1'].conflict, true);
+    } finally {
+        await h4.cleanup();
+    }
+
+    // --- Part 5: New remote chat created via create_chat is recovered on boot if missing ---
+    const newChatSourceChars = [{
+        chaId: 'cha-new-1',
+        name: 'NewChatBot',
+        chatPage: 0,
+        chats: [{
+            id: 'chat-old',
+            name: 'Old Chat',
+            fmIndex: -1,
+            scriptstate: {},
+            message: [{ role: 'char', data: 'old', chatId: 'o0' }],
+        }],
+    }];
+    const h5Create = await bootWalTestRisu({
+        db: makeDb(),
+        characters: newChatSourceChars,
+        getCurrentCharacterIndex: async () => -1,
+    });
+    let newChatWalStorage = null;
+    try {
+        h5Create.queuedCommands.push({ type: 'create_chat', payload: { charIndex: 0, name: 'Remote Room 2' } });
+        for (let i = 0; i < 80 && newChatSourceChars[0].chats.length < 2; i += 1) {
+            await new Promise((r) => setTimeout(r, 30));
+        }
+        assert.equal(newChatSourceChars[0].chats.length, 2);
+        const createdChatId = newChatSourceChars[0].chats[0].id;
+        // Wait for WAL entry for create_chat
+        for (let i = 0; i < 40 && !h5Create.storage.get('risustand_chat_wal_index_v1'); i += 1) {
+            await new Promise((r) => setTimeout(r, 25));
+        }
+        const appended = structuredClone(newChatSourceChars[0].chats[0]);
+        appended.message.push({ role: 'user', data: 'hello new room', chatId: 'nr1' });
+        let setDone = false;
+        h5Create.queuedRpcCalls.push({ id: 'rpc-new-msg', op: 'db.setChat', args: [0, 0, appended] });
+        for (let i = 0; i < 80 && newChatSourceChars[0].chats[0].message.length < 1; i += 1) {
+            await new Promise((r) => setTimeout(r, 30));
+        }
+        await new Promise((r) => setTimeout(r, 60));
+        const idxCheck = JSON.parse(h5Create.storage.get('risustand_chat_wal_index_v1'));
+        assert.equal(idxCheck[`cha-new-1::${createdChatId}`].isNewChat, true);
+        setDone = true;
+        assert.ok(setDone);
+        newChatWalStorage = Array.from(h5Create.storage.entries());
+    } finally {
+        await h5Create.cleanup();
+    }
+
+    const lostNewChatChars = [{
+        chaId: 'cha-new-1',
+        name: 'NewChatBot',
+        chatPage: 0,
+        chats: [{
+            id: 'chat-old',
+            name: 'Old Chat',
+            fmIndex: -1,
+            scriptstate: {},
+            message: [{ role: 'char', data: 'old', chatId: 'o0' }],
+        }],
+    }];
+    const h5Replay = await bootWalTestRisu({
+        db: makeDb(),
+        characters: lostNewChatChars,
+        initialStorage: newChatWalStorage,
+        relayEnabled: false,
+    });
+    try {
+        assert.equal(lostNewChatChars[0].chats.length, 2, 'New remote chat missing after restart must be recovered');
+        const recovered = lostNewChatChars[0].chats.find((c) => c.name === 'Remote Room 2');
+        assert.ok(recovered);
+        assert.equal(recovered.message.length, 1);
+        assert.equal(recovered.message[0].data, 'hello new room');
+    } finally {
+        await h5Replay.cleanup();
+    }
+});

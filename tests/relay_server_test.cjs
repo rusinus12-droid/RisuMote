@@ -5894,6 +5894,9 @@ test('Shadow Journal persists remote commits, detects PC rollback, restores via 
         assert.equal(stBefore.chatPersistence.unpersisted[0].chaId, 'cha-hyeyeon-1');
         assert.equal(stBefore.chatPersistence.rollbacks.length, 0);
 
+        // Simulate PC opening the bot (marks journal entry pcPersisted=true so manual rollback path is deterministically tested)
+        await sendPcPoll({ pcActive: true, unpersistedChars: [] });
+
         // Simulate PC restart rollback back to 2 messages
         dbState.chat.message = dbState.chat.message.slice(0, 2);
         dbState.char.chats[0] = dbState.chat;
@@ -6135,6 +6138,360 @@ test('ARAYA dormant tail extraction, dryRun/apply idempotent recovery, dismiss, 
         if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
         await new Promise((r) => server.close(r));
         await rpcLoop.catch(() => {});
+        try { fs.rmSync(tmpDirPath, { recursive: true, force: true }); } catch (_) {}
+    }
+});
+
+test('dismiss_pc_alert and TTL expiration prevent stale pc_alert modal replay on mobile refresh', async () => {
+    const token = 'tok-stale-alert';
+    const server = relay.createRelayServer({ token, configOverride: { activeProfileId: '' } });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const headers = { 'Content-Type': 'application/json', 'X-RisuStand-Token': token };
+
+    try {
+        // 1) Fresh pc_alert is surfaced in /api/state and cleared by dismiss_pc_alert
+        await requestHttp(port, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers,
+            body: JSON.stringify({
+                bridgeVersion: '2.0.0',
+                triggerEvent: {
+                    id: 'ev-fresh-1',
+                    at: Date.now(),
+                    kind: 'alert_error',
+                    title: 'Error',
+                    message: "Cannot read properties of undefined (reading 'viewScreen')",
+                    source: 'pc_alert',
+                },
+            }),
+        });
+        const st1 = JSON.parse((await requestHttp(port, { path: '/api/state', headers })).body);
+        assert.equal(st1.lastTriggerEvent.id, 'ev-fresh-1');
+
+        const disRes = await requestHttp(port, {
+            method: 'POST',
+            path: '/api/command',
+            headers,
+            body: JSON.stringify({ type: 'dismiss_pc_alert', payload: { eventId: 'ev-fresh-1' } }),
+        });
+        assert.equal(disRes.status, 200);
+        const st2 = JSON.parse((await requestHttp(port, { path: '/api/state', headers })).body);
+        assert.equal(st2.lastTriggerEvent, null);
+
+        // 2) Stale triggerEvent (> 2 minutes old) expires automatically in /api/state
+        await requestHttp(port, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers,
+            body: JSON.stringify({
+                bridgeVersion: '2.0.0',
+                triggerEvent: {
+                    id: 'ev-stale-2',
+                    at: Date.now() - 180000,
+                    kind: 'alert_error',
+                    title: 'Error',
+                    message: 'Old alert',
+                    source: 'pc_alert',
+                },
+            }),
+        });
+        const st3 = JSON.parse((await requestHttp(port, { path: '/api/state', headers })).body);
+        assert.equal(st3.lastTriggerEvent, null);
+
+        // 3) Web UI script compiles and persists rs_last_trigger_ev_id
+        const html = (await requestHttp(port, { path: '/' })).body;
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch);
+        new vm.Script(scriptMatch[1], { filename: 'webapp-stale-alert.js' });
+        assert.ok(html.includes('rs_last_trigger_ev_id'));
+        assert.ok(html.includes('ack_trigger_event'));
+    } finally {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+    }
+});
+
+test('isStrictPrefixMessages, Layer-2 Relay Auto-Replay, safety guards, and clean banner suppression', async () => {
+    // 1) Unit checks for isStrictPrefixMessages
+    const m = (role, data) => ({ role, data });
+    assert.equal(relay.isStrictPrefixMessages([m('user', 'a'), m('char', 'b')], [m('user', 'a'), m('char', 'b'), m('user', 'c')]), true);
+    assert.equal(relay.isStrictPrefixMessages([], [m('user', 'a')]), true);
+    assert.equal(relay.isStrictPrefixMessages([m('user', 'a')], [m('user', 'a')]), false);
+    assert.equal(relay.isStrictPrefixMessages([m('user', 'a'), m('char', 'b')], [m('user', 'a')]), false);
+    assert.equal(relay.isStrictPrefixMessages([m('user', 'a')], [m('char', 'a'), m('user', 'b')]), false);
+    assert.equal(relay.isStrictPrefixMessages([m('user', 'X')], [m('user', 'a'), m('char', 'b')]), false);
+
+    const os = require('node:os');
+    const tmpDirPath = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-l2-autoreplay-'));
+    const journalPath = path.join(tmpDirPath, 'chat-journal.json');
+    const fullChatObj = {
+        id: 'chat-l2-1',
+        name: '한봄이 방',
+        message: [
+            { role: 'user', data: 'U1', chatId: 'u1' },
+            { role: 'char', data: 'A1', chatId: 'a1' },
+            { role: 'user', data: 'U2', chatId: 'u2' },
+            { role: 'char', data: 'A2', chatId: 'a2' },
+        ],
+    };
+    const makeJournal = (pcPersisted) => ({
+        version: 1,
+        entries: {
+            'cha-hanbom-1::chat-l2-1': {
+                key: 'cha-hanbom-1::chat-l2-1',
+                chaId: 'cha-hanbom-1',
+                charIndex: 0,
+                charName: '한봄이',
+                chatIndex: 0,
+                chatId: 'chat-l2-1',
+                chatName: '한봄이 방',
+                messageCount: 4,
+                turnCount: 2,
+                pcPersisted,
+                pcPersistedAt: pcPersisted ? Date.now() : 0,
+                updatedAt: Date.now(),
+                source: 'direct_chat',
+                chatObj: fullChatObj,
+            },
+        },
+        dismissedRollbacks: {},
+        dismissedAraya: {},
+    });
+
+    const bootRelayWithJournal = async (pcPersisted, pcMessages) => {
+        fs.writeFileSync(journalPath, JSON.stringify(makeJournal(pcPersisted)), 'utf8');
+        const token = 'tok-l2-' + Math.random().toString(36).slice(2);
+        const server = relay.createRelayServer({
+            token,
+            chatJournalPath: journalPath,
+            configOverride: { activeProfileId: '' },
+        });
+        await new Promise((r) => server.listen(0, '127.0.0.1', r));
+        const port = server.address().port;
+        const headers = { 'Content-Type': 'application/json', 'X-RisuStand-Token': token };
+
+        const pcDb = {
+            char: { chaId: 'cha-hanbom-1', name: '한봄이', chatPage: 0, chats: [] },
+            chat: { id: 'chat-l2-1', name: '한봄이 방', message: JSON.parse(JSON.stringify(pcMessages)) },
+            rpcCalls: [],
+            setChatCalls: 0,
+        };
+        pcDb.char.chats = [pcDb.chat];
+
+        let stopRpc = false;
+        const handleRpcCalls = async (calls) => {
+            if (!Array.isArray(calls) || !calls.length) return;
+            const results = [];
+            for (const c of calls) {
+                pcDb.rpcCalls.push(c.op);
+                if (c.op === 'db.getChat') {
+                    results.push({ id: c.id, ok: true, value: JSON.parse(JSON.stringify(pcDb.chat)) });
+                } else if (c.op === 'db.setChat') {
+                    pcDb.setChatCalls += 1;
+                    pcDb.chat = JSON.parse(JSON.stringify(c.args[2]));
+                    pcDb.char.chats[0] = pcDb.chat;
+                    results.push({ id: c.id, ok: true, value: { ok: true, pcActive: false, persistedToDisk: false, chaId: 'cha-hanbom-1', messageCount: pcDb.chat.message.length, turnCount: 2 } });
+                } else if (c.op === 'db.getPlugins' || c.op === 'db.listPluginsMeta') {
+                    results.push({ id: c.id, ok: true, value: [] });
+                } else {
+                    results.push({ id: c.id, ok: true, value: null });
+                }
+            }
+            await requestHttp(port, { method: 'POST', path: '/api/pc/rpc-result', headers, body: JSON.stringify({ results }) });
+        };
+
+        const rpcLoop = (async () => {
+            while (!stopRpc) {
+                try {
+                    const wRes = await requestHttp(port, { method: 'POST', path: '/api/pc/rpc-wait', headers, body: JSON.stringify({ timeoutMs: 1500 }) });
+                    if (wRes.status !== 200) break;
+                    const data = JSON.parse(wRes.body || '{}');
+                    if (Array.isArray(data.calls) && data.calls.length) {
+                        await handleRpcCalls(data.calls);
+                    }
+                } catch (_) {
+                    if (stopRpc) break;
+                }
+            }
+        })();
+
+        const sendPoll = async ({ pcActive = false, walProtected = true, walFailed = false } = {}) => {
+            const pollMsgs = pcDb.chat.message.map((msg, idx) => ({
+                index: idx, role: msg.role, chatId: msg.chatId, text: msg.data, html: msg.data, raw: msg.data, images: [], swipeCount: 1, swipeIndex: 0,
+            }));
+            const unpersistedChars = !pcActive && (walProtected || walFailed) ? [{
+                charIndex: 0, chaId: 'cha-hanbom-1', charName: '한봄이', chatIndex: 0, chatId: 'chat-l2-1', chatName: '한봄이 방',
+                messageCount: pcDb.chat.message.length, turnCount: 1, walProtected, walFailed, updatedAt: Date.now(),
+            }] : [];
+            const pRes = await requestHttp(port, {
+                method: 'POST',
+                path: '/api/pc/poll',
+                headers,
+                body: JSON.stringify({
+                    bridgeVersion: '2.0.0',
+                    pluginVersion: '1.2.3',
+                    generating: false,
+                    pcCharIndex: pcActive ? 0 : -1,
+                    pcCharId: pcActive ? 'cha-hanbom-1' : '',
+                    unpersistedChars,
+                    catalog: {
+                        pcActiveCharIndex: pcActive ? 0 : -1,
+                        pcActiveChatIndex: pcActive ? 0 : -1,
+                        characters: [{
+                            index: 0, chaId: 'cha-hanbom-1', name: '한봄이', isPcActive: pcActive,
+                            chats: [{ index: 0, id: 'chat-l2-1', name: '한봄이 방', msgCount: pcDb.chat.message.length, turnCount: relay.computeUATurnStats(pcDb.chat.message).completedTurns }],
+                        }],
+                        modules: [], personas: [],
+                    },
+                    snapshot: {
+                        charName: '한봄이', charIndex: 0, chatIndex: 0, chatUuid: 'chat-l2-1', chatName: '한봄이 방', isPcActive: pcActive,
+                        totalMessages: pollMsgs.length, totalTurns: relay.computeUATurnStats(pcDb.chat.message).completedTurns,
+                        messages: pollMsgs, charContext: { charId: 'cha-hanbom-1', name: '한봄이', desc: '', globalLore: [] },
+                    },
+                }),
+            });
+            const pJson = JSON.parse(pRes.body || '{}');
+            if (Array.isArray(pJson.rpcCalls) && pJson.rpcCalls.length) {
+                void handleRpcCalls(pJson.rpcCalls).catch(() => {});
+            }
+        };
+
+        const close = async () => {
+            stopRpc = true;
+            if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+            await new Promise((r) => server.close(r));
+            await rpcLoop.catch(() => {});
+        };
+
+        return { port, headers, pcDb, sendPoll, close };
+    };
+
+    try {
+        // 2) Layer-2 Auto-Replay succeeds when pcPersisted === false, pcCharIndex === -1, strict prefix
+        const envAuto = await bootRelayWithJournal(false, fullChatObj.message.slice(0, 2));
+        try {
+            await new Promise((r) => setTimeout(r, 40)); // let rpc-wait connect
+            await envAuto.sendPoll({ pcActive: false });
+            for (let i = 0; i < 60 && envAuto.pcDb.setChatCalls === 0; i += 1) {
+                await new Promise((r) => setTimeout(r, 25));
+            }
+            assert.equal(envAuto.pcDb.setChatCalls, 1, 'Layer-2 must auto-replay db.setChat once without manual /restore');
+            assert.equal(envAuto.pcDb.chat.message.length, 4);
+            assert.equal(envAuto.pcDb.chat.message[3].data, 'A2');
+
+            const st = JSON.parse((await requestHttp(envAuto.port, { path: '/api/state', headers: envAuto.headers })).body);
+            assert.equal(st.chatPersistence.rollbacks.length, 0);
+            assert.ok(st.chatPersistence.lastAutoSynced);
+            assert.equal(st.chatPersistence.lastAutoSynced.restoredMessages, 2);
+
+            // 3) Check Web UI compiles and suppresses nagging banner for normal WAL-protected unpersisted chats
+            const html = (await requestHttp(envAuto.port, { path: '/' })).body;
+            const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+            assert.ok(scriptMatch);
+            new vm.Script(scriptMatch[1], { filename: 'webapp-persistence-clean-ui.js' });
+
+            const fnMatch = scriptMatch[1].match(/function renderChatPersistenceUI\(st\) \{[\s\S]*?\n  \}/);
+            assert.ok(fnMatch, 'renderChatPersistenceUI should be present in served HTML');
+
+            const makeEl = (id) => ({
+                id,
+                style: { display: '', color: '' },
+                innerHTML: '',
+                textContent: '',
+                classes: new Set(),
+                classList: { toggle: (c, on) => (on ? makeEl._c : null) },
+                querySelectorAll: () => [],
+            });
+            const bannerEl = { style: { display: 'none' }, innerHTML: '', classList: { _s: new Set(), toggle(c, on) { if (on) this._s.add(c); else this._s.delete(c); }, remove(c) { this._s.delete(c); } }, querySelectorAll: () => [] };
+            const badgeEl = { style: { color: '' }, textContent: '' };
+            const bodyEl = { innerHTML: '', querySelectorAll: () => [] };
+            const uiCtx = {
+                lastChatPersistenceSig: '',
+                unpersistedBannerSnoozeSig: '',
+                lastState: null,
+                esc: (s) => String(s ?? ''),
+                wireChatPersistenceButtons: () => {},
+                document: {
+                    getElementById: (id) => (id === 'chatSyncBanner' ? bannerEl : id === 'chatPersistBadge' ? badgeEl : id === 'chatPersistBody' ? bodyEl : makeEl(id)),
+                },
+            };
+            vm.runInNewContext(`${fnMatch[0]}\n`, uiCtx);
+
+            // Normal WAL-protected unpersisted -> top banner stays hidden, card shows "자동 보호 중"
+            uiCtx.renderChatPersistenceUI({
+                snapshot: { charIndex: 0, charContext: { charId: 'cha-hanbom-1' } },
+                chatPersistence: {
+                    rollbacks: [],
+                    arayaRecoverable: [],
+                    lastAutoSynced: null,
+                    unpersisted: [{ charName: '한봄이', chaId: 'cha-hanbom-1', chatName: '한봄이 방', messageCount: 4, turnCount: 2, walProtected: true, walFailed: false }],
+                },
+            });
+            assert.equal(bannerEl.style.display, 'none', 'Top banner must stay hidden for normal WAL-protected remote chats');
+            assert.equal(badgeEl.textContent, '자동 보호 중 1봇');
+            assert.ok(bodyEl.innerHTML.includes('자동 영구 동기화 보호 중'));
+
+            // walFailed: true -> surfaces amber warning banner
+            uiCtx.renderChatPersistenceUI({
+                snapshot: { charIndex: 0, charContext: { charId: 'cha-hanbom-1' } },
+                chatPersistence: {
+                    rollbacks: [],
+                    arayaRecoverable: [],
+                    lastAutoSynced: null,
+                    unpersisted: [{ charName: '한봄이', chaId: 'cha-hanbom-1', chatName: '한봄이 방', messageCount: 4, turnCount: 2, walProtected: false, walFailed: true }],
+                },
+            });
+            assert.equal(bannerEl.style.display, 'flex', 'Warning banner should appear only when walFailed === true');
+            assert.equal(badgeEl.textContent, '저장 오류 1봇');
+        } finally {
+            await envAuto.close();
+        }
+
+        // 4a) Safety Guard: pcPersisted === true must NOT auto-replay
+        const envPersisted = await bootRelayWithJournal(true, fullChatObj.message.slice(0, 2));
+        try {
+            await new Promise((r) => setTimeout(r, 40));
+            await envPersisted.sendPoll({ pcActive: false, walProtected: false });
+            await new Promise((r) => setTimeout(r, 100));
+            assert.equal(envPersisted.pcDb.setChatCalls, 0, 'Must NOT auto-replay when entry.pcPersisted === true');
+            const stP = JSON.parse((await requestHttp(envPersisted.port, { path: '/api/state', headers: envPersisted.headers })).body);
+            assert.equal(stP.chatPersistence.rollbacks.length, 1);
+        } finally {
+            await envPersisted.close();
+        }
+
+        // 4b) Safety Guard: pcActive === true (user actively viewing bot on PC) must NOT auto-replay
+        const envActive = await bootRelayWithJournal(false, fullChatObj.message.slice(0, 2));
+        try {
+            await new Promise((r) => setTimeout(r, 40));
+            await envActive.sendPoll({ pcActive: true });
+            await new Promise((r) => setTimeout(r, 100));
+            assert.equal(envActive.pcDb.setChatCalls, 0, 'Must NOT auto-replay while bot is active on PC');
+            const stA = JSON.parse((await requestHttp(envActive.port, { path: '/api/state', headers: envActive.headers })).body);
+            assert.equal(stA.chatPersistence.rollbacks.length, 1);
+        } finally {
+            await envActive.close();
+        }
+
+        // 4c) Safety Guard: Diverged PC history must NOT auto-replay
+        const envDiverged = await bootRelayWithJournal(false, [
+            { role: 'user', data: 'U1_DIFFERENT_ON_PC', chatId: 'u1' },
+            { role: 'char', data: 'A1', chatId: 'a1' },
+        ]);
+        try {
+            await new Promise((r) => setTimeout(r, 40));
+            await envDiverged.sendPoll({ pcActive: false });
+            await new Promise((r) => setTimeout(r, 100));
+            assert.equal(envDiverged.pcDb.setChatCalls, 0, 'Must NOT auto-replay when PC chat diverged from journal prefix');
+            assert.equal(envDiverged.pcDb.chat.message[0].data, 'U1_DIFFERENT_ON_PC');
+            const stD = JSON.parse((await requestHttp(envDiverged.port, { path: '/api/state', headers: envDiverged.headers })).body);
+            assert.equal(stD.chatPersistence.rollbacks.length, 1);
+        } finally {
+            await envDiverged.close();
+        }
+    } finally {
         try { fs.rmSync(tmpDirPath, { recursive: true, force: true }); } catch (_) {}
     }
 });

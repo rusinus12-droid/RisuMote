@@ -235,6 +235,18 @@ function extractArayaRecoverableChats(storagePathOrObj = PLUGIN_STORAGE_PATH) {
     return results.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
+function isStrictPrefixMessages(pcMsgs, journalMsgs) {
+    if (!Array.isArray(pcMsgs) || !Array.isArray(journalMsgs)) return false;
+    if (pcMsgs.length >= journalMsgs.length) return false;
+    for (let i = 0; i < pcMsgs.length; i += 1) {
+        const pm = pcMsgs[i] || {};
+        const jm = journalMsgs[i] || {};
+        if (String(pm.role || '') !== String(jm.role || '')) return false;
+        if (String(pm.data ?? '') !== String(jm.data ?? '')) return false;
+    }
+    return true;
+}
+
 function detectChatRollbackAgainstJournal(entry, { charIndex = -1, chatIndex = -1, pcMsgCount = 0, pcTurnCount = 0, snapshot = null, dismissed = null } = {}) {
     if (!entry || typeof entry !== 'object') return null;
     const jMsgCount = Number(entry.messageCount || 0);
@@ -10423,7 +10435,13 @@ function renderWebApp() {
   let lastModulesRenderSig = '';
   let lastChatVarsRenderSig = '';
   let lastBgHtmlSig = '';
-  let lastHandledTriggerEventId = '';
+  let lastHandledTriggerEventId = (() => {
+    try { return localStorage.getItem('rs_last_trigger_ev_id') || ''; } catch (_) { return ''; }
+  })();
+  function markTriggerEventHandled(evId) {
+    lastHandledTriggerEventId = String(evId || '');
+    try { localStorage.setItem('rs_last_trigger_ev_id', lastHandledTriggerEventId); } catch (_) {}
+  }
   let botMenuExpanded = false;
   let lastDirectErrAt = 0;
   let localRequestPending = false;
@@ -11461,7 +11479,9 @@ function renderWebApp() {
         }
         closeTriggerModal();
         if (ev.source === 'pc_alert') {
-          api('/api/command', { method: 'POST', body: JSON.stringify({ type: 'dismiss_pc_alert' }) }).catch(() => {});
+          api('/api/command', { method: 'POST', body: JSON.stringify({ type: 'dismiss_pc_alert', payload: { eventId: ev.id || '' } }) }).catch(() => {});
+        } else {
+          api('/api/command', { method: 'POST', body: JSON.stringify({ type: 'ack_trigger_event', payload: { eventId: ev.id || '' } }) }).catch(() => {});
         }
       };
 
@@ -12328,27 +12348,31 @@ function renderWebApp() {
   function renderChatPersistenceUI(st) {
     const cp = (st && st.chatPersistence) || null;
     const rollbacks = (cp && Array.isArray(cp.rollbacks)) ? cp.rollbacks : [];
+    const visibleRollbacks = rollbacks.filter((rb) => rb && !rb.autoReplaying);
     const unpersisted = (cp && Array.isArray(cp.unpersisted)) ? cp.unpersisted : [];
+    const walFailedUnpersisted = unpersisted.filter((u) => u && u.walFailed === true);
     const arayaRec = (cp && Array.isArray(cp.arayaRecoverable)) ? cp.arayaRecoverable : [];
+    const lastAutoSynced = (cp && cp.lastAutoSynced && typeof cp.lastAutoSynced === 'object') ? cp.lastAutoSynced : null;
+    const showLastAutoSynced = Boolean(lastAutoSynced && lastAutoSynced.at && (Date.now() - Number(lastAutoSynced.at)) < 3600000);
     const snap = (st && st.snapshot) || {};
     const curChaId = String((snap.charContext && snap.charContext.charId) || '');
-    const unpersistedSig = unpersisted.map((u) => u.chaId + ':' + u.messageCount).join(',');
-    const sig = JSON.stringify([rollbacks, unpersisted, arayaRec, curChaId, unpersistedBannerSnoozeSig, snap.charIndex]);
+    const unpersistedSig = walFailedUnpersisted.map((u) => u.chaId + ':' + u.messageCount).join(',');
+    const sig = JSON.stringify([visibleRollbacks, unpersisted, arayaRec, showLastAutoSynced ? lastAutoSynced.at : 0, curChaId, unpersistedBannerSnoozeSig, snap.charIndex]);
     if (sig === lastChatPersistenceSig) return;
     lastChatPersistenceSig = sig;
 
     const bannerEl = document.getElementById('chatSyncBanner');
     if (bannerEl) {
-      const hasRollback = rollbacks.length > 0;
+      const hasRollback = visibleRollbacks.length > 0;
       const hasAraya = arayaRec.length > 0;
-      const showUnpersisted = unpersisted.length > 0 && unpersistedSig !== unpersistedBannerSnoozeSig;
+      const showUnpersisted = walFailedUnpersisted.length > 0 && unpersistedSig !== unpersistedBannerSnoozeSig;
       if (!hasRollback && !hasAraya && !showUnpersisted) {
         bannerEl.style.display = 'none';
         bannerEl.innerHTML = '';
         bannerEl.classList.remove('is-rollback');
       } else {
         const rows = [];
-        for (const rb of rollbacks) {
+        for (const rb of visibleRollbacks) {
           rows.push(
             '<div class="rs-sync-banner-row">' +
               '<div class="rs-sync-banner-msg"><b>🚨 채팅 롤백 감지:</b> ' + esc(rb.charName || '봇') + ' (' + esc(rb.chatName || '') + ') — PC ' + rb.pcMsgCount + '개 vs 백업 ' + rb.journalMsgCount + '개 (누락 ' + rb.missingMessages + '개)</div>' +
@@ -12371,10 +12395,10 @@ function renderWebApp() {
           );
         }
         if (showUnpersisted) {
-          const names = unpersisted.map((u) => esc(u.charName || u.chaId)).join(', ');
+          const names = walFailedUnpersisted.map((u) => esc(u.charName || u.chaId)).join(', ');
           rows.push(
             '<div class="rs-sync-banner-row">' +
-              '<div class="rs-sync-banner-msg"><b>💾 PC 디스크 미반영:</b> ' + names + ' — 원격 대화가 PC 메모리에만 있습니다. 새로고침/종료 전 PC RisuAI에서 해당 봇을 1회 열어주세요.</div>' +
+              '<div class="rs-sync-banner-msg"><b>💾 PC 디스크 미반영 (WAL 오류):</b> ' + names + ' — RisuAI 저장소 쓰기에 실패했습니다. 새로고침/종료 전 PC RisuAI에서 해당 봇을 1회 열어주세요.</div>' +
               '<div class="rs-sync-banner-actions">' +
                 '<button type="button" class="pill" style="min-height:28px; padding:0 9px; font-size:11.5px;" data-cp-snooze="' + esc(unpersistedSig) + '">닫기</button>' +
               '</div>' +
@@ -12391,19 +12415,29 @@ function renderWebApp() {
     const badgeEl = document.getElementById('chatPersistBadge');
     const bodyEl = document.getElementById('chatPersistBody');
     if (badgeEl && bodyEl) {
-      if (rollbacks.length || arayaRec.length) {
-        badgeEl.textContent = '복구 필요 ' + (rollbacks.length + arayaRec.length) + '건';
+      if (visibleRollbacks.length || arayaRec.length) {
+        badgeEl.textContent = '복구 필요 ' + (visibleRollbacks.length + arayaRec.length) + '건';
         badgeEl.style.color = 'var(--danger)';
-      } else if (unpersisted.length) {
-        badgeEl.textContent = 'PC 저장 대기 ' + unpersisted.length + '봇';
+      } else if (walFailedUnpersisted.length) {
+        badgeEl.textContent = '저장 오류 ' + walFailedUnpersisted.length + '봇';
         badgeEl.style.color = '#d97706';
+      } else if (unpersisted.length) {
+        badgeEl.textContent = '자동 보호 중 ' + unpersisted.length + '봇';
+        badgeEl.style.color = '#0f766e';
       } else {
         badgeEl.textContent = '정상';
         badgeEl.style.color = '';
       }
 
       const items = [];
-      for (const rb of rollbacks) {
+      if (showLastAutoSynced) {
+        items.push(
+          '<div class="rs-sync-item">' +
+            '<div style="min-width:0; flex:1 1 200px;"><b>✅ 최근 자동 복구: ' + esc(lastAutoSynced.charName || '봇') + '</b> · ' + esc(lastAutoSynced.chatName || '') + '<br><span style="color:var(--sub); font-size:11.5px;">메시지 ' + Number(lastAutoSynced.restoredMessages || 0) + '개가 PC 재연결 시 자동으로 복원되었습니다.</span></div>' +
+          '</div>'
+        );
+      }
+      for (const rb of visibleRollbacks) {
         items.push(
           '<div class="rs-sync-item is-danger">' +
             '<div style="min-width:0; flex:1 1 200px;"><b>🚨 롤백: ' + esc(rb.charName || '봇') + '</b> · ' + esc(rb.chatName || '') + '<br><span style="color:var(--sub); font-size:11.5px;">PC ' + rb.pcMsgCount + '개 / 백업 저널 ' + rb.journalMsgCount + '개 (누락 ' + rb.missingMessages + '개)</span></div>' +
@@ -12426,11 +12460,19 @@ function renderWebApp() {
         );
       }
       for (const u of unpersisted) {
-        items.push(
-          '<div class="rs-sync-item is-warn">' +
-            '<div style="min-width:0; flex:1 1 200px;"><b>💾 PC 디스크 미반영: ' + esc(u.charName || u.chaId) + '</b><br><span style="color:var(--sub); font-size:11.5px;">' + esc(u.chatName || '') + ' · 메시지 ' + u.messageCount + '개 (' + u.turnCount + '턴) — PC에서 이 봇을 1회 열면 디스크 저장됨</span></div>' +
-          '</div>'
-        );
+        if (u && u.walFailed) {
+          items.push(
+            '<div class="rs-sync-item is-warn">' +
+              '<div style="min-width:0; flex:1 1 200px;"><b>💾 PC 디스크 미반영 (WAL 오류): ' + esc(u.charName || u.chaId) + '</b><br><span style="color:var(--sub); font-size:11.5px;">' + esc(u.chatName || '') + ' · 메시지 ' + u.messageCount + '개 (' + u.turnCount + '턴) — PC에서 이 봇을 1회 열면 디스크 저장됨</span></div>' +
+            '</div>'
+          );
+        } else {
+          items.push(
+            '<div class="rs-sync-item">' +
+              '<div style="min-width:0; flex:1 1 200px;"><b>🛡️ 자동 영구 동기화 보호 중: ' + esc(u.charName || u.chaId) + '</b><br><span style="color:var(--sub); font-size:11.5px;">' + esc(u.chatName || '') + ' · 메시지 ' + u.messageCount + '개 (' + u.turnCount + '턴) · RisuAI 저장소 + 중계 저널 이중 보호 중 · PC 재시작 시 자동 복구되며, PC에서 봇을 열면 database.bin에 자동 병합됩니다.</span></div>' +
+            '</div>'
+          );
+        }
       }
       bodyEl.innerHTML = items.length ? items.join('') : '<div style="color:var(--sub); font-size:12.5px;">PC 디스크 미반영 내역이나 롤백 감지가 없습니다.</div>';
       wireChatPersistenceButtons(bodyEl);
@@ -12533,15 +12575,18 @@ function renderWebApp() {
       toast('응답 오류: ' + (st.lastDirectError.message || '실패'));
     }
     if (st.lastTriggerEvent && st.lastTriggerEvent.id && st.lastTriggerEvent.id !== lastHandledTriggerEventId) {
-      lastHandledTriggerEventId = st.lastTriggerEvent.id;
+      markTriggerEventHandled(st.lastTriggerEvent.id);
       const tev = st.lastTriggerEvent;
-      if (tev.kind === 'error') {
-        localRequestPending = false;
-        pendingReplyTarget = null;
-        if (localRequestTimer) { clearTimeout(localRequestTimer); localRequestTimer = null; }
+      const isStaleEvent = Boolean(tev.at && (Date.now() - Number(tev.at) > 120000));
+      if (!isStaleEvent) {
+        if (tev.kind === 'error') {
+          localRequestPending = false;
+          pendingReplyTarget = null;
+          if (localRequestTimer) { clearTimeout(localRequestTimer); localRequestTimer = null; }
+        }
+        if (tev.kind === 'prompt_select' || tev.kind === 'prompt_input' || tev.kind === 'notice' || tev.kind === 'alert_error') showTriggerModal(tev);
+        else if (tev.kind === 'error') toast('⚠️ ' + (tev.message || '트리거 오류'));
       }
-      if (tev.kind === 'prompt_select' || tev.kind === 'prompt_input' || tev.kind === 'notice' || tev.kind === 'alert_error') showTriggerModal(tev);
-      else if (tev.kind === 'error') toast('⚠️ ' + (tev.message || '트리거 오류'));
     }
     syncComposerBusy(Boolean(isBusy || localRequestPending));
 
@@ -22024,6 +22069,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
         pcCharId: '',
         pcUnpersistedChars: [],
         rollbacksByKey: new Map(),
+        lastAutoSynced: null,
+        autoReplayInFlight: new Set(),
+        autoReplayAttempts: new Map(),
     };
     let arayaScanCache = { path: '', mtimeMs: -1, items: [] };
     const getCachedArayaRecoverable = () => {
@@ -22155,13 +22203,90 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             saveChatJournal();
         },
 
+        scheduleAutoReplayRollback(key, rb) {
+            const entry = chatJournal.entries[key];
+            if (!entry || !entry.chatObj || !Array.isArray(entry.chatObj.message)) return false;
+            if (!rb || entry.pcPersisted) return false;
+            if (rb.prefixVerified === false || rb.autoReplaySkipped) return false;
+            if (pcPersistenceState.pcCharId && pcPersistenceState.pcCharId === entry.chaId) return false;
+            if (!hostRpc.isConnected() || state.generating) return false;
+            if (pcPersistenceState.autoReplayInFlight.has(key)) return false;
+
+            const sig = `${Number(entry.updatedAt || 0)}:${Number(rb.pcMsgCount || 0)}`;
+            const prevAttempt = pcPersistenceState.autoReplayAttempts.get(key);
+            const attemptCount = (prevAttempt && prevAttempt.sig === sig) ? prevAttempt.count : 0;
+            if (attemptCount >= 2) return false;
+            pcPersistenceState.autoReplayAttempts.set(key, { sig, count: attemptCount + 1 });
+
+            rb.autoReplaying = true;
+            pcPersistenceState.autoReplayInFlight.add(key);
+
+            void (async () => {
+                try {
+                    const { charIndex, chatIndex } = chatJournalManager.resolveTargetIndices(entry);
+                    if (!Number.isInteger(charIndex) || charIndex < 0 || !Number.isInteger(chatIndex) || chatIndex < 0) {
+                        rb.autoReplaying = false;
+                        rb.autoReplaySkipped = 'invalid_indices';
+                        return;
+                    }
+                    const currentChat = await hostRpc.invoke('db.getChat', [charIndex, chatIndex], 15000);
+                    const pcMsgs = (currentChat && Array.isArray(currentChat.message)) ? currentChat.message : null;
+                    if (!isStrictPrefixMessages(pcMsgs, entry.chatObj.message)) {
+                        rb.autoReplaying = false;
+                        rb.autoReplaySkipped = 'diverged';
+                        return;
+                    }
+                    if (pcPersistenceState.pcCharId && pcPersistenceState.pcCharId === entry.chaId) {
+                        rb.autoReplaying = false;
+                        return;
+                    }
+                    const restoredCount = entry.chatObj.message.length - pcMsgs.length;
+                    const rpcRes = await hostRpc.invoke('db.setChat', [charIndex, chatIndex, cloneJsonSafe(entry.chatObj)], 20000);
+                    pluginAdapter.invalidateReadCache();
+                    const persistedToDisk = Boolean(rpcRes && typeof rpcRes === 'object' && rpcRes.persistedToDisk);
+                    entry.pcPersisted = persistedToDisk;
+                    entry.pcPersistedAt = persistedToDisk ? Date.now() : 0;
+                    if (chatJournal.dismissedRollbacks) delete chatJournal.dismissedRollbacks[key];
+                    pcPersistenceState.rollbacksByKey.delete(key);
+                    pcPersistenceState.lastAutoSynced = {
+                        key,
+                        chaId: entry.chaId,
+                        charName: entry.charName,
+                        chatName: entry.chatName,
+                        restoredMessages: restoredCount,
+                        at: Date.now(),
+                    };
+                    saveChatJournal();
+                    state.snapshotVersion += 1;
+                    notifySnapshotWaiters();
+                } catch (_) {
+                    rb.autoReplaying = false;
+                    rb.autoReplayFailed = true;
+                } finally {
+                    pcPersistenceState.autoReplayInFlight.delete(key);
+                }
+            })();
+            return true;
+        },
+
+        flushPendingAutoReplays() {
+            if (!hostRpc.isConnected() || state.generating) return;
+            for (const [key, rb] of pcPersistenceState.rollbacksByKey.entries()) {
+                if (rb && !rb.autoReplaying) {
+                    chatJournalManager.scheduleAutoReplayRollback(key, rb);
+                }
+            }
+        },
+
         reconcileWithPc({ catalog = null, snapshot = null, pcCharIndex = null, pcCharId = null, unpersistedChars = null } = {}) {
             if (typeof pcCharIndex === 'number' && Number.isFinite(pcCharIndex)) {
                 pcPersistenceState.pcCharIndex = pcCharIndex;
             } else if (catalog && typeof catalog.pcActiveCharIndex === 'number') {
                 pcPersistenceState.pcCharIndex = catalog.pcActiveCharIndex;
             }
-            if (typeof pcCharId === 'string' && pcCharId) {
+            if (pcPersistenceState.pcCharIndex < 0) {
+                pcPersistenceState.pcCharId = '';
+            } else if (typeof pcCharId === 'string' && pcCharId) {
                 pcPersistenceState.pcCharId = pcCharId;
             } else if (catalog && Array.isArray(catalog.characters) && pcPersistenceState.pcCharIndex >= 0) {
                 const activeChar = catalog.characters.find((c) => c && Number(c.index) === pcPersistenceState.pcCharIndex)
@@ -22180,6 +22305,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                         chatName: String(u.chatName || ''),
                         messageCount: Number(u.messageCount || 0),
                         turnCount: Number(u.turnCount || 0),
+                        walProtected: Boolean(u.walProtected),
+                        walFailed: Boolean(u.walFailed),
+                        autoReplayedAt: Number(u.autoReplayedAt || 0),
                         updatedAt: Number(u.updatedAt || 0),
                     }));
             }
@@ -22249,7 +22377,15 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     dismissed,
                 });
                 if (rb) {
+                    const prevRb = pcPersistenceState.rollbacksByKey.get(key);
+                    if (pcPersistenceState.autoReplayInFlight.has(key)) {
+                        rb.autoReplaying = true;
+                    } else if (prevRb && prevRb.pcMsgCount === rb.pcMsgCount && prevRb.journalMsgCount === rb.journalMsgCount) {
+                        if (prevRb.autoReplaySkipped) rb.autoReplaySkipped = prevRb.autoReplaySkipped;
+                        if (prevRb.autoReplayFailed) rb.autoReplayFailed = prevRb.autoReplayFailed;
+                    }
                     pcPersistenceState.rollbacksByKey.set(key, rb);
+                    chatJournalManager.scheduleAutoReplayRollback(key, rb);
                 } else {
                     pcPersistenceState.rollbacksByKey.delete(key);
                 }
@@ -22277,6 +22413,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                         chatName: String(entry.chatName || ''),
                         messageCount: Number(entry.messageCount || 0),
                         turnCount: Number(entry.turnCount || 0),
+                        walProtected: true,
+                        walFailed: false,
+                        autoReplayedAt: 0,
                         updatedAt: Number(entry.updatedAt || 0),
                     });
                 }
@@ -22332,6 +22471,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 unpersisted: Array.from(unpersistedMap.values()),
                 rollbacks: Array.from(pcPersistenceState.rollbacksByKey.values()),
                 arayaRecoverable,
+                lastAutoSynced: pcPersistenceState.lastAutoSynced,
             };
         },
 
@@ -23315,6 +23455,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 state.pcConnected = true;
                 state.pcLastSeen = Date.now();
                 rpcState.rpcClientActive = true;
+                if (pcPersistenceState.rollbacksByKey.size > 0) {
+                    setTimeout(() => chatJournalManager.flushPendingAutoReplays(), 10);
+                }
                 if (!rpcState.pcSyncedOnce) {
                     rpcState.pcSyncedOnce = true;
                     setTimeout(() => {
@@ -23444,6 +23587,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             };
             const reqCv = parseRev(urlObj.searchParams.get('cv'));
             const reqSv = parseRev(urlObj.searchParams.get('sv'));
+            if (state.lastTriggerEvent && Number(state.lastTriggerEvent.at) > 0 && (Date.now() - Number(state.lastTriggerEvent.at) > 120000)) {
+                state.lastTriggerEvent = null;
+            }
             const payload = {
                 pcConnected: connected,
                 bridgeVersion: state.bridgeVersion,
@@ -23590,6 +23736,19 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             try {
                 const body = JSON.parse((await readBody(req)) || '{}');
                 if (!body.type) return sendJson(res, 400, { error: 'Missing command type' }, req);
+                if (body.type === 'dismiss_pc_alert') {
+                    const evId = (body.payload && body.payload.eventId) ? String(body.payload.eventId) : '';
+                    if (state.lastTriggerEvent && (!evId || state.lastTriggerEvent.id === evId || state.lastTriggerEvent.source === 'pc_alert')) {
+                        state.lastTriggerEvent = null;
+                    }
+                }
+                if (body.type === 'ack_trigger_event') {
+                    const evId = (body.payload && body.payload.eventId) ? String(body.payload.eventId) : '';
+                    if (state.lastTriggerEvent && (!evId || state.lastTriggerEvent.id === evId)) {
+                        state.lastTriggerEvent = null;
+                    }
+                    return sendJson(res, 200, { ok: true }, req);
+                }
                 if (body.type === 'set_custom_toggle' && body.payload && typeof body.payload === 'object') {
                     const p = body.payload;
                     const key = String(p.key || '').trim();
@@ -25788,6 +25947,7 @@ module.exports = {
     hashChatMsgDigest,
     buildChatTailSummary,
     extractArayaRecoverableChats,
+    isStrictPrefixMessages,
     detectChatRollbackAgainstJournal,
     createRelayServer,
 };
