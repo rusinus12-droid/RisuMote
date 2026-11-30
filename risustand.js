@@ -4237,7 +4237,118 @@
         let viewChatIndex = -1;
         const assetDataCache = new Map();
         const charIdByIndex = new Map(); // charIndex -> chaId
+        const unpersistedChars = new Map(); // chaId -> { charIndex, chaId, charName, chatIndex, chatId, chatName, messageCount, turnCount, updatedAt }
+        let pcActivePersistTrack = { chaId: '', since: 0 };
+        const PC_PERSIST_SETTLE_MS = 2000;
         let swipeHistory = Object.create(null);
+
+        async function resolveCharMetaForPersist(cIdx, charObjHint = null, { needName = true } = {}) {
+            const ci = Number(cIdx);
+            let chaId = (charObjHint && charObjHint.chaId) ? String(charObjHint.chaId) : (charIdByIndex.get(ci) || '');
+            let charName = (charObjHint && charObjHint.name) ? String(charObjHint.name) : '';
+            if ((!chaId || (needName && !charName)) && ci >= 0) {
+                try {
+                    const ch = await risuai.getCharacterFromIndex(ci);
+                    if (ch && typeof ch === 'object') {
+                        if (!chaId && ch.chaId) chaId = String(ch.chaId);
+                        if (!charName && ch.name) charName = String(ch.name);
+                    }
+                } catch (_) {}
+            }
+            if (!chaId) chaId = String(ci);
+            if (!charName) charName = `Character ${ci + 1}`;
+            if (ci >= 0 && chaId) charIdByIndex.set(ci, chaId);
+            return { chaId, charName };
+        }
+
+        async function trackCharPersistence(cIdx, chIdx, chatObj, charObjHint = null) {
+            const ci = Number(cIdx);
+            const chi = Number(chIdx);
+            let pcCharIdx = -1;
+            try { pcCharIdx = await risuai.getCurrentCharacterIndex(); } catch (_) {}
+            const { chaId, charName } = await resolveCharMetaForPersist(ci, charObjHint);
+            const msgs = Array.isArray(chatObj && chatObj.message) ? chatObj.message : [];
+            const turnCount = computeUATurnStats(msgs).completedTurns;
+            const pcActive = pcCharIdx >= 0 && pcCharIdx === ci;
+            if (!pcActive) {
+                unpersistedChars.set(chaId, {
+                    charIndex: ci,
+                    chaId,
+                    charName,
+                    chatIndex: chi,
+                    chatId: String((chatObj && chatObj.id) || ''),
+                    chatName: String((chatObj && chatObj.name) || ''),
+                    messageCount: msgs.length,
+                    turnCount,
+                    updatedAt: Date.now(),
+                });
+                return { pcActive: false, persistedToDisk: false, chaId, charName, messageCount: msgs.length, turnCount };
+            }
+            if (pcActivePersistTrack.chaId !== chaId) {
+                pcActivePersistTrack = { chaId, since: Date.now() };
+            }
+            return { pcActive: true, persistedToDisk: true, chaId, charName, messageCount: msgs.length, turnCount };
+        }
+
+        async function reconcilePcActivePersistence() {
+            let pcCharIdx = -1;
+            try { pcCharIdx = await risuai.getCurrentCharacterIndex(); } catch (_) {}
+            if (pcCharIdx < 0) {
+                pcActivePersistTrack = { chaId: '', since: 0 };
+                return { pcCharIdx: -1, pcCharId: '' };
+            }
+            const { chaId } = await resolveCharMetaForPersist(pcCharIdx, null, { needName: false });
+            if (pcActivePersistTrack.chaId !== chaId) {
+                pcActivePersistTrack = { chaId, since: Date.now() };
+            } else if (unpersistedChars.has(chaId) && (Date.now() - pcActivePersistTrack.since) >= PC_PERSIST_SETTLE_MS) {
+                unpersistedChars.delete(chaId);
+            }
+            return { pcCharIdx, pcCharId: chaId };
+        }
+
+        async function writeChatVerified(cIdx, chIdx, chatObj, charObjHint = null) {
+            const ci = Number(cIdx);
+            const chi = Number(chIdx);
+            await risuai.setChatToIndex(ci, chi, chatObj);
+            const verified = await risuai.getChatFromIndex(ci, chi);
+            const expectedMsgs = Array.isArray(chatObj && chatObj.message) ? chatObj.message : [];
+            const actualMsgs = Array.isArray(verified && verified.message) ? verified.message : null;
+            if (!verified || typeof verified !== 'object' || !actualMsgs || actualMsgs.length !== expectedMsgs.length) {
+                throw new Error('PC RisuAI 채팅 저장 검증 실패: dbWrite 권한 팝업이 거부/대기 중이거나 인덱스가 일치하지 않습니다.');
+            }
+            if (expectedMsgs.length > 0) {
+                const expLast = expectedMsgs[expectedMsgs.length - 1] || {};
+                const actLast = actualMsgs[actualMsgs.length - 1] || {};
+                if (String(expLast.role || '') !== String(actLast.role || '') || String(expLast.data ?? '') !== String(actLast.data ?? '')) {
+                    throw new Error('PC RisuAI 채팅 저장 검증 실패: 마지막 메시지 내용이 반영되지 않았습니다.');
+                }
+            }
+            const persistInfo = await trackCharPersistence(ci, chi, verified, charObjHint);
+            cachedSnapDb = null;
+            lastSnapSig = '';
+            lastCatalogSig = '';
+            setTimeout(() => pollOnce(true), 80);
+            return { ok: true, ...persistInfo };
+        }
+
+        async function writeCharacterVerified(cIdx, charObj) {
+            const ci = Number(cIdx);
+            await risuai.setCharacterToIndex(ci, charObj);
+            const verified = await risuai.getCharacterFromIndex(ci);
+            if (!verified || typeof verified !== 'object') {
+                throw new Error('PC RisuAI 캐릭터 저장 검증 실패: dbWrite 권한을 확인해 주세요.');
+            }
+            const chats = Array.isArray(verified.chats) ? verified.chats : [];
+            const chIdx = typeof verified.chatPage === 'number' && verified.chatPage >= 0 && verified.chatPage < chats.length
+                ? verified.chatPage
+                : 0;
+            const persistInfo = await trackCharPersistence(ci, chIdx, chats[chIdx] || null, verified);
+            cachedSnapDb = null;
+            lastSnapSig = '';
+            lastCatalogSig = '';
+            setTimeout(() => pollOnce(true), 80);
+            return { ok: true, ...persistInfo };
+        }
 
         function makeSwipeKey(charObj, cIdx, chatObj, chIdx, msgIdx) {
             return `${(charObj && charObj.chaId) || cIdx}:${(chatObj && chatObj.id) || chIdx}:${msgIdx}`;
@@ -8216,8 +8327,7 @@
                         }
                     }
                     if (applied) {
-                        await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                        lastSnapSig = '';
+                        await writeChatVerified(cIdx, chIdx, chatObj, charObj);
                         return { kind: 'ok' };
                     }
                 }
@@ -8416,8 +8526,7 @@
                 return { kind: 'error', message: `트리거 함수 '${triggerName}' 를 찾지 못했습니다.` };
             }
             if (dirty) {
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                lastSnapSig = '';
+                await writeChatVerified(cIdx, chIdx, chatObj, charObj);
             }
             if (notices.length) {
                 const lastNotice = notices[notices.length - 1];
@@ -8487,7 +8596,7 @@
                     id: makeUuid(),
                 });
                 charObj.chatPage = 0;
-                await risuai.setCharacterToIndex(cIdx, charObj);
+                await writeCharacterVerified(cIdx, charObj);
                 viewCharIndex = cIdx;
                 viewChatIndex = 0;
                 lastSnapSig = '';
@@ -8550,7 +8659,7 @@
                         time: Date.now(),
                     });
                 }
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
+                await writeChatVerified(cIdx, chIdx, chatObj);
                 if (list.some((m) => m.role !== 'user')) {
                     try {
                         const ev = await runBotTrigger(cIdx, chIdx, 'onOutput', [], {
@@ -8608,9 +8717,7 @@
                 const chatObj = await risuai.getChatFromIndex(cIdx, chIdx);
                 if (!chatObj || !Array.isArray(chatObj.message) || !chatObj.message[mIdx]) return;
                 chatObj.message[mIdx].data = String(p.text || '');
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
+                await writeChatVerified(cIdx, chIdx, chatObj);
                 return;
             }
 
@@ -8621,9 +8728,7 @@
                 const chatObj = await risuai.getChatFromIndex(cIdx, chIdx);
                 if (!chatObj) return;
                 chatObj.note = String(p.note ?? '');
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
+                await writeChatVerified(cIdx, chIdx, chatObj);
                 return;
             }
 
@@ -8633,9 +8738,7 @@
                 const charObj = await risuai.getCharacterFromIndex(cIdx);
                 if (!charObj) return;
                 charObj.replaceGlobalNote = String(p.replaceGlobalNote ?? '');
-                await risuai.setCharacterToIndex(cIdx, charObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
+                await writeCharacterVerified(cIdx, charObj);
                 return;
             }
     
@@ -8649,7 +8752,7 @@
                 if (!chatObj || !Array.isArray(chatObj.message) || !chatObj.message[mIdx]) return;
                 const prevLen = chatObj.message.length;
                 chatObj.message.splice(mIdx, 1);
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
+                await writeChatVerified(cIdx, chIdx, chatObj, charObj);
                 const prefix = `${(charObj && charObj.chaId) || cIdx}:${(chatObj && chatObj.id) || chIdx}:`;
                 delete swipeHistory[`${prefix}${mIdx}`];
                 for (let k = mIdx + 1; k < prevLen; k++) {
@@ -8659,9 +8762,6 @@
                     }
                 }
                 await saveSwipeHistory();
-                lastSnapSig = '';
-                lastCatalogSig = '';
-                setTimeout(() => pollOnce(true), 120);
                 return;
             }
 
@@ -8680,10 +8780,8 @@
                 const nextIdx = (entry.index + delta + entry.swipes.length) % entry.swipes.length;
                 entry.index = nextIdx;
                 chatObj.message[mIdx].data = String(entry.swipes[nextIdx] || '');
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
+                await writeChatVerified(cIdx, chIdx, chatObj, charObj);
                 await saveSwipeHistory();
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
                 return;
             }
 
@@ -8701,10 +8799,8 @@
                 const key = makeSwipeKey(charObj, cIdx, chatObj, chIdx, mIdx);
                 recordSwipeVersion(key, prevData, newData);
                 chatObj.message[mIdx].data = newData;
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
+                await writeChatVerified(cIdx, chIdx, chatObj, charObj);
                 await saveSwipeHistory();
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
                 return;
             }
 
@@ -8779,7 +8875,7 @@
                     if (p.enabled) set.add(modId);
                     else set.delete(modId);
                     chatObj.modules = Array.from(set);
-                    await risuai.setChatToIndex(cIdx, chIdx, chatObj);
+                    await writeChatVerified(cIdx, chIdx, chatObj);
                 } else {
                     const db = await risuai.getDatabase(['enabledModules']);
                     if (!db) return;
@@ -8832,7 +8928,7 @@
                     } else {
                         chatObj.GLGlobalVariables[fullKey] = String(p.value);
                     }
-                    await risuai.setChatToIndex(cIdx, chIdx, chatObj);
+                    await writeChatVerified(cIdx, chIdx, chatObj, charObj);
                 }
                 lastSnapSig = '';
                 setTimeout(() => pollOnce(true), 120);
@@ -8860,34 +8956,7 @@
                         }
                     } catch (_) {}
                 }
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
-                return;
-            }
-
-            if (type === 'set_author_note') {
-                const cIdx = Number(p.charIndex);
-                const chIdx = Number(p.chatIndex);
-                if (Number.isNaN(cIdx) || Number.isNaN(chIdx)) return;
-                const chatObj = await risuai.getChatFromIndex(cIdx, chIdx);
-                if (!chatObj) return;
-                chatObj.note = String(p.note ?? '');
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
-                return;
-            }
-
-            if (type === 'set_char_global_note') {
-                const cIdx = Number(p.charIndex);
-                if (Number.isNaN(cIdx) || cIdx < 0) return;
-                const charObj = await risuai.getCharacterFromIndex(cIdx);
-                if (!charObj) return;
-                charObj.replaceGlobalNote = String(p.replaceGlobalNote ?? '');
-                await risuai.setCharacterToIndex(cIdx, charObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
+                await writeChatVerified(cIdx, chIdx, chatObj);
                 return;
             }
 
@@ -8902,34 +8971,7 @@
                 const nextFm = Math.max(-1, Math.min(altCount - 1, Number(p.fmIndex)));
                 if (Number.isNaN(nextFm)) return;
                 chatObj.fmIndex = nextFm;
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
-                return;
-            }
-
-            if (type === 'set_author_note') {
-                const cIdx = Number(p.charIndex);
-                const chIdx = Number(p.chatIndex);
-                if (Number.isNaN(cIdx) || Number.isNaN(chIdx)) return;
-                const chatObj = await risuai.getChatFromIndex(cIdx, chIdx);
-                if (!chatObj) return;
-                chatObj.note = String(p.note ?? '');
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
-                return;
-            }
-
-            if (type === 'set_char_global_note') {
-                const cIdx = Number(p.charIndex);
-                if (Number.isNaN(cIdx) || cIdx < 0) return;
-                const charObj = await risuai.getCharacterFromIndex(cIdx);
-                if (!charObj) return;
-                charObj.replaceGlobalNote = String(p.replaceGlobalNote ?? '');
-                await risuai.setCharacterToIndex(cIdx, charObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
+                await writeChatVerified(cIdx, chIdx, chatObj, charObj);
                 return;
             }
 
@@ -8948,34 +8990,7 @@
                 } else {
                     chatObj.scriptstate['$' + cleanKey] = String(p.value);
                 }
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
-                return;
-            }
-
-            if (type === 'set_author_note') {
-                const cIdx = Number(p.charIndex);
-                const chIdx = Number(p.chatIndex);
-                if (Number.isNaN(cIdx) || Number.isNaN(chIdx)) return;
-                const chatObj = await risuai.getChatFromIndex(cIdx, chIdx);
-                if (!chatObj) return;
-                chatObj.note = String(p.note ?? '');
-                await risuai.setChatToIndex(cIdx, chIdx, chatObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
-                return;
-            }
-
-            if (type === 'set_char_global_note') {
-                const cIdx = Number(p.charIndex);
-                if (Number.isNaN(cIdx) || cIdx < 0) return;
-                const charObj = await risuai.getCharacterFromIndex(cIdx);
-                if (!charObj) return;
-                charObj.replaceGlobalNote = String(p.replaceGlobalNote ?? '');
-                await risuai.setCharacterToIndex(cIdx, charObj);
-                lastSnapSig = '';
-                setTimeout(() => pollOnce(true), 120);
+                await writeChatVerified(cIdx, chIdx, chatObj);
                 return;
             }
 
@@ -9422,12 +9437,7 @@
                 return ch;
             }
             if (kindOp === 'db.setCharacter') {
-                await risuai.setCharacterToIndex(Number(a[0]), a[1]);
-                cachedSnapDb = null;
-                lastSnapSig = '';
-                lastCatalogSig = '';
-                setTimeout(() => pollOnce(true), 80);
-                return true;
+                return await writeCharacterVerified(Number(a[0]), a[1]);
             }
             if (kindOp === 'db.getChat') {
                 const cIdx = Number(a[0]);
@@ -9444,12 +9454,7 @@
                 return ensureStableChatAndMessageIds(chaId ? { chaId } : null, cIdx, chat, chIdx);
             }
             if (kindOp === 'db.setChat') {
-                await risuai.setChatToIndex(Number(a[0]), Number(a[1]), a[2]);
-                cachedSnapDb = null;
-                lastSnapSig = '';
-                lastCatalogSig = '';
-                setTimeout(() => pollOnce(true), 80);
-                return true;
+                return await writeChatVerified(Number(a[0]), Number(a[1]), a[2]);
             }
             if (kindOp === 'db.getDatabase') {
                 return await risuai.getDatabase(a[0] === undefined ? 'all' : a[0]);
@@ -9801,6 +9806,7 @@
                 const endpoint = cfg.relayUrl.replace(/\/+$/, '') + '/api/pc/poll';
                 const catRes = await buildCatalog(forceFull);
                 const snapRes = await buildSnapshot(forceFull);
+                const pcPersistNow = await reconcilePcActivePersistence();
                 if (!pendingTriggerEvent) {
                     const pcAlert = await pollPcNativeAlert();
                     if (pcAlert) pendingTriggerEvent = pcAlert;
@@ -9818,6 +9824,9 @@
                         pluginVersion: RISUSTAND_VERSION,
                         generating: isGenerating,
                         supportsBatchCommands: true,
+                        pcCharIndex: pcPersistNow.pcCharIdx,
+                        pcCharId: pcPersistNow.pcCharId,
+                        unpersistedChars: Array.from(unpersistedChars.values()),
                         catalog: catRes ? catRes.catalog : null,
                         snapshot: snapRes ? snapRes.snapshot : null,
                         triggerEvent,
@@ -9856,7 +9865,20 @@
                     ? data.commands
                     : (data && data.command ? [data.command] : []);
                 for (const cmd of cmds) {
-                    await handleCommand(cmd);
+                    try {
+                        await handleCommand(cmd);
+                    } catch (cmdErr) {
+                        const msg = cmdErr && cmdErr.message ? cmdErr.message : String(cmdErr || '명령 처리 실패');
+                        lastStatus = `⚠️ ${msg}`;
+                        if (!pendingTriggerEvent) {
+                            pendingTriggerEvent = {
+                                id: makeUuid(),
+                                at: Date.now(),
+                                kind: 'error',
+                                message: msg,
+                            };
+                        }
+                    }
                 }
             } catch (err) {
                 lastStatus = `🔴 연결 실패 (${err && err.message ? err.message : '네트워크 오류'})`;
@@ -9927,6 +9949,10 @@
                         <span class="st-l"><span class="st-dot"></span><span id="stText">${escapeHtml(lastStatus)}</span></span>
                         <span style="color:var(--tx3); font-size:12px; flex-shrink:0;">${escapeHtml(lastSyncTime || '-')}</span>
                     </div>
+                    ${unpersistedChars.size ? `<div style="margin:8px 0 6px; padding:10px 12px; border-radius:10px; border:1px solid rgba(245,158,11,0.45); background:rgba(245,158,11,0.12); color:#fbbf24; font-size:12px; line-height:1.5;">
+                        <b>⚠️ PC 디스크(database.bin) 미반영 봇 ${unpersistedChars.size}개:</b> ${Array.from(unpersistedChars.values()).map((u) => escapeHtml(u.charName || u.chaId)).join(', ')}<br>
+                        <span style="color:var(--tx2);">RisuAI 구조상 PC 화면에서 해당 봇을 한 번 열어야 디스크에 영구 저장됩니다. (새로고침 전 꼭 1회 열어주세요)</span>
+                    </div>` : ''}
                     <label class="chk">
                         <span>원격 브릿지 활성화</span>
                         <input type="checkbox" id="enabled" ${cfg.enabled ? 'checked' : ''} />

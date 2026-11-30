@@ -4735,7 +4735,7 @@ test('CSS lag patches: #botBgHost:empty hidden, conditional will-change, mobile 
         assert.ok(!html.includes('transition:all 0.15s;'));
         assert.ok(html.includes('transition:background-color 0.15s ease, height 0.15s ease;'));
         assert.ok(html.includes('#triggerModal,') && html.includes('#msgEditModal,') && html.includes('#botBgHost,'));
-        assert.ok(html.includes('header, nav.tabbar {\n      background: var(--bg);\n    }'));
+        assert.ok(html.includes(':where(#app) > header, :where(#app) > nav.tabbar {\n      background: var(--bg);\n    }'));
         assert.ok(html.includes('function getCachedScopedBotCss(') && html.includes('botScopedCssCache'));
         assert.ok(html.includes('data-rs-bot-imports="1"') && html.includes('data-rs-style-hash'));
         assert.ok(html.includes('function scheduleCompactBotAssetFit(') && html.includes('scheduleCompactBotAssetFit(box);'));
@@ -5612,5 +5612,529 @@ test('runDirectRemoteReroll (/api/chat/reroll) isolates chatObj before msgIndex 
         await rpcLoop.catch(() => {});
         try { fs.unlinkSync(tmpCfgPath); } catch (_) {}
         try { fs.unlinkSync(tmpPluginsPath); } catch (_) {}
+    }
+});
+
+test('app chrome CSS & generic UI classes are scoped away from .rs-bot-html', async () => {
+    const server = relay.createRelayServer({ token: 'css-scope-token' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+        const res = await requestHttp(port, { path: '/' });
+        assert.equal(res.status, 200);
+        const html = res.body;
+
+        const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+        assert.ok(styleMatch, 'expected <style> block');
+        const css = styleMatch[1];
+
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch, 'expected <script> block');
+        new vm.Script(scriptMatch[1], { filename: 'webapp-css-scope-regression.js' });
+
+        // Collect all selector headers recursively across @media / @supports blocks
+        const headers = [];
+        const walkCss = (text) => {
+            let i = 0;
+            let stmtStart = 0;
+            while (i < text.length) {
+                if (text[i] === '/' && text[i + 1] === '*') {
+                    const e = text.indexOf('*/', i + 2);
+                    i = e === -1 ? text.length : e + 2;
+                    continue;
+                }
+                if (text[i] === ';') {
+                    stmtStart = i + 1;
+                    i += 1;
+                    continue;
+                }
+                if (text[i] === '{') {
+                    const hdr = text.slice(stmtStart, i).replace(/\/\*[\s\S]*?\*\//g, '').trim();
+                    let depth = 1;
+                    let j = i + 1;
+                    while (j < text.length && depth > 0) {
+                        if (text[j] === '/' && text[j + 1] === '*') {
+                            const e = text.indexOf('*/', j + 2);
+                            j = e === -1 ? text.length : e + 2;
+                            continue;
+                        }
+                        if (text[j] === '{') depth += 1;
+                        else if (text[j] === '}') depth -= 1;
+                        j += 1;
+                    }
+                    const body = text.slice(i + 1, j - 1);
+                    if (/^@(?:media|supports)\b/i.test(hdr)) {
+                        walkCss(body);
+                    } else if (hdr && !hdr.startsWith('@')) {
+                        for (const s of hdr.split(',').map((x) => x.trim()).filter(Boolean)) {
+                            headers.push(s);
+                        }
+                    }
+                    i = j;
+                    stmtStart = j;
+                    continue;
+                }
+                i += 1;
+            }
+        };
+        walkCss(css);
+
+        // No bare `header` or `body.rs-zen-mode header` selector may leak into .rs-bot-html
+        const leakyHeaders = headers.filter((s) => /(?:^|\s)header(?=$|[\s.:#[>+~])/.test(s) && !s.includes(':where(#app) > header'));
+        assert.deepEqual(leakyHeaders, [], `unexpected unscoped header selectors: ${leakyHeaders.join(', ')}`);
+        assert.ok(headers.some((s) => s === ':where(#app) > header'), 'expected :where(#app) > header rule');
+        assert.ok(headers.some((s) => s === 'body.rs-zen-mode :where(#app) > header'), 'expected scoped zen-mode header rule');
+
+        // App tab .panel rules must be scoped to :where(#app) > .panel
+        const leakyPanels = headers.filter((s) => /(?:^|\s)\.panel(?:\.active)?(?=$|[\s.:#[>+~])/.test(s) && !s.includes(':where(#app) > .panel'));
+        assert.deepEqual(leakyPanels, [], `unexpected unscoped .panel selectors: ${leakyPanels.join(', ')}`);
+        assert.ok(headers.some((s) => s === ':where(#app) > .panel'), 'expected :where(#app) > .panel rule');
+
+        // Generic UI classes at top-level (or under [data-theme=...]) must exclude .rs-bot-html * via :where(:not(.rs-bot-html *))
+        const genericClasses = ['card', 'badge', 'row', 'btn', 'pill', 'dot', 'hint', 'mono', 'grid-2', 'panel-title'];
+        for (const cls of genericClasses) {
+            const topLevelRe = new RegExp(`^(?:\\[data-theme[^\\]]*\\]\\s+)?\\.${cls}(?=$|[.:#[\\s>+~])`);
+            const matches = headers.filter((s) => topLevelRe.test(s));
+            assert.ok(matches.length > 0, `expected top-level selector(s) for .${cls}`);
+            const unscoped = matches.filter((s) => !s.includes(':where(:not(.rs-bot-html *))'));
+            assert.deepEqual(unscoped, [], `unscoped .${cls} selectors: ${unscoped.join(', ')}`);
+        }
+
+        // switchTab must only deactivate #app > .panel
+        assert.ok(html.includes("document.querySelectorAll('#app > .panel').forEach"), 'switchTab should scope .panel query to #app > .panel');
+        assert.ok(!html.includes("document.querySelectorAll('.panel').forEach"));
+    } finally {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+    }
+});
+
+test('Shadow Journal persists remote commits, detects PC rollback, restores via /api/chat-journal/restore, and respects delete_message', async () => {
+    const os = require('node:os');
+    const upstream = http.createServer(async (req, res) => {
+        for await (const _ of req) {}
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            id: 'chatcmpl-journal-1',
+            choices: [{ index: 0, message: { role: 'assistant', content: '혜연의 두 번째 응답' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 20, completion_tokens: 8 },
+        }));
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const llmPort = upstream.address().port;
+
+    const tmpDirPath = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-journal-'));
+    const journalPath = path.join(tmpDirPath, 'chat-journal.json');
+    const storagePath = path.join(tmpDirPath, 'plugin-storage.json');
+
+    const dbState = {
+        char: {
+            chaId: 'cha-hyeyeon-1',
+            name: '혜연의 여섯 가지 확률',
+            desc: '',
+            personality: '',
+            scenario: '',
+            systemPrompt: '',
+            replaceGlobalNote: '',
+            lowLevelAccess: false,
+            triggerscript: [],
+            customscript: [],
+            globalLore: [],
+            chatPage: 0,
+            chats: [],
+        },
+        chat: {
+            id: 'chat-hyeyeon-1',
+            name: 'New Chat 2',
+            note: '',
+            modules: [],
+            localLore: [],
+            scriptstate: {},
+            message: [
+                { role: 'user', data: '첫 번째 유저 입력', chatId: 'm0' },
+                { role: 'char', data: '첫 번째 어시스턴트 응답', chatId: 'm1' },
+            ],
+        },
+    };
+    dbState.char.chats = [dbState.chat];
+
+    const token = 'tok-shadow-journal';
+    const server = relay.createRelayServer({
+        token,
+        chatJournalPath: journalPath,
+        pluginStoragePath: storagePath,
+        configOverride: {
+            activeProfileId: 'p1',
+            directPresetId: 'off',
+            remoteDirectOnly: true,
+            profiles: [{ id: 'p1', name: 'P1', providerType: 'openai_compat', baseUrl: `http://127.0.0.1:${llmPort}/v1`, apiKey: 'k', model: 'mock-m' }],
+        },
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const relayPort = server.address().port;
+    const authHeaders = { 'Content-Type': 'application/json', 'X-RisuStand-Token': token };
+
+    let stopRpc = false;
+    let simulatePersisted = false;
+    const rpcLoop = (async () => {
+        while (!stopRpc) {
+            try {
+                const wRes = await requestHttp(relayPort, { method: 'POST', path: '/api/pc/rpc-wait', headers: authHeaders, body: JSON.stringify({ timeoutMs: 2000 }) });
+                if (wRes.status !== 200) break;
+                const data = JSON.parse(wRes.body || '{}');
+                if (Array.isArray(data.calls) && data.calls.length) {
+                    const results = [];
+                    for (const c of data.calls) {
+                        const a = Array.isArray(c.args) ? c.args : [];
+                        let value = null;
+                        if (c.op === 'db.getCharacter') value = JSON.parse(JSON.stringify(dbState.char));
+                        else if (c.op === 'db.getChat') value = JSON.parse(JSON.stringify(dbState.chat));
+                        else if (c.op === 'db.setChat') {
+                            dbState.chat = JSON.parse(JSON.stringify(a[2]));
+                            dbState.char.chats[0] = dbState.chat;
+                            value = {
+                                ok: true,
+                                pcActive: simulatePersisted,
+                                persistedToDisk: simulatePersisted,
+                                chaId: dbState.char.chaId,
+                                charName: dbState.char.name,
+                                messageCount: dbState.chat.message.length,
+                                turnCount: 2,
+                            };
+                        } else if (c.op === 'db.getDatabase') value = { characters: [dbState.char], modules: [], enabledModules: [], globalChatVariables: {} };
+                        else if (c.op === 'db.getPlugins') value = [];
+                        else if (c.op === 'db.getActiveModules') value = { modules: [], globalChatVariables: {} };
+                        results.push({ id: c.id, ok: true, value });
+                    }
+                    await requestHttp(relayPort, { method: 'POST', path: '/api/pc/rpc-result', headers: authHeaders, body: JSON.stringify({ results }) });
+                }
+            } catch (_) {
+                if (stopRpc) break;
+            }
+        }
+    })();
+
+    const sendPcPoll = async ({ pcActive = false, unpersistedChars = [] } = {}) => {
+        const pollMsgs = dbState.chat.message.map((m, idx) => ({
+            index: idx, role: m.role, chatId: m.chatId, text: m.data, html: m.data, raw: m.data, images: [], swipeCount: 1, swipeIndex: 0,
+        }));
+        const res = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: authHeaders,
+            body: JSON.stringify({
+                bridgeVersion: '2.0.0',
+                pluginVersion: '1.2.2',
+                generating: false,
+                supportsBatchCommands: true,
+                pcCharIndex: pcActive ? 0 : -1,
+                pcCharId: pcActive ? dbState.char.chaId : '',
+                unpersistedChars,
+                catalog: {
+                    pcActiveCharIndex: pcActive ? 0 : -1,
+                    pcActiveChatIndex: pcActive ? 0 : -1,
+                    selectedPersona: 0,
+                    params: {},
+                    characters: [{
+                        index: 0,
+                        chaId: dbState.char.chaId,
+                        name: dbState.char.name,
+                        isPcActive: pcActive,
+                        chats: [{
+                            index: 0,
+                            id: dbState.chat.id,
+                            name: dbState.chat.name,
+                            msgCount: dbState.chat.message.length,
+                            turnCount: relay.computeUATurnStats(dbState.chat.message).completedTurns,
+                        }],
+                    }],
+                    modules: [],
+                    personas: [{ index: 0, name: 'User' }],
+                },
+                snapshot: {
+                    charName: dbState.char.name,
+                    charIndex: 0,
+                    chatIndex: 0,
+                    chatUuid: dbState.chat.id,
+                    chatName: dbState.chat.name,
+                    isPcActive: pcActive,
+                    totalMessages: pollMsgs.length,
+                    totalTurns: relay.computeUATurnStats(dbState.chat.message).completedTurns,
+                    messages: pollMsgs,
+                    charContext: { charId: dbState.char.chaId, name: dbState.char.name, desc: '', personaName: 'User', globalLore: [] },
+                },
+            }),
+        });
+        assert.equal(res.status, 200);
+    };
+
+    try {
+        await sendPcPoll({ pcActive: false });
+        const sendRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/chat/send',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, text: '두 번째 유저 입력' }),
+        });
+        assert.equal(sendRes.status, 200);
+
+        for (let i = 0; i < 80; i += 1) {
+            if (dbState.chat.message.length === 4) {
+                const st = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
+                if (!st.directGenerating) break;
+            }
+            await new Promise((r) => setTimeout(r, 30));
+        }
+        assert.equal(dbState.chat.message.length, 4);
+        assert.equal(fs.existsSync(journalPath), true, 'Shadow journal file should be persisted to disk');
+
+        // Verify unpersisted tracking before PC opens the bot
+        const stBefore = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
+        assert.equal(stBefore.chatPersistence.unpersisted.length, 1);
+        assert.equal(stBefore.chatPersistence.unpersisted[0].chaId, 'cha-hyeyeon-1');
+        assert.equal(stBefore.chatPersistence.rollbacks.length, 0);
+
+        // Simulate PC restart rollback back to 2 messages
+        dbState.chat.message = dbState.chat.message.slice(0, 2);
+        dbState.char.chats[0] = dbState.chat;
+        await sendPcPoll({ pcActive: false });
+
+        const stRollback = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
+        assert.equal(stRollback.chatPersistence.rollbacks.length, 1);
+        const rb = stRollback.chatPersistence.rollbacks[0];
+        assert.equal(rb.pcMsgCount, 2);
+        assert.equal(rb.journalMsgCount, 4);
+        assert.equal(rb.missingMessages, 2);
+        assert.equal(rb.prefixVerified, true);
+
+        // Restore via /api/chat-journal/restore
+        const restoreRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/chat-journal/restore',
+            headers: authHeaders,
+            body: JSON.stringify({ key: rb.key }),
+        });
+        assert.equal(restoreRes.status, 200);
+        const restoreJson = JSON.parse(restoreRes.body);
+        assert.equal(restoreJson.ok, true);
+        assert.equal(restoreJson.messageCount, 4);
+        assert.equal(restoreJson.needsPcOpen, true);
+        assert.equal(dbState.chat.message.length, 4);
+        assert.equal(dbState.chat.message[3].data, '혜연의 두 번째 응답');
+
+        // Simulate PC opening the bot and settling -> unpersisted clears & pcPersisted becomes true
+        await sendPcPoll({ pcActive: true, unpersistedChars: [] });
+        const stCleared = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
+        assert.equal(stCleared.chatPersistence.rollbacks.length, 0);
+        assert.equal(stCleared.chatPersistence.unpersisted.length, 0);
+        const jStatus = JSON.parse((await requestHttp(relayPort, { path: '/api/chat-journal/status', headers: authHeaders })).body);
+        assert.equal(jStatus.journalEntries[0].pcPersisted, true);
+
+        // Intentional delete_message must update journal and NOT trigger false rollback
+        const delRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/command',
+            headers: authHeaders,
+            body: JSON.stringify({ type: 'delete_message', payload: { charIndex: 0, chatIndex: 0, msgIndex: 3 } }),
+        });
+        assert.equal(delRes.status, 200);
+        dbState.chat.message.splice(3, 1);
+        await sendPcPoll({ pcActive: true, unpersistedChars: [] });
+        const stAfterDel = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
+        assert.equal(stAfterDel.chatPersistence.rollbacks.length, 0);
+    } finally {
+        stopRpc = true;
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+        await new Promise((r) => upstream.close(r));
+        await rpcLoop.catch(() => {});
+        try { fs.rmSync(tmpDirPath, { recursive: true, force: true }); } catch (_) {}
+    }
+});
+
+test('ARAYA dormant tail extraction, dryRun/apply idempotent recovery, dismiss, and risustand.js verification', async () => {
+    const os = require('node:os');
+    const tmpDirPath = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-araya-rec-'));
+    const storagePath = path.join(tmpDirPath, 'plugin-storage.json');
+    const journalPath = path.join(tmpDirPath, 'chat-journal.json');
+
+    const fakeArayaStorage = {
+        version: 1,
+        fallbackPluginStore: {
+            'araya:v1:chats': JSON.stringify({
+                'hyeyeon123': { label: '혜연의 여섯 가지 확률 #1', updatedAt: 2000, activeCount: 2, dormantCount: 3 },
+            }),
+            'araya:v1:c:hyeyeon123:manifest': JSON.stringify({
+                schema: 'araya.manifest.v1',
+                chatKey: 'hyeyeon123',
+                updatedAt: 2000,
+                activeChain: ['rec0', 'rec1'],
+                chunkIds: [0],
+            }),
+            'araya:v1:c:hyeyeon123:chunk:0': JSON.stringify({
+                records: [
+                    { id: 'rec0', turnIdx: 0, createdAt: 100, msgChatIds: ['u0', 'a0'], rawU: 'U0', rawA: 'A0' },
+                    { id: 'rec1', turnIdx: 1, createdAt: 200, msgChatIds: ['u1', 'a1'], rawU: 'U1', rawA: 'A1' },
+                    { id: 'rec2', turnIdx: 2, createdAt: 300, msgChatIds: ['u2', 'a2'], rawU: 'U2', rawA: 'A2' },
+                    { id: 'rec3_old', turnIdx: 3, createdAt: 400, msgChatIds: ['u3', 'a3_old'], rawU: 'U3', rawA: 'A3_OLD' },
+                    { id: 'rec3_new', turnIdx: 3, createdAt: 500, msgChatIds: ['u3', 'a3_new'], rawU: 'U3', rawA: 'A3_NEW' },
+                ],
+            }),
+        },
+    };
+    fs.writeFileSync(storagePath, JSON.stringify(fakeArayaStorage), 'utf8');
+
+    const extracted = relay.extractArayaRecoverableChats(storagePath);
+    assert.equal(extracted.length, 1);
+    assert.equal(extracted[0].recoverableTurnCount, 2);
+    assert.equal(extracted[0].turns[0].turnIdx, 2);
+    assert.equal(extracted[0].turns[1].turnIdx, 3);
+    assert.equal(extracted[0].turns[1].rawA, 'A3_NEW', 'Must pick latest reroll version per turnIdx');
+
+    const dbState = {
+        char: {
+            chaId: 'cha-hy-rec',
+            name: '혜연의 여섯 가지 확률',
+            chatPage: 0,
+            chats: [],
+        },
+        chat: {
+            id: 'chat-hy-rec',
+            name: 'New Chat 2',
+            message: [
+                { role: 'user', data: 'U0', chatId: 'u0' },
+                { role: 'char', data: 'A0', chatId: 'a0' },
+                { role: 'user', data: 'U1', chatId: 'u1' },
+                { role: 'char', data: 'A1', chatId: 'a1' },
+            ],
+        },
+    };
+    dbState.char.chats = [dbState.chat];
+
+    const token = 'tok-araya-rec';
+    const server = relay.createRelayServer({
+        token,
+        chatJournalPath: journalPath,
+        pluginStoragePath: storagePath,
+        configOverride: { activeProfileId: '' },
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const relayPort = server.address().port;
+    const authHeaders = { 'Content-Type': 'application/json', 'X-RisuStand-Token': token };
+
+    let stopRpc = false;
+    const rpcLoop = (async () => {
+        while (!stopRpc) {
+            try {
+                const wRes = await requestHttp(relayPort, { method: 'POST', path: '/api/pc/rpc-wait', headers: authHeaders, body: JSON.stringify({ timeoutMs: 2000 }) });
+                if (wRes.status !== 200) break;
+                const data = JSON.parse(wRes.body || '{}');
+                if (Array.isArray(data.calls) && data.calls.length) {
+                    const results = [];
+                    for (const c of data.calls) {
+                        const a = Array.isArray(c.args) ? c.args : [];
+                        let value = null;
+                        if (c.op === 'db.getCharacter') value = JSON.parse(JSON.stringify(dbState.char));
+                        else if (c.op === 'db.getChat') value = JSON.parse(JSON.stringify(dbState.chat));
+                        else if (c.op === 'db.setChat') {
+                            dbState.chat = JSON.parse(JSON.stringify(a[2]));
+                            dbState.char.chats[0] = dbState.chat;
+                            value = { ok: true, pcActive: false, persistedToDisk: false, chaId: dbState.char.chaId, messageCount: dbState.chat.message.length };
+                        }
+                        results.push({ id: c.id, ok: true, value });
+                    }
+                    await requestHttp(relayPort, { method: 'POST', path: '/api/pc/rpc-result', headers: authHeaders, body: JSON.stringify({ results }) });
+                }
+            } catch (_) {
+                if (stopRpc) break;
+            }
+        }
+    })();
+
+    try {
+        await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: authHeaders,
+            body: JSON.stringify({
+                bridgeVersion: '2.0.0',
+                pluginVersion: '1.2.2',
+                catalog: {
+                    pcActiveCharIndex: -1,
+                    pcActiveChatIndex: -1,
+                    characters: [{ index: 0, chaId: dbState.char.chaId, name: dbState.char.name, isPcActive: false, chats: [{ index: 0, id: dbState.chat.id, name: dbState.chat.name, msgCount: 4, turnCount: 2 }] }],
+                    modules: [],
+                    personas: [],
+                },
+            }),
+        });
+
+        const stBefore = JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body);
+        assert.equal(stBefore.chatPersistence.arayaRecoverable.length, 1);
+        assert.equal(stBefore.chatPersistence.arayaRecoverable[0].recoverableTurnCount, 2);
+
+        const dryRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/chat-journal/recover-araya',
+            headers: authHeaders,
+            body: JSON.stringify({ arayaChatKey: 'hyeyeon123', dryRun: true }),
+        });
+        assert.equal(dryRes.status, 200);
+        const dryJson = JSON.parse(dryRes.body);
+        assert.equal(dryJson.appendTurnsCount, 2);
+        assert.equal(dbState.chat.message.length, 4);
+
+        const applyRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/chat-journal/recover-araya',
+            headers: authHeaders,
+            body: JSON.stringify({ arayaChatKey: 'hyeyeon123' }),
+        });
+        assert.equal(applyRes.status, 200);
+        const applyJson = JSON.parse(applyRes.body);
+        assert.equal(applyJson.appendedTurns, 2);
+        assert.equal(applyJson.appendedMessages, 4);
+        assert.equal(dbState.chat.message.length, 8);
+        assert.equal(dbState.chat.message[7].data, 'A3_NEW');
+        assert.equal(dbState.chat.message[7].chatId, 'a3_new');
+
+        // Idempotent second call must append 0
+        const secondRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/chat-journal/recover-araya',
+            headers: authHeaders,
+            body: JSON.stringify({ arayaChatKey: 'hyeyeon123' }),
+        });
+        assert.equal(secondRes.status, 200);
+        const secondJson = JSON.parse(secondRes.body);
+        assert.equal(secondJson.appendedTurns, 0);
+        assert.equal(dbState.chat.message.length, 8);
+
+        // Dismiss endpoint hides arayaRecoverable entry
+        const disRes = await requestHttp(relayPort, {
+            method: 'POST',
+            path: '/api/chat-journal/dismiss',
+            headers: authHeaders,
+            body: JSON.stringify({ arayaChatKey: 'hyeyeon123' }),
+        });
+        assert.equal(disRes.status, 200);
+        const disJson = JSON.parse(disRes.body);
+        assert.equal(disJson.chatPersistence.arayaRecoverable.length, 0);
+
+        // Verify risustand.js writeChatVerified and Web UI renderChatPersistenceUI
+        const risustandSrc = fs.readFileSync(path.join(REPO, 'risustand.js'), 'utf8');
+        new vm.Script(risustandSrc, { filename: 'risustand.js' });
+        assert.ok(risustandSrc.includes('async function writeChatVerified('));
+        assert.ok(risustandSrc.includes('risuai.getChatFromIndex(ci, chi)'));
+        assert.ok(risustandSrc.includes('unpersistedChars: Array.from(unpersistedChars.values())'));
+        const webHtml = (await requestHttp(relayPort, { path: '/' })).body;
+        assert.ok(webHtml.includes('function renderChatPersistenceUI('));
+        assert.ok(webHtml.includes('chatSyncBanner'));
+    } finally {
+        stopRpc = true;
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+        await rpcLoop.catch(() => {});
+        try { fs.rmSync(tmpDirPath, { recursive: true, force: true }); } catch (_) {}
     }
 });

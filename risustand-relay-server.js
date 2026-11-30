@@ -64,8 +64,222 @@ const TTS_SCRIPTS_PATH = path.join(ROOT_DIR, '.risustand-tts-scripts.json');
 const PLUGINS_PATH = path.join(ROOT_DIR, '.risustand-plugins.json');
 const PLUGIN_STORAGE_PATH = path.join(ROOT_DIR, '.risustand-plugin-storage.json');
 const PLUGIN_LEDGER_PATH = path.join(ROOT_DIR, '.risustand-plugin-ledger.json');
+const CHAT_JOURNAL_PATH = path.join(ROOT_DIR, '.risustand-chat-journal.json');
 const THUMBS_DIR = process.env.RISUSTAND_THUMBS_DIR || path.join(ROOT_DIR, '.risustand-thumbs');
 let configPersistDisabled = false;
+
+function makeChatJournalKey(chaId, chatId) {
+    return `${String(chaId || '').trim()}::${String(chatId || '').trim()}`;
+}
+
+function hashChatMsgDigest(role, data) {
+    const s = `${role === 'user' ? 'user' : 'char'}:${String(data ?? '')}`;
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i += 1) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return `${s.length}:${(h >>> 0).toString(36)}`;
+}
+
+function buildChatTailSummary(chatObj, count = 6) {
+    const msgs = Array.isArray(chatObj && chatObj.message) ? chatObj.message : [];
+    const start = Math.max(0, msgs.length - Math.max(1, Number(count) || 6));
+    const tail = [];
+    for (let i = start; i < msgs.length; i += 1) {
+        const m = msgs[i] || {};
+        const role = m.role === 'user' ? 'user' : 'char';
+        tail.push({
+            index: i,
+            role,
+            chatId: String(m.chatId || ''),
+            digest: hashChatMsgDigest(role, m.data ?? m.content ?? ''),
+        });
+    }
+    const last = tail.length ? tail[tail.length - 1] : null;
+    return {
+        messageCount: msgs.length,
+        turnCount: computeUATurnStats(msgs).completedTurns,
+        lastMsgChatId: last ? last.chatId : '',
+        tail,
+    };
+}
+
+function normalizeArayaLabelBase(label) {
+    return String(label || '').replace(/\s+#\d+\s*$/, '').trim();
+}
+
+function extractArayaRecoverableChats(storagePathOrObj = PLUGIN_STORAGE_PATH) {
+    let parsed = null;
+    if (typeof storagePathOrObj === 'string') {
+        if (!storagePathOrObj || !fs.existsSync(storagePathOrObj)) return [];
+        try {
+            parsed = JSON.parse(fs.readFileSync(storagePathOrObj, 'utf8'));
+        } catch (_) {
+            return [];
+        }
+    } else if (storagePathOrObj && typeof storagePathOrObj === 'object') {
+        parsed = storagePathOrObj;
+    }
+    if (!parsed || typeof parsed !== 'object') return [];
+    const fps = (parsed.fallbackPluginStore && typeof parsed.fallbackPluginStore === 'object')
+        ? parsed.fallbackPluginStore
+        : parsed;
+
+    let chatsMeta = {};
+    try {
+        if (typeof fps['araya:v1:chats'] === 'string') {
+            chatsMeta = JSON.parse(fps['araya:v1:chats']) || {};
+        } else if (fps['araya:v1:chats'] && typeof fps['araya:v1:chats'] === 'object') {
+            chatsMeta = fps['araya:v1:chats'];
+        }
+    } catch (_) {}
+
+    const chatKeys = new Set(Object.keys(chatsMeta || {}));
+    for (const k of Object.keys(fps)) {
+        const m = /^araya:v1:c:([^:]+):manifest$/.exec(k);
+        if (m && m[1]) chatKeys.add(m[1]);
+    }
+
+    const results = [];
+    for (const chatKey of chatKeys) {
+        const rawManifest = fps[`araya:v1:c:${chatKey}:manifest`];
+        if (!rawManifest) continue;
+        let manifest = null;
+        try {
+            manifest = typeof rawManifest === 'string' ? JSON.parse(rawManifest) : rawManifest;
+        } catch (_) {
+            continue;
+        }
+        if (!manifest || typeof manifest !== 'object') continue;
+        const activeSet = new Set(Array.isArray(manifest.activeChain) ? manifest.activeChain.map(String) : []);
+        const chunkIds = Array.isArray(manifest.chunkIds) ? manifest.chunkIds : [];
+        const allRecords = [];
+        for (const cid of chunkIds) {
+            const rawChunk = fps[`araya:v1:c:${chatKey}:chunk:${cid}`];
+            if (!rawChunk) continue;
+            let chunkObj = null;
+            try {
+                chunkObj = typeof rawChunk === 'string' ? JSON.parse(rawChunk) : rawChunk;
+            } catch (_) {
+                continue;
+            }
+            const recs = Array.isArray(chunkObj)
+                ? chunkObj
+                : (Array.isArray(chunkObj && chunkObj.records)
+                    ? chunkObj.records
+                    : Object.values((chunkObj && chunkObj.records) || chunkObj || {}));
+            for (const r of recs) {
+                if (r && typeof r === 'object' && r.id) {
+                    allRecords.push(r);
+                }
+            }
+        }
+        if (!allRecords.length) continue;
+
+        let maxActiveTurnIdx = -1;
+        let dormantCount = 0;
+        for (const r of allRecords) {
+            const tIdx = Number(r.turnIdx);
+            if (activeSet.has(String(r.id))) {
+                if (Number.isFinite(tIdx) && tIdx > maxActiveTurnIdx) maxActiveTurnIdx = tIdx;
+            } else {
+                dormantCount += 1;
+            }
+        }
+
+        const latestByTurn = new Map();
+        for (let i = 0; i < allRecords.length; i += 1) {
+            const r = allRecords[i];
+            if (activeSet.has(String(r.id))) continue;
+            const tIdx = Number(r.turnIdx);
+            if (!Number.isFinite(tIdx) || tIdx <= maxActiveTurnIdx) continue;
+            const rawU = String(r.rawU || '');
+            const rawA = String(r.rawA || '');
+            if (!rawU && !rawA) continue;
+            const createdAt = Number(r.createdAt || 0);
+            const prev = latestByTurn.get(tIdx);
+            if (!prev || createdAt > prev.createdAt || (createdAt === prev.createdAt && i > prev.order)) {
+                latestByTurn.set(tIdx, {
+                    turnIdx: tIdx,
+                    id: String(r.id),
+                    createdAt,
+                    order: i,
+                    msgChatIds: Array.isArray(r.msgChatIds) ? r.msgChatIds.map((x) => String(x || '')) : [],
+                    rawU,
+                    rawA,
+                });
+            }
+        }
+        if (!latestByTurn.size) continue;
+
+        const turns = Array.from(latestByTurn.values())
+            .sort((a, b) => a.turnIdx - b.turnIdx)
+            .map(({ order: _omitOrder, ...rest }) => rest);
+        const meta = (chatsMeta && chatsMeta[chatKey]) || {};
+        const label = String(meta.label || chatKey);
+        results.push({
+            arayaChatKey: chatKey,
+            label,
+            baseCharName: normalizeArayaLabelBase(label),
+            activeCount: activeSet.size,
+            dormantCount,
+            maxActiveTurnIdx,
+            firstRecoverableTurnIdx: turns[0].turnIdx,
+            lastRecoverableTurnIdx: turns[turns.length - 1].turnIdx,
+            recoverableTurnCount: turns.length,
+            updatedAt: Number(meta.updatedAt || manifest.updatedAt || 0),
+            turns,
+        });
+    }
+    return results.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+function detectChatRollbackAgainstJournal(entry, { charIndex = -1, chatIndex = -1, pcMsgCount = 0, pcTurnCount = 0, snapshot = null, dismissed = null } = {}) {
+    if (!entry || typeof entry !== 'object') return null;
+    const jMsgCount = Number(entry.messageCount || 0);
+    const jTurnCount = Number(entry.turnCount || 0);
+    if (!Number.isFinite(pcMsgCount) || pcMsgCount < 0 || pcMsgCount >= jMsgCount) return null;
+    if (dismissed && Number(dismissed.journalUpdatedAt) === Number(entry.updatedAt) && Number(dismissed.pcMsgCount) === pcMsgCount) {
+        return null;
+    }
+
+    let prefixVerified = null;
+    const jMsgs = (entry.chatObj && Array.isArray(entry.chatObj.message)) ? entry.chatObj.message : [];
+    if (snapshot && String(snapshot.chatUuid || '') === String(entry.chatId || '') && Array.isArray(snapshot.messages)) {
+        const snapBody = snapshot.messages.filter((m) => m && !m.isFirstMessage && Number(m.index) >= 0);
+        if (pcMsgCount === 0) {
+            prefixVerified = snapBody.length === 0;
+        } else if (snapBody.length > 0 && jMsgs.length >= pcMsgCount) {
+            const snapLast = snapBody[snapBody.length - 1];
+            const idx = Number(snapLast.index);
+            const jAt = (idx >= 0 && idx < jMsgs.length) ? jMsgs[idx] : null;
+            if (jAt) {
+                const sameId = snapLast.chatId && jAt.chatId && String(snapLast.chatId) === String(jAt.chatId);
+                const sameDigest = hashChatMsgDigest(snapLast.role, snapLast.raw ?? snapLast.text ?? '') === hashChatMsgDigest(jAt.role, jAt.data ?? '');
+                prefixVerified = Boolean(sameId || sameDigest);
+            }
+        }
+    }
+
+    return {
+        key: String(entry.key || makeChatJournalKey(entry.chaId, entry.chatId)),
+        chaId: String(entry.chaId || ''),
+        charIndex: Number.isInteger(charIndex) && charIndex >= 0 ? charIndex : Number(entry.charIndex ?? -1),
+        charName: String(entry.charName || ''),
+        chatIndex: Number.isInteger(chatIndex) && chatIndex >= 0 ? chatIndex : Number(entry.chatIndex ?? 0),
+        chatId: String(entry.chatId || ''),
+        chatName: String(entry.chatName || ''),
+        pcMsgCount,
+        pcTurnCount,
+        journalMsgCount: jMsgCount,
+        journalTurnCount: jTurnCount,
+        missingMessages: jMsgCount - pcMsgCount,
+        missingTurns: Math.max(0, jTurnCount - pcTurnCount),
+        updatedAt: Number(entry.updatedAt || 0),
+        prefixVerified,
+    };
+}
 
 function loadSavedPort(rootDir = ROOT_DIR) {
     try {
@@ -6988,6 +7202,7 @@ function getLoreCharKeyFromSnap(snap) {
 let activePluginAdapter = null;
 let activeModuleAdapter = null;
 let activeHostRpc = null;
+let activeChatJournal = null;
 
 function syncSnapVarsFromChatObj(snap, chatObj) {
     if (!snap || !chatObj || !chatObj.scriptstate || typeof chatObj.scriptstate !== 'object') return snap;
@@ -7204,7 +7419,18 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
                     const tCtxStop = adapter.getTurnContext();
                     adapter.unstageUserTurnMessage();
                     if (activeHostRpc && activeHostRpc.isConnected() && tCtxStop.chatObj) {
-                        await activeHostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), JSON.parse(JSON.stringify(tCtxStop.chatObj))]);
+                        const clonedStopChat = JSON.parse(JSON.stringify(tCtxStop.chatObj));
+                        const rpcRes = await activeHostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), clonedStopChat]);
+                        if (activeChatJournal) {
+                            activeChatJournal.recordCommit({
+                                charIndex,
+                                chatIndex,
+                                charObj: tCtxStop.charObj,
+                                chatObj: clonedStopChat,
+                                source: 'direct_stop',
+                                rpcResult: rpcRes,
+                            });
+                        }
                     }
                 }
                 return '';
@@ -7293,14 +7519,38 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
             }
             const tCtxCommit = adapter.getTurnContext();
             const commitChatObj = (tCtxCommit && tCtxCommit.chatObj) || tCtxPre.chatObj;
-            const committed = (activeHostRpc && activeHostRpc.isConnected() && commitChatObj)
-                ? (await activeHostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), JSON.parse(JSON.stringify(commitChatObj))]), adapter.invalidateReadCache(), { committedViaRpc: true, messageIndex })
-                : { committedViaRpc: false, messageIndex };
+            let committed = { committedViaRpc: false, messageIndex, rpcResult: null };
+            if (activeHostRpc && activeHostRpc.isConnected() && commitChatObj) {
+                const clonedCommitChat = JSON.parse(JSON.stringify(commitChatObj));
+                const rpcResult = await activeHostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), clonedCommitChat]);
+                adapter.invalidateReadCache();
+                committed = { committedViaRpc: true, messageIndex, rpcResult };
+                if (activeChatJournal) {
+                    activeChatJournal.recordCommit({
+                        charIndex,
+                        chatIndex,
+                        charObj: (tCtxCommit && tCtxCommit.charObj) || tCtxPre.charObj,
+                        chatObj: clonedCommitChat,
+                        source: 'direct_chat',
+                        rpcResult,
+                    });
+                }
+            }
             if (!committed.committedViaRpc) {
                 const appended = [];
                 if (effectiveUserText) appended.push({ role: 'user', data: effectiveUserText, chatId: tCtx1.stagedUserChatId || '' });
                 appended.push({ role: 'char', data: finalReply });
                 queueCommand('append_messages', { charIndex, chatIndex, messages: appended });
+                if (activeChatJournal && commitChatObj) {
+                    activeChatJournal.recordCommit({
+                        charIndex,
+                        chatIndex,
+                        charObj: (tCtxCommit && tCtxCommit.charObj) || tCtxPre.charObj,
+                        chatObj: JSON.parse(JSON.stringify(commitChatObj)),
+                        source: 'direct_chat_queued',
+                        rpcResult: { persistedToDisk: false },
+                    });
+                }
             }
             await adapter.dispatchChatOutput({ charIndex, chatIndex, messageIndex: committed.messageIndex });
             return finalReply;
@@ -7461,10 +7711,31 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
             const commitChatObj = (tCtxCommit && tCtxCommit.chatObj) || tCtxPre.chatObj;
             const committedViaRpc = Boolean(activeHostRpc && activeHostRpc.isConnected() && commitChatObj);
             if (committedViaRpc) {
-                await activeHostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), JSON.parse(JSON.stringify(commitChatObj))]);
+                const clonedRerollChat = JSON.parse(JSON.stringify(commitChatObj));
+                const rpcResult = await activeHostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), clonedRerollChat]);
                 adapter.invalidateReadCache();
+                if (activeChatJournal) {
+                    activeChatJournal.recordCommit({
+                        charIndex,
+                        chatIndex,
+                        charObj: (tCtxCommit && tCtxCommit.charObj) || tCtxPre.charObj,
+                        chatObj: clonedRerollChat,
+                        source: 'direct_reroll',
+                        rpcResult,
+                    });
+                }
             } else {
                 queueCommand('replace_message_with_swipe', { charIndex, chatIndex, msgIndex, newData: finalReply });
+                if (activeChatJournal && commitChatObj) {
+                    activeChatJournal.recordCommit({
+                        charIndex,
+                        chatIndex,
+                        charObj: (tCtxCommit && tCtxCommit.charObj) || tCtxPre.charObj,
+                        chatObj: JSON.parse(JSON.stringify(commitChatObj)),
+                        source: 'direct_reroll_queued',
+                        rpcResult: { persistedToDisk: false },
+                    });
+                }
             }
             await adapter.dispatchChatOutput({ charIndex, chatIndex, messageIndex: msgIndex });
             return finalReply;
@@ -7592,7 +7863,8 @@ function renderWebApp() {
     transition: background-color 0.25s ease, color 0.25s ease;
   }
   button { font-family: inherit; }
-  select, input, textarea { font-family: inherit; color: var(--text); }
+  select, input, textarea { font-family: inherit; }
+  select:where(:not(.rs-bot-html *)), input:where(:not(.rs-bot-html *)), textarea:where(:not(.rs-bot-html *)) { color: var(--text); }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   ::selection { background: var(--accent-soft); }
   * { scrollbar-width: thin; scrollbar-color: var(--surface2) transparent; }
@@ -7608,7 +7880,7 @@ function renderWebApp() {
   }
 
   /* ===== Header ===== */
-  header {
+  :where(#app) > header {
     grid-area: header; position: relative; z-index: 30;
     display:flex; align-items:center; justify-content:space-between; gap:8px;
     height: calc(54px + env(safe-area-inset-top));
@@ -7620,8 +7892,8 @@ function renderWebApp() {
   }
   .h-left { min-width:0; display:flex; align-items:center; gap:10px; flex:1; padding: 2px 4px; margin-left:-4px; border-radius: 10px; }
   .h-left:active { background: var(--accent-soft); }
-  .dot { width:8px; height:8px; border-radius:50%; background:#9ca3af; flex-shrink:0; box-shadow: 0 0 0 3px color-mix(in srgb, #9ca3af 22%, transparent); }
-  .dot.on { background:#22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22); }
+  .dot:where(:not(.rs-bot-html *)) { width:8px; height:8px; border-radius:50%; background:#9ca3af; flex-shrink:0; box-shadow: 0 0 0 3px color-mix(in srgb, #9ca3af 22%, transparent); }
+  .dot.on:where(:not(.rs-bot-html *)) { background:#22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22); }
   .h-title { font-weight:700; font-size:15px; line-height:20px; letter-spacing:-0.01em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .h-sub-row {
     display:flex; align-items:center; gap:6px;
@@ -7666,23 +7938,45 @@ function renderWebApp() {
   .lgb-stat.muted { color:var(--sub); font-weight:600; }
   .lgb-name { font-weight:700; color:var(--text); flex-shrink:0; }
   .lgb-phase { color:var(--sub); overflow-wrap:anywhere; min-width:0; }
+  .rs-sync-banner {
+    position:fixed; left:50%; transform:translateX(-50%);
+    top:calc(58px + env(safe-area-inset-top)); z-index:42;
+    width:min(680px, calc(100% - 20px));
+    display:flex; flex-direction:column; gap:6px;
+    padding:9px 12px; border-radius:14px;
+    background:color-mix(in srgb, var(--elev) 96%, transparent);
+    border:1px solid color-mix(in srgb, #f59e0b 48%, var(--border));
+    box-shadow:var(--shadow); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px);
+    font-size:12px; line-height:1.45;
+  }
+  .rs-sync-banner.is-rollback { border-color:color-mix(in srgb, var(--danger) 58%, var(--border)); }
+  .rs-sync-banner-row { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .rs-sync-banner-msg { min-width:0; flex:1 1 220px; color:var(--text); }
+  .rs-sync-banner-actions { display:flex; align-items:center; gap:6px; flex-shrink:0; }
+  .rs-sync-item {
+    display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;
+    padding:9px 11px; border-radius:10px; border:1px solid var(--border); background:var(--surface);
+    font-size:12.5px; line-height:1.45;
+  }
+  .rs-sync-item.is-danger { border-color:color-mix(in srgb, var(--danger) 48%, var(--border)); background:color-mix(in srgb, var(--danger) 8%, var(--surface)); }
+  .rs-sync-item.is-warn { border-color:color-mix(in srgb, #f59e0b 45%, var(--border)); background:color-mix(in srgb, #f59e0b 8%, var(--surface)); }
   @keyframes rsPulseDot {
     0%, 100% { opacity:1; transform:scale(1); }
     50% { opacity:0.4; transform:scale(0.75); }
   }
   .h-right { display:flex; align-items:center; gap:6px; flex-shrink:0; }
 
-  .pill {
+  .pill:where(:not(.rs-bot-html *)) {
     display:inline-flex; align-items:center; justify-content:center; gap:4px;
     min-height:34px; min-width:34px; padding:0 11px;
     border:1px solid var(--border); background:var(--elev); color:var(--text);
     border-radius:999px; font-size:12.5px; font-weight:600; cursor:pointer; outline:none;
     transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
   }
-  .pill:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
-  .pill:active { transform: scale(0.96); }
-  .pill.active { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
-  .pill:disabled { opacity:0.4; cursor:default; transform:none; }
+  .pill:where(:not(.rs-bot-html *)):hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+  .pill:where(:not(.rs-bot-html *)):active { transform: scale(0.96); }
+  .pill.active:where(:not(.rs-bot-html *)) { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
+  .pill:where(:not(.rs-bot-html *)):disabled { opacity:0.4; cursor:default; transform:none; }
   .icon-pill { padding:0; width:36px; height:36px; font-size:15px; }
 
   /* ===== Reading / Display Settings Popover ===== */
@@ -7702,9 +7996,9 @@ function renderWebApp() {
   .rb-label { font-size:11px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:var(--sub); }
   .rb-grp { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
   .rb-val { min-width:40px; text-align:center; font-size:13px; font-weight:700; font-variant-numeric: tabular-nums; }
-  .seg { display:flex; padding:3px; gap:2px; background:var(--surface); border:1px solid var(--border); border-radius:999px; width:100%; }
-  .seg .pill { flex:1; border:none; background:transparent; min-height:30px; }
-  .seg .pill.active { background:var(--elev); color:var(--text); box-shadow: var(--shadow-sm); }
+  .seg:where(:not(.rs-bot-html *)) { display:flex; padding:3px; gap:2px; background:var(--surface); border:1px solid var(--border); border-radius:999px; width:100%; }
+  .seg:where(:not(.rs-bot-html *)) .pill { flex:1; border:none; background:transparent; min-height:30px; }
+  .seg:where(:not(.rs-bot-html *)) .pill.active { background:var(--elev); color:var(--text); box-shadow: var(--shadow-sm); }
   .theme-grid { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:6px; }
   .theme-chip {
     display:flex; align-items:center; gap:9px; padding:8px 10px; min-height:40px;
@@ -7722,15 +8016,15 @@ function renderWebApp() {
   #readBar select.f-inp { min-height:38px; }
 
   /* ===== Panels ===== */
-  .panel {
+  :where(#app) > .panel {
     grid-area: main; overflow-y:auto; display:none; min-height:0;
     position:relative; z-index:2; isolation:isolate;
     padding: 16px max(14px, calc((100% - var(--content-w)) / 2)) 20px;
     -webkit-overflow-scrolling:touch; overscroll-behavior: contain;
   }
-  .panel.active { display:flex; flex-direction:column; gap:14px; animation: rsFade 0.2s ease; }
+  :where(#app) > .panel.active { display:flex; flex-direction:column; gap:14px; animation: rsFade 0.2s ease; }
   @keyframes rsFade { from { opacity:0; transform: translateY(4px); } to { opacity:1; transform:none; } }
-  .panel-title { font-size:20px; font-weight:800; letter-spacing:-0.02em; margin:2px 2px 0; }
+  .panel-title:where(:not(.rs-bot-html *)) { font-size:20px; font-weight:800; letter-spacing:-0.02em; margin:2px 2px 0; }
 
   /* ===== Chat Messages ===== */
   #tab-chat { gap:18px; z-index:auto; isolation:auto; }
@@ -8899,7 +9193,7 @@ function renderWebApp() {
   .rs-mb-pill:hover { border-color:var(--accent); }
   .rs-mb-pill.active { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
   body:not(.rs-zen-mode) #rsMiniBar { display:none !important; }
-  body.rs-zen-mode header, body.rs-zen-mode nav.tabbar { display:none !important; }
+  body.rs-zen-mode :where(#app) > header, body.rs-zen-mode :where(#app) > nav.tabbar { display:none !important; }
   body.rs-zen-mode #app {
     grid-template-columns:minmax(0, 1fr) !important;
     grid-template-rows:minmax(0, 1fr) auto !important;
@@ -8931,8 +9225,8 @@ function renderWebApp() {
   .send-btn:disabled { opacity:0.4; cursor:default; }
 
   /* ===== Bottom Nav ===== */
-  nav.tabbar .nav-logo { display:none; }
-  nav.tabbar {
+  :where(#app) > nav.tabbar .nav-logo { display:none; }
+  :where(#app) > nav.tabbar {
     grid-area: nav; position:relative; z-index:30; display:grid; grid-template-columns:repeat(4, 1fr);
     border-top:1px solid var(--border); background: var(--header-bg);
     -webkit-backdrop-filter: saturate(160%) blur(14px); backdrop-filter: saturate(160%) blur(14px);
@@ -8947,9 +9241,9 @@ function renderWebApp() {
   .tab-btn.active .ic { background: var(--accent-soft); }
 
   /* ===== Cards & Forms ===== */
-  .card { background:var(--elev); border:1px solid var(--border); border-radius:var(--radius); padding:16px; box-shadow: var(--shadow-sm); }
-  [data-theme="midnight-glass"] .card, [data-theme="midnight-glass"] .bot-item { -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); }
-  .card h3 { margin:0 0 12px; font-size:15px; font-weight:700; letter-spacing:-0.01em; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .card:where(:not(.rs-bot-html *)) { background:var(--elev); border:1px solid var(--border); border-radius:var(--radius); padding:16px; box-shadow: var(--shadow-sm); }
+  [data-theme="midnight-glass"] .card:where(:not(.rs-bot-html *)), [data-theme="midnight-glass"] .bot-item { -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); }
+  .card:where(:not(.rs-bot-html *)) h3 { margin:0 0 12px; font-size:15px; font-weight:700; letter-spacing:-0.01em; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
   .search-inp, .f-inp {
     width:100%; padding:10px 12px; border-radius:var(--radius-sm); border:1px solid var(--border);
     background:var(--bg); font-size:14px; outline:none; min-height:42px;
@@ -9064,17 +9358,17 @@ function renderWebApp() {
   }
   .thumb-asset-name { font-size:11.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .thumb-asset-kind { font-size:10px; color:var(--sub); }
-  .badge { display:inline-flex; align-items:center; font-size:11px; padding:3px 8px; border-radius:999px; background:var(--surface2); color:var(--sub); font-weight:700; white-space:nowrap; }
-  .badge.pc { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+  .badge:where(:not(.rs-bot-html *)) { display:inline-flex; align-items:center; font-size:11px; padding:3px 8px; border-radius:999px; background:var(--surface2); color:var(--sub); font-weight:700; white-space:nowrap; }
+  .badge.pc:where(:not(.rs-bot-html *)) { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
   .chat-list { border-top:1px solid var(--border); background:var(--surface); padding:8px; display:flex; flex-direction:column; gap:6px; }
   .chat-row { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; min-height:44px; border-radius:10px; background:var(--elev); border:1px solid transparent; cursor:pointer; font-size:13.5px; transition: border-color 0.15s ease; }
   .chat-row:hover { border-color: var(--border); }
   .chat-row > span:first-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .chat-row.cur { border-color:var(--accent); background: var(--accent-soft); font-weight:700; }
-  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:11px 0; border-bottom:1px solid var(--border); }
-  .row:last-child { border-bottom:none; }
+  .row:where(:not(.rs-bot-html *)) { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:11px 0; border-bottom:1px solid var(--border); }
+  .row:where(:not(.rs-bot-html *)):last-child { border-bottom:none; }
   .f-label { display:block; font-size:12px; font-weight:600; color:var(--sub); margin:12px 0 5px; }
-  .btn {
+  .btn:where(:not(.rs-bot-html *)) {
     display:inline-flex; align-items:center; justify-content:center; gap:5px;
     border:1px solid transparent; border-radius:var(--radius-sm); padding:0 14px; min-height:38px;
     font-size:13px; font-weight:700; cursor:pointer; background:var(--accent); color:var(--on-accent);
@@ -9085,17 +9379,17 @@ function renderWebApp() {
     width:auto; height:auto; min-width:fit-content; border-radius:var(--radius-sm);
     padding:0 14px; white-space:nowrap;
   }
-  .btn:hover { filter: brightness(1.06); }
-  .btn:active { transform: scale(0.97); }
-  .btn.sec { background:var(--surface); color:var(--text); border-color: var(--border); }
-  .btn.sec:hover { background: var(--surface2); filter:none; }
-  .btn.danger { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, transparent); }
-  .btn-row { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; background:var(--bg); padding:9px 11px; border-radius:10px; border:1px solid var(--border); word-break:break-all; }
-  .hint { font-size:12px; color:var(--sub); line-height:1.6; margin-top:8px; }
+  .btn:where(:not(.rs-bot-html *)):hover { filter: brightness(1.06); }
+  .btn:where(:not(.rs-bot-html *)):active { transform: scale(0.97); }
+  .btn.sec:where(:not(.rs-bot-html *)) { background:var(--surface); color:var(--text); border-color: var(--border); }
+  .btn.sec:where(:not(.rs-bot-html *)):hover { background: var(--surface2); filter:none; }
+  .btn.danger:where(:not(.rs-bot-html *)) { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, transparent); }
+  .btn-row:where(:not(.rs-bot-html *)) { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  .mono:where(:not(.rs-bot-html *)) { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; background:var(--bg); padding:9px 11px; border-radius:10px; border:1px solid var(--border); word-break:break-all; }
+  .hint:where(:not(.rs-bot-html *)) { font-size:12px; color:var(--sub); line-height:1.6; margin-top:8px; }
   .param-grid { display:grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap:10px; align-items:end; }
   .param-grid .f-label { margin-top:0; }
-  .grid-2 { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:10px; }
+  .grid-2:where(:not(.rs-bot-html *)) { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:10px; }
   .upd-grid { display:grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap:8px; }
   .upd-cell { background:var(--bg); border:1px solid var(--border); border-radius:12px; padding:10px 12px; min-width:0; }
   .upd-cell .k { font-size:11px; font-weight:700; color:var(--sub); margin-bottom:3px; }
@@ -9138,8 +9432,8 @@ function renderWebApp() {
   }
   /* Mobile GPU compositing: eliminate expensive backdrop blur readbacks and offscreen card animations during touch scroll */
   @media (pointer: coarse), (max-width: 900px) {
-    header,
-    nav.tabbar,
+    :where(#app) > header,
+    :where(#app) > nav.tabbar,
     .live-gen-bar,
     #botMenuFab,
     #rsMiniBar,
@@ -9157,13 +9451,13 @@ function renderWebApp() {
     #botBgHost,
     #botBgHost *,
     [data-theme="midnight-glass"] .msg-bubble,
-    [data-theme="midnight-glass"] .card,
+    [data-theme="midnight-glass"] .card:where(:not(.rs-bot-html *)),
     [data-theme="midnight-glass"] .bot-item,
     .rs-bot-html * {
       -webkit-backdrop-filter: none !important;
       backdrop-filter: none !important;
     }
-    header, nav.tabbar {
+    :where(#app) > header, :where(#app) > nav.tabbar {
       background: var(--bg);
     }
     #tab-chat > .msg-wrap:not(:last-child) .rs-bot-html *,
@@ -9188,7 +9482,7 @@ function renderWebApp() {
   }
   /* Landscape phones: reclaim vertical space */
   @media (max-height: 500px) and (orientation: landscape) {
-    header { height: calc(42px + env(safe-area-inset-top)); min-height: calc(42px + env(safe-area-inset-top)); max-height: calc(42px + env(safe-area-inset-top)); }
+    :where(#app) > header { height: calc(42px + env(safe-area-inset-top)); min-height: calc(42px + env(safe-area-inset-top)); max-height: calc(42px + env(safe-area-inset-top)); }
     .h-sub-row { display:none; }
     .tab-btn { min-height:40px; flex-direction:row; gap:6px; font-size:12px; }
     .tab-btn .ic { padding:3px 10px; }
@@ -9201,25 +9495,25 @@ function renderWebApp() {
       grid-template-rows: auto minmax(0, 1fr) auto;
       grid-template-areas: "nav header" "nav main" "nav composer";
     }
-    nav.tabbar {
+    :where(#app) > nav.tabbar {
       grid-template-columns: 1fr; grid-auto-rows: min-content; align-content: start; gap:4px;
       border-top:none; border-right:1px solid var(--border);
       padding: calc(14px + env(safe-area-inset-top)) 8px 14px max(8px, env(safe-area-inset-left));
     }
-    nav.tabbar .nav-logo {
+    :where(#app) > nav.tabbar .nav-logo {
       display:flex; align-items:center; justify-content:center;
       width:46px; height:46px; margin:0 auto 14px; border-radius:15px;
       color: var(--on-accent);
       background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 82%, #fff) 0%, var(--accent) 45%, color-mix(in srgb, var(--accent) 70%, #000) 100%);
       box-shadow: 0 6px 14px -6px color-mix(in srgb, var(--accent) 70%, transparent), inset 0 1px 0 rgba(255,255,255,0.18);
     }
-    nav.tabbar .nav-logo svg { width:34px; height:34px; display:block; }
+    :where(#app) > nav.tabbar .nav-logo svg { width:34px; height:34px; display:block; }
     .tab-btn { min-height:64px; border-radius:14px; font-size:11.5px; gap:5px; }
     .tab-btn:hover { color: var(--text); }
     .tab-btn:hover .ic { background: var(--surface); }
     .tab-btn.active .ic { background: var(--accent-soft); }
-    header { padding-left: 20px; padding-right: 20px; }
-    .panel { padding-top: 22px; }
+    :where(#app) > header { padding-left: 20px; padding-right: 20px; }
+    :where(#app) > .panel { padding-top: 22px; }
     #tab-modules.active, #tab-router.active {
       display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); align-items:start; align-content:start;
       --content-w: 1160px;
@@ -9322,6 +9616,7 @@ function renderWebApp() {
 <div id="botBgHost" class="rs-bg-host rs-bot-html"></div>
 <div id="bookBotOverlay" class="bot-menu-collapsed"></div>
 <div id="rsMiniBar" class="minimized" style="display:none;" aria-label="리스스탠드 플로팅 미니바"></div>
+<div id="chatSyncBanner" class="rs-sync-banner" style="display:none;" role="status" aria-live="polite"></div>
 <button id="botMenuFab" type="button" style="display:none;" title="봇 메뉴 펼치기 / 접기"><span class="bmf-ic">☰</span><span class="bmf-lb">메뉴</span></button>
 <div id="triggerModal" style="display:none;" role="dialog" aria-modal="true"></div>
 <div id="reqLogModal" style="display:none;" role="dialog" aria-modal="true" aria-label="리퀘스트 로그"></div>
@@ -9600,6 +9895,15 @@ function renderWebApp() {
       <h3>🧩 모듈 관리 <span id="modCount" class="badge">0</span></h3>
       <input class="search-inp" id="modSearch" placeholder="모듈 검색..." style="margin-bottom:8px;" />
       <div id="modList"></div>
+    </div>
+    <div class="card" id="chatPersistenceCard">
+      <h3><span>🛡️ 채팅 동기화 · 백업 복구</span><span class="badge" id="chatPersistBadge">정상</span></h3>
+      <div class="hint" style="margin-top:0; margin-bottom:8px;">
+        PC RisuAI는 현재 PC 화면에 열려 있지 않은 봇의 채팅 변경 사항을 디스크(<code>database.bin</code>)에 즉시 저장하지 않고 메모리에만 유지합니다. 릴레이 서버는 모든 원격 채팅 커밋을 로컬 백업 저널에 이중 저장해 롤백 시 원클릭 복구를 제공합니다.
+      </div>
+      <div id="chatPersistBody" style="display:flex; flex-direction:column; gap:8px;">
+        <div style="color:var(--sub); font-size:12.5px;">PC 디스크 미반영 내역이나 롤백 감지가 없습니다.</div>
+      </div>
     </div>
     <div class="card" id="updateCard">
       <h3><span>🔄 업데이트</span><span class="badge" id="updBadge">확인 전</span></h3>
@@ -11459,7 +11763,7 @@ function renderWebApp() {
     currentTab = tab;
     document.body.classList.toggle('tab-chat-active', tab === 'chat');
     document.body.classList.toggle('tab-home-active', tab === 'home');
-    document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
+    document.querySelectorAll('#app > .panel').forEach((p) => p.classList.remove('active'));
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
     const panelEl = document.getElementById('tab-' + tab);
     if (panelEl) panelEl.classList.add('active');
@@ -11932,6 +12236,207 @@ function renderWebApp() {
     }
   }
 
+  let lastChatPersistenceSig = '';
+  let unpersistedBannerSnoozeSig = '';
+
+  async function restoreChatFromJournal(key) {
+    try {
+      const res = await api('/api/chat-journal/restore', {
+        method: 'POST',
+        body: JSON.stringify({ key: String(key || '') }),
+      });
+      toast('백업 저널 복구 완료 (' + res.messageCount + '개 메시지)' + (res.needsPcOpen ? ' — PC에서 해당 봇을 1회 열어 저장해 주세요' : ''));
+      lastChatPersistenceSig = '';
+      await pollState();
+    } catch (e) {
+      toast('복구 실패: ' + (e && e.message ? e.message : '오류'));
+    }
+  }
+
+  async function dismissChatRollback(key) {
+    try {
+      await api('/api/chat-journal/dismiss', {
+        method: 'POST',
+        body: JSON.stringify({ key: String(key || '') }),
+      });
+      lastChatPersistenceSig = '';
+      await pollState();
+    } catch (e) {
+      toast('처리 실패: ' + (e && e.message ? e.message : '오류'));
+    }
+  }
+
+  async function recoverArayaTurnsFromUI(arayaChatKey, charIndex, chatIndex) {
+    try {
+      const payload = { arayaChatKey: String(arayaChatKey || '') };
+      if (Number(charIndex) >= 0) payload.charIndex = Number(charIndex);
+      if (Number(chatIndex) >= 0) payload.chatIndex = Number(chatIndex);
+      const res = await api('/api/chat-journal/recover-araya', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      toast('ARAYA 유실 ' + res.appendedTurns + '턴 복구 완료' + (res.needsPcOpen ? ' — PC에서 해당 봇을 1회 열어 저장해 주세요' : ''));
+      lastChatPersistenceSig = '';
+      await pollState();
+    } catch (e) {
+      toast('ARAYA 복구 실패: ' + (e && e.message ? e.message : '오류'));
+    }
+  }
+
+  async function dismissArayaRecoverable(arayaChatKey) {
+    try {
+      await api('/api/chat-journal/dismiss', {
+        method: 'POST',
+        body: JSON.stringify({ arayaChatKey: String(arayaChatKey || '') }),
+      });
+      lastChatPersistenceSig = '';
+      await pollState();
+    } catch (e) {
+      toast('처리 실패: ' + (e && e.message ? e.message : '오류'));
+    }
+  }
+
+  function wireChatPersistenceButtons(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll('[data-cp-restore]').forEach((btn) => {
+      btn.onclick = () => { void restoreChatFromJournal(btn.getAttribute('data-cp-restore')); };
+    });
+    rootEl.querySelectorAll('[data-cp-dismiss]').forEach((btn) => {
+      btn.onclick = () => { void dismissChatRollback(btn.getAttribute('data-cp-dismiss')); };
+    });
+    rootEl.querySelectorAll('[data-cp-araya]').forEach((btn) => {
+      btn.onclick = () => {
+        void recoverArayaTurnsFromUI(
+          btn.getAttribute('data-cp-araya'),
+          Number(btn.getAttribute('data-cp-char')),
+          Number(btn.getAttribute('data-cp-chat'))
+        );
+      };
+    });
+    rootEl.querySelectorAll('[data-cp-araya-dismiss]').forEach((btn) => {
+      btn.onclick = () => { void dismissArayaRecoverable(btn.getAttribute('data-cp-araya-dismiss')); };
+    });
+    rootEl.querySelectorAll('[data-cp-snooze]').forEach((btn) => {
+      btn.onclick = () => {
+        unpersistedBannerSnoozeSig = btn.getAttribute('data-cp-snooze') || '';
+        lastChatPersistenceSig = '';
+        renderChatPersistenceUI(lastState);
+      };
+    });
+  }
+
+  function renderChatPersistenceUI(st) {
+    const cp = (st && st.chatPersistence) || null;
+    const rollbacks = (cp && Array.isArray(cp.rollbacks)) ? cp.rollbacks : [];
+    const unpersisted = (cp && Array.isArray(cp.unpersisted)) ? cp.unpersisted : [];
+    const arayaRec = (cp && Array.isArray(cp.arayaRecoverable)) ? cp.arayaRecoverable : [];
+    const snap = (st && st.snapshot) || {};
+    const curChaId = String((snap.charContext && snap.charContext.charId) || '');
+    const unpersistedSig = unpersisted.map((u) => u.chaId + ':' + u.messageCount).join(',');
+    const sig = JSON.stringify([rollbacks, unpersisted, arayaRec, curChaId, unpersistedBannerSnoozeSig, snap.charIndex]);
+    if (sig === lastChatPersistenceSig) return;
+    lastChatPersistenceSig = sig;
+
+    const bannerEl = document.getElementById('chatSyncBanner');
+    if (bannerEl) {
+      const hasRollback = rollbacks.length > 0;
+      const hasAraya = arayaRec.length > 0;
+      const showUnpersisted = unpersisted.length > 0 && unpersistedSig !== unpersistedBannerSnoozeSig;
+      if (!hasRollback && !hasAraya && !showUnpersisted) {
+        bannerEl.style.display = 'none';
+        bannerEl.innerHTML = '';
+        bannerEl.classList.remove('is-rollback');
+      } else {
+        const rows = [];
+        for (const rb of rollbacks) {
+          rows.push(
+            '<div class="rs-sync-banner-row">' +
+              '<div class="rs-sync-banner-msg"><b>🚨 채팅 롤백 감지:</b> ' + esc(rb.charName || '봇') + ' (' + esc(rb.chatName || '') + ') — PC ' + rb.pcMsgCount + '개 vs 백업 ' + rb.journalMsgCount + '개 (누락 ' + rb.missingMessages + '개)</div>' +
+              '<div class="rs-sync-banner-actions">' +
+                '<button type="button" class="btn sm" data-cp-restore="' + esc(rb.key) + '">백업 복구</button>' +
+                '<button type="button" class="pill" style="min-height:28px; padding:0 9px; font-size:11.5px;" data-cp-dismiss="' + esc(rb.key) + '">무시</button>' +
+              '</div>' +
+            '</div>'
+          );
+        }
+        for (const ar of arayaRec) {
+          rows.push(
+            '<div class="rs-sync-banner-row">' +
+              '<div class="rs-sync-banner-msg"><b>🩹 ARAYA 유실 턴 발견:</b> ' + esc(ar.label) + ' — ' + ar.recoverableTurnCount + '턴 (' + (ar.firstRecoverableTurnIdx + 1) + '~' + (ar.lastRecoverableTurnIdx + 1) + '턴) 복구 가능</div>' +
+              '<div class="rs-sync-banner-actions">' +
+                '<button type="button" class="btn sm" data-cp-araya="' + esc(ar.arayaChatKey) + '" data-cp-char="' + ar.matchedCharIndex + '" data-cp-chat="' + ar.matchedChatIndex + '">유실 턴 복구</button>' +
+                '<button type="button" class="pill" style="min-height:28px; padding:0 9px; font-size:11.5px;" data-cp-araya-dismiss="' + esc(ar.arayaChatKey) + '">무시</button>' +
+              '</div>' +
+            '</div>'
+          );
+        }
+        if (showUnpersisted) {
+          const names = unpersisted.map((u) => esc(u.charName || u.chaId)).join(', ');
+          rows.push(
+            '<div class="rs-sync-banner-row">' +
+              '<div class="rs-sync-banner-msg"><b>💾 PC 디스크 미반영:</b> ' + names + ' — 원격 대화가 PC 메모리에만 있습니다. 새로고침/종료 전 PC RisuAI에서 해당 봇을 1회 열어주세요.</div>' +
+              '<div class="rs-sync-banner-actions">' +
+                '<button type="button" class="pill" style="min-height:28px; padding:0 9px; font-size:11.5px;" data-cp-snooze="' + esc(unpersistedSig) + '">닫기</button>' +
+              '</div>' +
+            '</div>'
+          );
+        }
+        bannerEl.classList.toggle('is-rollback', hasRollback || hasAraya);
+        bannerEl.innerHTML = rows.join('');
+        bannerEl.style.display = 'flex';
+        wireChatPersistenceButtons(bannerEl);
+      }
+    }
+
+    const badgeEl = document.getElementById('chatPersistBadge');
+    const bodyEl = document.getElementById('chatPersistBody');
+    if (badgeEl && bodyEl) {
+      if (rollbacks.length || arayaRec.length) {
+        badgeEl.textContent = '복구 필요 ' + (rollbacks.length + arayaRec.length) + '건';
+        badgeEl.style.color = 'var(--danger)';
+      } else if (unpersisted.length) {
+        badgeEl.textContent = 'PC 저장 대기 ' + unpersisted.length + '봇';
+        badgeEl.style.color = '#d97706';
+      } else {
+        badgeEl.textContent = '정상';
+        badgeEl.style.color = '';
+      }
+
+      const items = [];
+      for (const rb of rollbacks) {
+        items.push(
+          '<div class="rs-sync-item is-danger">' +
+            '<div style="min-width:0; flex:1 1 200px;"><b>🚨 롤백: ' + esc(rb.charName || '봇') + '</b> · ' + esc(rb.chatName || '') + '<br><span style="color:var(--sub); font-size:11.5px;">PC ' + rb.pcMsgCount + '개 / 백업 저널 ' + rb.journalMsgCount + '개 (누락 ' + rb.missingMessages + '개)</span></div>' +
+            '<div style="display:flex; gap:6px;">' +
+              '<button type="button" class="btn sm" data-cp-restore="' + esc(rb.key) + '">🔄 백업 복구</button>' +
+              '<button type="button" class="btn sec sm" data-cp-dismiss="' + esc(rb.key) + '">무시</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      for (const ar of arayaRec) {
+        items.push(
+          '<div class="rs-sync-item is-danger">' +
+            '<div style="min-width:0; flex:1 1 200px;"><b>🩹 ARAYA 복구 가능: ' + esc(ar.label) + '</b><br><span style="color:var(--sub); font-size:11.5px;">턴 ' + (ar.firstRecoverableTurnIdx + 1) + '~' + (ar.lastRecoverableTurnIdx + 1) + ' (' + ar.recoverableTurnCount + '턴)</span></div>' +
+            '<div style="display:flex; gap:6px;">' +
+              '<button type="button" class="btn sm" data-cp-araya="' + esc(ar.arayaChatKey) + '" data-cp-char="' + ar.matchedCharIndex + '" data-cp-chat="' + ar.matchedChatIndex + '">🩹 ARAYA 유실 턴 복구</button>' +
+              '<button type="button" class="btn sec sm" data-cp-araya-dismiss="' + esc(ar.arayaChatKey) + '">무시</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      for (const u of unpersisted) {
+        items.push(
+          '<div class="rs-sync-item is-warn">' +
+            '<div style="min-width:0; flex:1 1 200px;"><b>💾 PC 디스크 미반영: ' + esc(u.charName || u.chaId) + '</b><br><span style="color:var(--sub); font-size:11.5px;">' + esc(u.chatName || '') + ' · 메시지 ' + u.messageCount + '개 (' + u.turnCount + '턴) — PC에서 이 봇을 1회 열면 디스크 저장됨</span></div>' +
+          '</div>'
+        );
+      }
+      bodyEl.innerHTML = items.length ? items.join('') : '<div style="color:var(--sub); font-size:12.5px;">PC 디스크 미반영 내역이나 롤백 감지가 없습니다.</div>';
+      wireChatPersistenceButtons(bodyEl);
+    }
+  }
+
   function applyState(st) {
     lastState = st;
     if (st.runtimeActivity) renderHdrActivity(st.runtimeActivity);
@@ -12039,6 +12544,9 @@ function renderWebApp() {
       else if (tev.kind === 'error') toast('⚠️ ' + (tev.message || '트리거 오류'));
     }
     syncComposerBusy(Boolean(isBusy || localRequestPending));
+
+    try { renderChatPersistenceUI(st); }
+    catch (err) { console.error('[RisuStand UI] chat persistence render failed:', err); }
 
     try { syncBotBackground(snap.backgroundHtml || '', snap.assetMap || {}, st.snapshotVersion); }
     catch (err) { console.error('[RisuStand UI] background render failed:', err); }
@@ -16754,6 +17262,7 @@ function renderWebApp() {
     renderCustomToggles(false);
     renderChatVariables(force);
     renderAuthorNoteAndCharContext(force);
+    renderChatPersistenceUI(lastState);
     loadLorebookList(false);
     loadBackendPlugins(false);
     const cat = (lastState && lastState.catalog) || {};
@@ -21363,7 +21872,7 @@ function restartRelay({ guardUpdate }) {
 }
 
 // ================= HTTP Server =================
-function createRelayServer({ token, limiter = createAuthRateLimiter(), configOverride = null } = {}) {
+function createRelayServer({ token, limiter = createAuthRateLimiter(), configOverride = null, chatJournalPath = null, pluginStoragePath = null } = {}) {
     const resolvedToken = token !== undefined ? String(token) : (TOKEN || (TOKEN = loadOrCreateToken(ROOT_DIR)));
     const requireAuth = makeRequireAuth(resolvedToken, limiter);
     const requireProxyAuth = makeRequireProxyAuth(resolvedToken, limiter);
@@ -21371,6 +21880,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
     const prevConfig = configOverride ? config : null;
     const prevPersistDisabled = configPersistDisabled;
     const prevCustomPresetsCache = customPresetsCache;
+    const resolvedJournalPath = chatJournalPath || CHAT_JOURNAL_PATH;
+    const resolvedPluginStoragePath = pluginStoragePath || (configOverride ? '' : PLUGIN_STORAGE_PATH);
+    const journalPersistDisabled = Boolean(configOverride && !chatJournalPath);
     if (configOverride) {
         config = {
             ...defaultConfig(),
@@ -21456,7 +21968,404 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
     const prevModuleAdapter = activeModuleAdapter;
     const prevHostRpc = activeHostRpc;
     const prevGenerationTracker = activeGenerationTracker;
+    const prevChatJournal = activeChatJournal;
     activeHostRpc = hostRpc;
+
+    const JOURNAL_MAX_ENTRIES = 40;
+    const loadChatJournal = () => {
+        const empty = { version: 1, entries: {}, dismissedRollbacks: {}, dismissedAraya: {} };
+        if (journalPersistDisabled || !resolvedJournalPath || !fs.existsSync(resolvedJournalPath)) {
+            return empty;
+        }
+        try {
+            const raw = JSON.parse(fs.readFileSync(resolvedJournalPath, 'utf8'));
+            if (!raw || typeof raw !== 'object') return empty;
+            return {
+                version: 1,
+                entries: (raw.entries && typeof raw.entries === 'object' && !Array.isArray(raw.entries)) ? raw.entries : {},
+                dismissedRollbacks: (raw.dismissedRollbacks && typeof raw.dismissedRollbacks === 'object' && !Array.isArray(raw.dismissedRollbacks)) ? raw.dismissedRollbacks : {},
+                dismissedAraya: (raw.dismissedAraya && typeof raw.dismissedAraya === 'object' && !Array.isArray(raw.dismissedAraya)) ? raw.dismissedAraya : {},
+            };
+        } catch (e) {
+            console.warn('[ChatJournal] 로드 실패, 새로 시작:', e && e.message ? e.message : e);
+            return empty;
+        }
+    };
+    const chatJournal = loadChatJournal();
+    const saveChatJournal = () => {
+        if (journalPersistDisabled || !resolvedJournalPath) return;
+        const keys = Object.keys(chatJournal.entries || {});
+        if (keys.length > JOURNAL_MAX_ENTRIES) {
+            keys.sort((a, b) => {
+                const ea = chatJournal.entries[a] || {};
+                const eb = chatJournal.entries[b] || {};
+                const pa = ea.pcPersisted ? 1 : 0;
+                const pb = eb.pcPersisted ? 1 : 0;
+                if (pa !== pb) return pb - pa; // evict already-persisted oldest entries first
+                return Number(ea.updatedAt || 0) - Number(eb.updatedAt || 0);
+            });
+            const toDrop = keys.length - JOURNAL_MAX_ENTRIES;
+            for (let i = 0; i < toDrop; i += 1) {
+                delete chatJournal.entries[keys[i]];
+            }
+        }
+        const tmp = `${resolvedJournalPath}.rs-tmp-${crypto.randomBytes(6).toString('hex')}`;
+        try {
+            fs.writeFileSync(tmp, JSON.stringify(chatJournal), { encoding: 'utf8', mode: 0o600 });
+            fs.renameSync(tmp, resolvedJournalPath);
+        } catch (e) {
+            try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+            console.warn('[ChatJournal] 저장 실패:', e && e.message ? e.message : e);
+        }
+    };
+
+    const pcPersistenceState = {
+        pcCharIndex: -1,
+        pcCharId: '',
+        pcUnpersistedChars: [],
+        rollbacksByKey: new Map(),
+    };
+    let arayaScanCache = { path: '', mtimeMs: -1, items: [] };
+    const getCachedArayaRecoverable = () => {
+        try {
+            if (!resolvedPluginStoragePath || !fs.existsSync(resolvedPluginStoragePath)) {
+                arayaScanCache = { path: resolvedPluginStoragePath || '', mtimeMs: -1, items: [] };
+                return [];
+            }
+            const st = fs.statSync(resolvedPluginStoragePath);
+            if (arayaScanCache.path === resolvedPluginStoragePath && arayaScanCache.mtimeMs === st.mtimeMs) {
+                return arayaScanCache.items;
+            }
+            const items = extractArayaRecoverableChats(resolvedPluginStoragePath);
+            arayaScanCache = { path: resolvedPluginStoragePath, mtimeMs: st.mtimeMs, items };
+            return items;
+        } catch (_) {
+            return [];
+        }
+    };
+
+    const resolveChatMetaForJournal = ({ charIndex, chatIndex, charObj, chatObj, rpcResult } = {}) => {
+        const ci = Number(charIndex);
+        const chi = Number(chatIndex);
+        const chars = (state.catalog && Array.isArray(state.catalog.characters)) ? state.catalog.characters : [];
+        const catChar = Number.isInteger(ci) && ci >= 0
+            ? (chars.find((c) => c && Number(c.index) === ci) || chars[ci] || null)
+            : null;
+        const catChats = (catChar && Array.isArray(catChar.chats)) ? catChar.chats : [];
+        const catChat = Number.isInteger(chi) && chi >= 0
+            ? (catChats.find((ch) => ch && Number(ch.index) === chi) || catChats[chi] || null)
+            : null;
+        const snap = state.baseSnapshot || state.snapshot;
+        const snapMatch = snap && Number(snap.charIndex) === ci;
+        const snapChatMatch = snapMatch && Number(snap.chatIndex) === chi;
+
+        const chaId = String(
+            (rpcResult && rpcResult.chaId) ||
+            (charObj && charObj.chaId) ||
+            (catChar && catChar.chaId) ||
+            (snapMatch && snap.charContext && snap.charContext.charId) ||
+            (Number.isInteger(ci) && ci >= 0 ? ci : '')
+        ).trim();
+        const charName = String(
+            (rpcResult && rpcResult.charName) ||
+            (charObj && charObj.name) ||
+            (catChar && catChar.name) ||
+            (snapMatch && snap.charName) ||
+            (chaId ? `Character ${chaId}` : 'Character')
+        ).trim();
+        const chatId = String(
+            (chatObj && chatObj.id) ||
+            (catChat && catChat.id) ||
+            (snapChatMatch && snap.chatUuid) ||
+            (Number.isInteger(chi) && chi >= 0 ? chi : '')
+        ).trim();
+        const chatName = String(
+            (chatObj && chatObj.name) ||
+            (catChat && catChat.name) ||
+            (snapChatMatch && snap.chatName) ||
+            `Chat ${Number.isInteger(chi) && chi >= 0 ? chi + 1 : 1}`
+        ).trim();
+        return { ci, chi, chaId, charName, chatId, chatName, catChar };
+    };
+
+    const chatJournalManager = {
+        recordCommit({ charIndex, chatIndex = 0, charObj = null, chatObj = null, source = 'rpc', rpcResult = null } = {}) {
+            if (!chatObj || typeof chatObj !== 'object' || !Array.isArray(chatObj.message)) return null;
+            const meta = resolveChatMetaForJournal({ charIndex, chatIndex, charObj, chatObj, rpcResult });
+            if (!meta.chaId || !meta.chatId) return null;
+            const key = makeChatJournalKey(meta.chaId, meta.chatId);
+            const summary = buildChatTailSummary(chatObj, 6);
+            const persistedToDisk = (rpcResult && typeof rpcResult === 'object' && typeof rpcResult.persistedToDisk === 'boolean')
+                ? rpcResult.persistedToDisk
+                : Boolean(
+                    (meta.catChar && meta.catChar.isPcActive) ||
+                    (pcPersistenceState.pcCharId && pcPersistenceState.pcCharId === meta.chaId)
+                );
+            const now = Date.now();
+            const entry = {
+                key,
+                chaId: meta.chaId,
+                charIndex: meta.ci,
+                charName: meta.charName,
+                chatIndex: meta.chi,
+                chatId: meta.chatId,
+                chatName: meta.chatName,
+                messageCount: summary.messageCount,
+                turnCount: summary.turnCount,
+                lastMsgChatId: summary.lastMsgChatId,
+                tail: summary.tail,
+                pcPersisted: persistedToDisk,
+                pcPersistedAt: persistedToDisk ? now : 0,
+                updatedAt: now,
+                source: String(source || 'rpc'),
+                chatObj: cloneJsonSafe(chatObj),
+            };
+            chatJournal.entries[key] = entry;
+            if (chatJournal.dismissedRollbacks && chatJournal.dismissedRollbacks[key]) {
+                delete chatJournal.dismissedRollbacks[key];
+            }
+            pcPersistenceState.rollbacksByKey.delete(key);
+            saveChatJournal();
+            return entry;
+        },
+
+        applyLocalCommand({ type, payload = {} } = {}) {
+            const cIdx = Number(payload.charIndex);
+            const chIdx = Number(payload.chatIndex);
+            if (!Number.isInteger(cIdx) || cIdx < 0 || !Number.isInteger(chIdx) || chIdx < 0) return;
+            const meta = resolveChatMetaForJournal({ charIndex: cIdx, chatIndex: chIdx });
+            const key = makeChatJournalKey(meta.chaId, meta.chatId);
+            const entry = chatJournal.entries[key];
+            if (!entry || !entry.chatObj || !Array.isArray(entry.chatObj.message)) return;
+            const mIdx = Number(payload.msgIndex);
+            if (type === 'delete_message' && Number.isInteger(mIdx) && mIdx >= 0 && mIdx < entry.chatObj.message.length) {
+                entry.chatObj.message.splice(mIdx, 1);
+            } else if (type === 'edit_message' && Number.isInteger(mIdx) && mIdx >= 0 && mIdx < entry.chatObj.message.length) {
+                entry.chatObj.message[mIdx].data = String(payload.text ?? '');
+            } else {
+                return;
+            }
+            const summary = buildChatTailSummary(entry.chatObj, 6);
+            entry.messageCount = summary.messageCount;
+            entry.turnCount = summary.turnCount;
+            entry.lastMsgChatId = summary.lastMsgChatId;
+            entry.tail = summary.tail;
+            entry.updatedAt = Date.now();
+            pcPersistenceState.rollbacksByKey.delete(key);
+            saveChatJournal();
+        },
+
+        reconcileWithPc({ catalog = null, snapshot = null, pcCharIndex = null, pcCharId = null, unpersistedChars = null } = {}) {
+            if (typeof pcCharIndex === 'number' && Number.isFinite(pcCharIndex)) {
+                pcPersistenceState.pcCharIndex = pcCharIndex;
+            } else if (catalog && typeof catalog.pcActiveCharIndex === 'number') {
+                pcPersistenceState.pcCharIndex = catalog.pcActiveCharIndex;
+            }
+            if (typeof pcCharId === 'string' && pcCharId) {
+                pcPersistenceState.pcCharId = pcCharId;
+            } else if (catalog && Array.isArray(catalog.characters) && pcPersistenceState.pcCharIndex >= 0) {
+                const activeChar = catalog.characters.find((c) => c && Number(c.index) === pcPersistenceState.pcCharIndex)
+                    || catalog.characters[pcPersistenceState.pcCharIndex];
+                if (activeChar && activeChar.chaId) pcPersistenceState.pcCharId = String(activeChar.chaId);
+            }
+            if (Array.isArray(unpersistedChars)) {
+                pcPersistenceState.pcUnpersistedChars = unpersistedChars
+                    .filter((u) => u && typeof u === 'object')
+                    .map((u) => ({
+                        charIndex: Number(u.charIndex ?? -1),
+                        chaId: String(u.chaId || ''),
+                        charName: String(u.charName || ''),
+                        chatIndex: Number(u.chatIndex ?? 0),
+                        chatId: String(u.chatId || ''),
+                        chatName: String(u.chatName || ''),
+                        messageCount: Number(u.messageCount || 0),
+                        turnCount: Number(u.turnCount || 0),
+                        updatedAt: Number(u.updatedAt || 0),
+                    }));
+            }
+
+            const unpersistedChaIdSet = new Set(pcPersistenceState.pcUnpersistedChars.map((u) => u.chaId).filter(Boolean));
+            const chars = (catalog && Array.isArray(catalog.characters))
+                ? catalog.characters
+                : ((state.catalog && Array.isArray(state.catalog.characters)) ? state.catalog.characters : []);
+            let journalChanged = false;
+
+            for (const [key, entry] of Object.entries(chatJournal.entries || {})) {
+                if (!entry || typeof entry !== 'object') continue;
+                const catChar = chars.find((c) => c && String(c.chaId || c.index) === String(entry.chaId))
+                    || (Number.isInteger(entry.charIndex) && entry.charIndex >= 0 && chars[entry.charIndex] && String(chars[entry.charIndex].chaId || chars[entry.charIndex].index) === String(entry.chaId)
+                        ? chars[entry.charIndex]
+                        : null);
+                const catChats = (catChar && Array.isArray(catChar.chats)) ? catChar.chats : [];
+                const catChat = catChats.find((ch) => ch && String(ch.id || ch.index) === String(entry.chatId))
+                    || (Number.isInteger(entry.chatIndex) && entry.chatIndex >= 0 && catChats[entry.chatIndex] ? catChats[entry.chatIndex] : null);
+
+                const snapObj = snapshot || state.baseSnapshot || state.snapshot;
+                const snapMatches = Boolean(
+                    snapObj &&
+                    (
+                        (snapObj.chatUuid && String(snapObj.chatUuid) === String(entry.chatId)) ||
+                        (Number(snapObj.charIndex) === Number(catChar ? catChar.index : entry.charIndex) &&
+                            Number(snapObj.chatIndex) === Number(catChat ? catChat.index : entry.chatIndex))
+                    )
+                );
+
+                let pcMsgCount = null;
+                let pcTurnCount = 0;
+                const matchedCharIdx = catChar ? Number(catChar.index) : (snapMatches ? Number(snapObj.charIndex) : Number(entry.charIndex ?? -1));
+                const matchedChatIdx = catChat ? Number(catChat.index) : (snapMatches ? Number(snapObj.chatIndex) : Number(entry.chatIndex ?? 0));
+
+                if (catChat && typeof catChat.msgCount === 'number') {
+                    pcMsgCount = Number(catChat.msgCount);
+                    pcTurnCount = Number(catChat.turnCount || 0);
+                } else if (snapMatches && typeof snapObj.totalMessages === 'number') {
+                    pcMsgCount = Number(snapObj.totalMessages);
+                    pcTurnCount = Number(snapObj.totalTurns || 0);
+                }
+
+                if (pcMsgCount === null) continue;
+
+                if (pcMsgCount >= Number(entry.messageCount || 0)) {
+                    pcPersistenceState.rollbacksByKey.delete(key);
+                    const pcOpenedThisChar = Boolean(
+                        (catChar && catChar.isPcActive) ||
+                        (pcPersistenceState.pcCharId && pcPersistenceState.pcCharId === entry.chaId)
+                    );
+                    if (!entry.pcPersisted && !unpersistedChaIdSet.has(entry.chaId) && (pcOpenedThisChar || pcMsgCount > Number(entry.messageCount || 0))) {
+                        entry.pcPersisted = true;
+                        entry.pcPersistedAt = Date.now();
+                        journalChanged = true;
+                    }
+                    continue;
+                }
+
+                const dismissed = (chatJournal.dismissedRollbacks && chatJournal.dismissedRollbacks[key]) || null;
+                const rb = detectChatRollbackAgainstJournal(entry, {
+                    charIndex: matchedCharIdx,
+                    chatIndex: matchedChatIdx,
+                    pcMsgCount,
+                    pcTurnCount,
+                    snapshot: snapMatches ? snapObj : null,
+                    dismissed,
+                });
+                if (rb) {
+                    pcPersistenceState.rollbacksByKey.set(key, rb);
+                } else {
+                    pcPersistenceState.rollbacksByKey.delete(key);
+                }
+            }
+
+            if (journalChanged) saveChatJournal();
+        },
+
+        buildPublicPersistenceState() {
+            const unpersistedMap = new Map();
+            for (const u of pcPersistenceState.pcUnpersistedChars) {
+                if (u && u.chaId) {
+                    unpersistedMap.set(u.chaId, { ...u });
+                }
+            }
+            for (const entry of Object.values(chatJournal.entries || {})) {
+                if (!entry || entry.pcPersisted) continue;
+                if (!unpersistedMap.has(entry.chaId)) {
+                    unpersistedMap.set(entry.chaId, {
+                        charIndex: Number(entry.charIndex ?? -1),
+                        chaId: String(entry.chaId || ''),
+                        charName: String(entry.charName || ''),
+                        chatIndex: Number(entry.chatIndex ?? 0),
+                        chatId: String(entry.chatId || ''),
+                        chatName: String(entry.chatName || ''),
+                        messageCount: Number(entry.messageCount || 0),
+                        turnCount: Number(entry.turnCount || 0),
+                        updatedAt: Number(entry.updatedAt || 0),
+                    });
+                }
+            }
+
+            const chars = (state.catalog && Array.isArray(state.catalog.characters)) ? state.catalog.characters : [];
+            const rawAraya = getCachedArayaRecoverable();
+            const arayaRecoverable = [];
+            for (const ar of rawAraya) {
+                const base = String(ar.baseCharName || '').toLowerCase();
+                const matchedChar = chars.find((c) => c && String(c.name || '').trim().toLowerCase() === base)
+                    || chars.find((c) => c && base && String(c.name || '').trim().toLowerCase().includes(base));
+                let matchedChatIdx = 0;
+                let pcTurnCount = null;
+                let pcMsgCount = null;
+                if (matchedChar && Array.isArray(matchedChar.chats) && matchedChar.chats.length) {
+                    const chatHashMatch = matchedChar.chats.find((ch) => ch && Number(ch.turnCount) === Number(ar.activeCount))
+                        || matchedChar.chats[matchedChar.chatPage || 0]
+                        || matchedChar.chats[0];
+                    if (chatHashMatch) {
+                        matchedChatIdx = Number(chatHashMatch.index || 0);
+                        pcTurnCount = Number(chatHashMatch.turnCount || 0);
+                        pcMsgCount = Number(chatHashMatch.msgCount || 0);
+                    }
+                }
+                const targetTurnsTotal = Number(ar.lastRecoverableTurnIdx) + 1;
+                if (pcTurnCount !== null && pcTurnCount >= targetTurnsTotal) {
+                    continue;
+                }
+                const disAraya = (chatJournal.dismissedAraya && chatJournal.dismissedAraya[ar.arayaChatKey]) || null;
+                if (disAraya && Number(disAraya.updatedAt) === Number(ar.updatedAt || 0) && Number(disAraya.lastRecoverableTurnIdx) === Number(ar.lastRecoverableTurnIdx)) {
+                    continue;
+                }
+                arayaRecoverable.push({
+                    arayaChatKey: ar.arayaChatKey,
+                    label: ar.label,
+                    baseCharName: ar.baseCharName,
+                    matchedCharIndex: matchedChar ? Number(matchedChar.index) : -1,
+                    matchedChatIndex: matchedChatIdx,
+                    pcTurnCount,
+                    pcMsgCount,
+                    activeCount: ar.activeCount,
+                    firstRecoverableTurnIdx: ar.firstRecoverableTurnIdx,
+                    lastRecoverableTurnIdx: ar.lastRecoverableTurnIdx,
+                    recoverableTurnCount: ar.recoverableTurnCount,
+                    updatedAt: ar.updatedAt,
+                });
+            }
+
+            return {
+                pcCharIndex: pcPersistenceState.pcCharIndex,
+                pcCharId: pcPersistenceState.pcCharId,
+                unpersisted: Array.from(unpersistedMap.values()),
+                rollbacks: Array.from(pcPersistenceState.rollbacksByKey.values()),
+                arayaRecoverable,
+            };
+        },
+
+        listJournalSummaries() {
+            return Object.values(chatJournal.entries || {}).map((e) => ({
+                key: e.key,
+                chaId: e.chaId,
+                charIndex: e.charIndex,
+                charName: e.charName,
+                chatIndex: e.chatIndex,
+                chatId: e.chatId,
+                chatName: e.chatName,
+                messageCount: e.messageCount,
+                turnCount: e.turnCount,
+                pcPersisted: Boolean(e.pcPersisted),
+                pcPersistedAt: Number(e.pcPersistedAt || 0),
+                updatedAt: Number(e.updatedAt || 0),
+                source: String(e.source || ''),
+            })).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        },
+
+        resolveTargetIndices(entry) {
+            const chars = (state.catalog && Array.isArray(state.catalog.characters)) ? state.catalog.characters : [];
+            const catChar = chars.find((c) => c && String(c.chaId || c.index) === String(entry.chaId))
+                || (Number.isInteger(entry.charIndex) && entry.charIndex >= 0 ? chars[entry.charIndex] : null);
+            const charIndex = catChar ? Number(catChar.index) : Number(entry.charIndex ?? -1);
+            const catChats = (catChar && Array.isArray(catChar.chats)) ? catChar.chats : [];
+            const catChat = catChats.find((ch) => ch && String(ch.id || ch.index) === String(entry.chatId))
+                || (Number.isInteger(entry.chatIndex) && entry.chatIndex >= 0 ? catChats[entry.chatIndex] : null);
+            const chatIndex = catChat ? Number(catChat.index) : Number(entry.chatIndex ?? 0);
+            return { charIndex, chatIndex };
+        },
+    };
+    activeChatJournal = chatJournalManager;
 
     let llmHookDepth = 0;
     const activityState = {
@@ -21815,6 +22724,26 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
         onActivity: (info) => recordActivity(info),
         onSurfaceMutated: () => scheduleSurfaceSnapshotRefresh(60),
         onDbMutated: ({ charIndex, chatIndex, charObj, chatObj } = {}) => {
+            if (chatObj && Number.isInteger(Number(charIndex)) && Number(charIndex) >= 0) {
+                chatJournalManager.recordCommit({
+                    charIndex: Number(charIndex),
+                    chatIndex: Number.isInteger(Number(chatIndex)) ? Number(chatIndex) : 0,
+                    charObj,
+                    chatObj,
+                    source: 'plugin_db_mutated',
+                });
+            } else if (charObj && Array.isArray(charObj.chats) && Number.isInteger(Number(charIndex)) && Number(charIndex) >= 0) {
+                const curIdx = Number(typeof charObj.chatPage === 'number' ? charObj.chatPage : 0);
+                if (charObj.chats[curIdx]) {
+                    chatJournalManager.recordCommit({
+                        charIndex: Number(charIndex),
+                        chatIndex: curIdx,
+                        charObj,
+                        chatObj: charObj.chats[curIdx],
+                        source: 'plugin_db_mutated',
+                    });
+                }
+            }
             if (state.baseSnapshot && Number(charIndex) === Number(state.baseSnapshot.charIndex)) {
                 const curChatIdx = Number(state.baseSnapshot.chatIndex);
                 const targetChat = (chatObj && Number(chatIndex) === curChatIdx)
@@ -22338,6 +23267,15 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     state.snapshotVersion += 1;
                     notifySnapshotWaiters();
                 }
+                if (body.catalog || body.snapshot || Array.isArray(body.unpersistedChars) || typeof body.pcCharIndex === 'number') {
+                    chatJournalManager.reconcileWithPc({
+                        catalog: body.catalog || state.catalog,
+                        snapshot: state.baseSnapshot || state.snapshot,
+                        pcCharIndex: typeof body.pcCharIndex === 'number' ? body.pcCharIndex : null,
+                        pcCharId: typeof body.pcCharId === 'string' ? body.pcCharId : null,
+                        unpersistedChars: Array.isArray(body.unpersistedChars) ? body.unpersistedChars : null,
+                    });
+                }
                 if (body.triggerEvent) state.lastTriggerEvent = body.triggerEvent;
                 const needFullSync = !state.catalog || !Array.isArray(state.catalog.characters) || state.catalog.characters.length === 0 || !state.snapshot || typeof state.snapshot.charIndex !== 'number' || state.snapshot.charIndex < 0;
 
@@ -22522,6 +23460,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 runtimeActivity: getActivitySnapshot(),
                 pluginFloatingUi: pluginAdapter.getFloatingUiState(),
                 botThumbs: publicBotThumbs(),
+                chatPersistence: chatJournalManager.buildPublicPersistenceState(),
             };
             if (reqCv === null || reqCv !== state.catalogVersion) payload.catalog = state.catalog;
             const toLightClientSnapshot = (snapObj) => {
@@ -22727,6 +23666,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     if (state.snapshot && Number(p.charIndex) === state.snapshot.charIndex) {
                         state.snapshotVersion += 1;
                     }
+                }
+                if ((body.type === 'edit_message' || body.type === 'delete_message') && body.payload && typeof body.payload === 'object') {
+                    chatJournalManager.applyLocalCommand({ type: body.type, payload: body.payload });
                 }
                 if (body.type === 'edit_message' && body.payload && typeof body.payload === 'object') {
                     const p = body.payload;
@@ -24260,7 +25202,16 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                                 }, req);
                             }
                             if (trigRes.chatObj) {
-                                await hostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), cloneJsonSafe(trigRes.chatObj)]);
+                                const clonedTrigChat = cloneJsonSafe(trigRes.chatObj);
+                                const rpcRes = await hostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), clonedTrigChat]);
+                                chatJournalManager.recordCommit({
+                                    charIndex,
+                                    chatIndex,
+                                    charObj: tCtx.charObj,
+                                    chatObj: clonedTrigChat,
+                                    source: 'manual_trigger',
+                                    rpcResult: rpcRes,
+                                });
                                 if (state.snapshot && state.snapshot.charIndex === Number(charIndex) && state.snapshot.chatIndex === Number(chatIndex)) {
                                     state.snapshot = syncSnapVarsFromChatObj(state.snapshot, trigRes.chatObj);
                                 }
@@ -24323,7 +25274,16 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                         formValues: (body.formValues && typeof body.formValues === 'object') ? body.formValues : {},
                     });
                     if (resInt && resInt.chatObj && hostRpc.isConnected()) {
-                        await hostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), cloneJsonSafe(resInt.chatObj)]);
+                        const clonedIntChat = cloneJsonSafe(resInt.chatObj);
+                        const rpcRes = await hostRpc.invoke('db.setChat', [Number(charIndex), Number(chatIndex), clonedIntChat]);
+                        chatJournalManager.recordCommit({
+                            charIndex,
+                            chatIndex,
+                            charObj: tCtx.charObj,
+                            chatObj: clonedIntChat,
+                            source: 'module_interaction',
+                            rpcResult: rpcRes,
+                        });
                     }
                     if (resInt && resInt.chatObj && state.baseSnapshot
                         && Number(state.baseSnapshot.charIndex) === Number(charIndex)
@@ -24390,6 +25350,263 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             }
         }
 
+        // Chat Shadow Journal & ARAYA Recovery endpoints
+        if (pathname === '/api/chat-journal/status' && req.method === 'GET') {
+            if (!requireAuth(req, res)) return;
+            return sendJson(res, 200, {
+                ok: true,
+                ...chatJournalManager.buildPublicPersistenceState(),
+                journalEntries: chatJournalManager.listJournalSummaries(),
+            }, req);
+        }
+
+        if (pathname === '/api/chat-journal/restore' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            if (!hostRpc.isConnected()) {
+                return sendJson(res, 503, { error: 'PC RisuAI 브릿지 RPC가 연결되어 있지 않습니다.' }, req);
+            }
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                let key = String(body.key || '').trim();
+                let entry = key ? chatJournal.entries[key] : null;
+                if (!entry && Number.isInteger(Number(body.charIndex)) && Number.isInteger(Number(body.chatIndex))) {
+                    const meta = resolveChatMetaForJournal({ charIndex: Number(body.charIndex), chatIndex: Number(body.chatIndex) });
+                    key = makeChatJournalKey(meta.chaId, meta.chatId);
+                    entry = chatJournal.entries[key] || null;
+                }
+                if (!entry || !entry.chatObj) {
+                    return sendJson(res, 404, { error: '복원할 채팅 백업 저널을 찾지 못했습니다.' }, req);
+                }
+                const { charIndex, chatIndex } = chatJournalManager.resolveTargetIndices(entry);
+                if (!Number.isInteger(charIndex) || charIndex < 0 || !Number.isInteger(chatIndex) || chatIndex < 0) {
+                    return sendJson(res, 400, { error: '대상 캐릭터/채팅방 인덱스를 확인할 수 없습니다.' }, req);
+                }
+                const currentChat = await hostRpc.invoke('db.getChat', [charIndex, chatIndex], 15000).catch(() => null);
+                const curLen = (currentChat && Array.isArray(currentChat.message)) ? currentChat.message.length : 0;
+                const jLen = (entry.chatObj && Array.isArray(entry.chatObj.message)) ? entry.chatObj.message.length : 0;
+                if (!body.force && curLen >= jLen && jLen > 0) {
+                    return sendJson(res, 409, { error: `PC 채팅(${curLen}개)이 이미 백업(${jLen}개) 이상입니다.` }, req);
+                }
+                const prevVer = state.snapshotVersion;
+                const payloadChat = cloneJsonSafe(entry.chatObj);
+                const rpcRes = await hostRpc.invoke('db.setChat', [charIndex, chatIndex, payloadChat], 20000);
+                pluginAdapter.invalidateReadCache();
+                const persistedToDisk = Boolean(rpcRes && typeof rpcRes === 'object' && rpcRes.persistedToDisk);
+                entry.pcPersisted = persistedToDisk;
+                entry.pcPersistedAt = persistedToDisk ? Date.now() : 0;
+                if (chatJournal.dismissedRollbacks) delete chatJournal.dismissedRollbacks[key];
+                pcPersistenceState.rollbacksByKey.delete(key);
+                saveChatJournal();
+                await waitForSnapshotBump(prevVer, 320);
+                return sendJson(res, 200, {
+                    ok: true,
+                    key,
+                    charIndex,
+                    chatIndex,
+                    charName: entry.charName,
+                    chatName: entry.chatName,
+                    messageCount: entry.messageCount,
+                    turnCount: entry.turnCount,
+                    persistedToDisk,
+                    needsPcOpen: !persistedToDisk,
+                    chatPersistence: chatJournalManager.buildPublicPersistenceState(),
+                }, req);
+            } catch (e) {
+                return sendJson(res, 500, { error: e && e.message ? e.message : String(e) }, req);
+            }
+        }
+
+        if (pathname === '/api/chat-journal/dismiss' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const key = String(body.key || '').trim();
+                const arayaChatKey = String(body.arayaChatKey || '').trim();
+                if (key) {
+                    const rb = pcPersistenceState.rollbacksByKey.get(key);
+                    const entry = chatJournal.entries[key];
+                    if (entry) {
+                        if (!chatJournal.dismissedRollbacks || typeof chatJournal.dismissedRollbacks !== 'object') {
+                            chatJournal.dismissedRollbacks = {};
+                        }
+                        chatJournal.dismissedRollbacks[key] = {
+                            journalUpdatedAt: Number(entry.updatedAt || 0),
+                            pcMsgCount: rb ? Number(rb.pcMsgCount || 0) : 0,
+                            dismissedAt: Date.now(),
+                        };
+                    }
+                    pcPersistenceState.rollbacksByKey.delete(key);
+                }
+                if (arayaChatKey) {
+                    const hit = getCachedArayaRecoverable().find((x) => x.arayaChatKey === arayaChatKey);
+                    if (!chatJournal.dismissedAraya || typeof chatJournal.dismissedAraya !== 'object') {
+                        chatJournal.dismissedAraya = {};
+                    }
+                    chatJournal.dismissedAraya[arayaChatKey] = {
+                        updatedAt: hit ? Number(hit.updatedAt || 0) : Number(body.updatedAt || 0),
+                        lastRecoverableTurnIdx: hit ? Number(hit.lastRecoverableTurnIdx ?? -1) : Number(body.lastRecoverableTurnIdx ?? -1),
+                        dismissedAt: Date.now(),
+                    };
+                }
+                saveChatJournal();
+                return sendJson(res, 200, {
+                    ok: true,
+                    chatPersistence: chatJournalManager.buildPublicPersistenceState(),
+                }, req);
+            } catch (e) {
+                return sendJson(res, 400, { error: e && e.message ? e.message : String(e) }, req);
+            }
+        }
+
+        if (pathname === '/api/chat-journal/recover-araya' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            if (!hostRpc.isConnected()) {
+                return sendJson(res, 503, { error: 'PC RisuAI 브릿지 RPC가 연결되어 있지 않습니다.' }, req);
+            }
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const arayaChatKey = String(body.arayaChatKey || '').trim();
+                if (!arayaChatKey) {
+                    return sendJson(res, 400, { error: 'Missing arayaChatKey' }, req);
+                }
+                const allRecoverable = extractArayaRecoverableChats(resolvedPluginStoragePath);
+                const target = allRecoverable.find((x) => x.arayaChatKey === arayaChatKey);
+                if (!target) {
+                    return sendJson(res, 404, { error: `ARAYA 복구 대상(${arayaChatKey})을 찾지 못했습니다.` }, req);
+                }
+
+                const chars = (state.catalog && Array.isArray(state.catalog.characters)) ? state.catalog.characters : [];
+                let charIndex = Number.isInteger(Number(body.charIndex)) && Number(body.charIndex) >= 0 ? Number(body.charIndex) : -1;
+                let chatIndex = Number.isInteger(Number(body.chatIndex)) && Number(body.chatIndex) >= 0 ? Number(body.chatIndex) : -1;
+                if (charIndex < 0) {
+                    const base = String(target.baseCharName || '').toLowerCase();
+                    const hitChar = chars.find((c) => c && String(c.name || '').trim().toLowerCase() === base)
+                        || chars.find((c) => c && base && String(c.name || '').trim().toLowerCase().includes(base));
+                    if (hitChar) {
+                        charIndex = Number(hitChar.index);
+                        if (chatIndex < 0 && Array.isArray(hitChar.chats) && hitChar.chats.length) {
+                            const hitChat = hitChar.chats.find((ch) => ch && Number(ch.turnCount) === Number(target.activeCount))
+                                || hitChar.chats[hitChar.chatPage || 0]
+                                || hitChar.chats[0];
+                            chatIndex = hitChat ? Number(hitChat.index) : 0;
+                        }
+                    }
+                }
+                if (chatIndex < 0) chatIndex = 0;
+                if (charIndex < 0) {
+                    return sendJson(res, 404, { error: `대상 캐릭터 '${target.baseCharName}'의 인덱스를 찾지 못했습니다.` }, req);
+                }
+
+                const [charObj, chatObj] = await Promise.all([
+                    hostRpc.invoke('db.getCharacter', [charIndex], 15000).catch(() => null),
+                    hostRpc.invoke('db.getChat', [charIndex, chatIndex], 15000),
+                ]);
+                if (!chatObj || typeof chatObj !== 'object') {
+                    return sendJson(res, 404, { error: '대상 채팅방을 불러오지 못했습니다.' }, req);
+                }
+                if (!Array.isArray(chatObj.message)) chatObj.message = [];
+
+                const existingIds = new Set(chatObj.message.map((m) => String((m && m.chatId) || '')).filter(Boolean));
+                const existingDigests = new Set(
+                    chatObj.message.slice(-20).map((m) => hashChatMsgDigest(m && m.role, m && (m.data ?? m.content ?? '')))
+                );
+                const missingTurns = [];
+                for (const t of target.turns) {
+                    const uId = (t.msgChatIds && t.msgChatIds[0]) ? String(t.msgChatIds[0]) : '';
+                    const aId = (t.msgChatIds && t.msgChatIds[1]) ? String(t.msgChatIds[1]) : '';
+                    const uDigest = t.rawU ? hashChatMsgDigest('user', t.rawU) : '';
+                    const aDigest = t.rawA ? hashChatMsgDigest('char', t.rawA) : '';
+                    const idDup = (uId && existingIds.has(uId)) || (aId && existingIds.has(aId));
+                    const digestDup = (uDigest && existingDigests.has(uDigest)) && (aDigest && existingDigests.has(aDigest));
+                    if (idDup || digestDup) continue;
+                    missingTurns.push(t);
+                }
+
+                if (body.dryRun) {
+                    return sendJson(res, 200, {
+                        ok: true,
+                        dryRun: true,
+                        arayaChatKey,
+                        charIndex,
+                        chatIndex,
+                        charName: String((charObj && charObj.name) || target.baseCharName),
+                        chatName: String(chatObj.name || `Chat ${chatIndex + 1}`),
+                        currentMessageCount: chatObj.message.length,
+                        currentTurnCount: computeUATurnStats(chatObj.message).completedTurns,
+                        appendTurnsCount: missingTurns.length,
+                        firstTurnIdx: missingTurns.length ? missingTurns[0].turnIdx : null,
+                        lastTurnIdx: missingTurns.length ? missingTurns[missingTurns.length - 1].turnIdx : null,
+                        preview: missingTurns.map((t) => ({
+                            turnIdx: t.turnIdx,
+                            createdAt: t.createdAt,
+                            userPreview: String(t.rawU || '').slice(0, 60),
+                            charPreview: String(t.rawA || '').slice(0, 60),
+                        })),
+                    }, req);
+                }
+
+                let appendedMsgs = 0;
+                for (const t of missingTurns) {
+                    const ts = Number(t.createdAt) || Date.now();
+                    if (t.rawU) {
+                        chatObj.message.push({
+                            role: 'user',
+                            data: String(t.rawU),
+                            chatId: (t.msgChatIds && t.msgChatIds[0]) ? String(t.msgChatIds[0]) : crypto.randomUUID(),
+                            time: ts,
+                        });
+                        appendedMsgs += 1;
+                    }
+                    if (t.rawA) {
+                        chatObj.message.push({
+                            role: 'char',
+                            data: String(t.rawA),
+                            chatId: (t.msgChatIds && t.msgChatIds[1]) ? String(t.msgChatIds[1]) : crypto.randomUUID(),
+                            time: ts + 1,
+                        });
+                        appendedMsgs += 1;
+                    }
+                }
+
+                let persistedToDisk = true;
+                if (appendedMsgs > 0) {
+                    const prevVer = state.snapshotVersion;
+                    const cloned = cloneJsonSafe(chatObj);
+                    const rpcRes = await hostRpc.invoke('db.setChat', [charIndex, chatIndex, cloned], 20000);
+                    pluginAdapter.invalidateReadCache();
+                    persistedToDisk = Boolean(rpcRes && typeof rpcRes === 'object' && rpcRes.persistedToDisk);
+                    chatJournalManager.recordCommit({
+                        charIndex,
+                        chatIndex,
+                        charObj,
+                        chatObj: cloned,
+                        source: 'araya_recover',
+                        rpcResult: rpcRes,
+                    });
+                    await waitForSnapshotBump(prevVer, 320);
+                }
+
+                return sendJson(res, 200, {
+                    ok: true,
+                    dryRun: false,
+                    arayaChatKey,
+                    charIndex,
+                    chatIndex,
+                    charName: String((charObj && charObj.name) || target.baseCharName),
+                    chatName: String(chatObj.name || `Chat ${chatIndex + 1}`),
+                    appendedTurns: missingTurns.length,
+                    appendedMessages: appendedMsgs,
+                    totalMessages: chatObj.message.length,
+                    totalTurns: computeUATurnStats(chatObj.message).completedTurns,
+                    persistedToDisk,
+                    needsPcOpen: appendedMsgs > 0 && !persistedToDisk,
+                    chatPersistence: chatJournalManager.buildPublicPersistenceState(),
+                }, req);
+            } catch (e) {
+                return sendJson(res, 500, { error: e && e.message ? e.message : String(e) }, req);
+            }
+        }
+
         const pluginDelMatch = pathname.match(/^\/api\/plugins\/([^/]+)$/);
         if (pluginDelMatch && req.method === 'DELETE') {
             if (!requireAuth(req, res)) return;
@@ -24443,6 +25660,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
         if (activeModuleAdapter === moduleAdapter) activeModuleAdapter = prevModuleAdapter;
         if (activeHostRpc === hostRpc) activeHostRpc = prevHostRpc;
         if (activeGenerationTracker === generationTracker) activeGenerationTracker = prevGenerationTracker;
+        if (activeChatJournal === chatJournalManager) activeChatJournal = prevChatJournal;
     });
     if (prevConfig !== null) {
         server.once('close', () => {
@@ -24566,5 +25784,10 @@ module.exports = {
     computePrefixDiff,
     recomputeRequestLogsCacheGuard,
     buildCacheGuardSessionSummary,
+    makeChatJournalKey,
+    hashChatMsgDigest,
+    buildChatTailSummary,
+    extractArayaRecoverableChats,
+    detectChatRollbackAgainstJournal,
     createRelayServer,
 };
