@@ -1328,6 +1328,213 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     assert.ok(combinedNoPolishKo.includes('KOREAN NUMERAL-COUNTER USAGE'), 'Output contract Korean numeral rule stays active when prose polish is off');
     assert.ok(!combinedNoPolishKo.includes('IDIOMATIC KOREAN NUMERALS'), 'Prose polish numeral rule is omitted when prose polish is off');
     assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedNoPolishKo), 'No unresolved preset CBS macros when prose polish is off');
+
+    // World Dynamics ARAYA branch vs default LIBRA branch
+    const arayaWorldMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_memory_backend: '3', toggle_sub_world_dynamics: '1' },
+    });
+    const arayaWorldBlock = arayaWorldMsgs.find((m) => m.content.includes('[SUB-AIDE: World Dynamics'));
+    assert.ok(arayaWorldBlock, 'World Dynamics block should be present');
+    assert.ok(arayaWorldBlock.content.includes('ARAYA Standalone Long-Term Memory'), 'World Dynamics must cite ARAYA when memory_backend=3');
+    assert.ok(!arayaWorldBlock.content.includes('LIBRA canonical recall'), 'World Dynamics must not cite LIBRA when memory_backend=3');
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(arayaWorldMsgs.map((m) => m.content).join('\n')), 'No unresolved CBS macros in ARAYA World Dynamics build');
+
+    const defaultWorldMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_sub_world_dynamics: '1' },
+    });
+    const defaultWorldBlock = defaultWorldMsgs.find((m) => m.content.includes('[SUB-AIDE: World Dynamics'));
+    assert.ok(defaultWorldBlock && defaultWorldBlock.content.includes('LIBRA canonical recall'), 'Default World Dynamics should cite LIBRA canonical recall');
+
+    // Procedural drafting pipeline toggles (0: single-pass, 1: lightweight 4-step, 2: full 4-stage)
+    const pm0Msgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_pipeline_mode: '0' },
+    });
+    const combinedPm0 = pm0Msgs.map((m) => m.content).join('\n');
+    assert.ok(!combinedPm0.includes('[PROCEDURAL DRAFTING PIPELINE'), 'pipeline_mode=0 must omit procedural drafting pipeline');
+    assert.ok(!combinedPm0.includes('[REASONING EXIT GATE — BEFORE PROSE]'), 'pipeline_mode=0 must omit REASONING EXIT GATE');
+    assert.ok(!combinedPm0.includes('HUD_DRAFT'), 'pipeline_mode=0 must omit HUD_DRAFT');
+    assert.ok(combinedPm0.includes('ANTI-OMISSION OVERRIDE'), 'pipeline_mode=0 must keep ANTI-OMISSION OVERRIDE');
+    assert.ok(combinedPm0.includes('[FINAL OUTPUT LOCK'), 'pipeline_mode=0 must keep FINAL OUTPUT LOCK');
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedPm0), 'No unresolved CBS macros in pipeline_mode=0');
+
+    const pm1Msgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: {
+            toggle_pipeline_mode: '1',
+            toggle_sub_intimacy: '1',
+            toggle_sub_intimacy_asset: '1',
+            toggle_nsfw_mode: '2',
+            toggle_sub_body_state: '1',
+            toggle_sub_world_dynamics: '1',
+            toggle_aide_prose_polish: '1',
+        },
+    });
+    const combinedPm1 = pm1Msgs.map((m) => m.content).join('\n');
+    for (const marker of [
+        '[PROCEDURAL DRAFTING PIPELINE — LIGHTWEIGHT 4-STEP CHECK]',
+        '[REASONING EXIT GATE — BEFORE PROSE]',
+        'body physics',
+        'exact registered NSFW act/position asset tags',
+        'no one-turn resolution',
+        'intimacy pacing',
+        'cut crutch adverbs/tics',
+        'idiomatic Korean numerals',
+    ]) {
+        assert.ok(combinedPm1.includes(marker), `pipeline_mode=1 must include ${marker}`);
+    }
+    assert.ok(!combinedPm1.includes('150 words') && !combinedPm1.includes('400 words'), 'pipeline_mode=1 must avoid numeric word limits');
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedPm1), 'No unresolved CBS macros in pipeline_mode=1');
+
+    const pm2Var1Msgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: {
+            toggle_pipeline_mode: '2',
+            toggle_scene_variance: '1',
+            toggle_sub_intimacy: '1',
+            toggle_sub_intimacy_asset: '1',
+            toggle_nsfw_mode: '2',
+        },
+    });
+    const combinedPm2Var1 = pm2Var1Msgs.map((m) => m.content).join('\n');
+    for (const marker of [
+        '[PROCEDURAL DRAFTING PIPELINE — FULL 4-STAGE DRAFT & PATCH]',
+        '1. SHADOW DRAFT:',
+        'never copy unpatched draft phrasing verbatim',
+        "this turn's scene variable",
+        'Intimate Assets',
+        'cut crutch adverbs/verdicts/tics',
+        'idiomatic Korean numerals',
+    ]) {
+        assert.ok(combinedPm2Var1.includes(marker), `pipeline_mode=2 with scene_variance=1 must include ${marker}`);
+    }
+    assert.ok(leave.maxResponse >= 16384, 'Leave preset maxResponse must be at least 16384 for CoT draft & patch');
+    assert.ok(!combinedPm2Var1.includes('150 words') && !combinedPm2Var1.includes('400 words'), 'pipeline_mode=2 must avoid numeric word limits');
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedPm2Var1), 'No unresolved CBS macros in pipeline_mode=2');
+
+    const pm2VarOffMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_pipeline_mode: '2', toggle_scene_variance: '3' },
+    });
+    assert.ok(!pm2VarOffMsgs.map((m) => m.content).join('\n').includes("this turn's scene variable"), 'scene_variance=3 must omit scene variable in SHADOW ACT');
+
+    const pm2EnMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_pipeline_mode: '2', toggle_output_lang: '1' },
+    });
+    assert.ok(!pm2EnMsgs.map((m) => m.content).join('\n').includes('idiomatic Korean numerals'), 'English build must omit idiomatic Korean numerals checklist');
+
+    // Leave HUD OFF (state_tracker=1) + Bianca=2 + pipeline=2 + DeepSeek=4: zero <statusdata> or HUD demands
+    const hudOffMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: {
+            toggle_state_tracker: '1',
+            toggle_bianca_inject: '2',
+            toggle_bianca_love_frame: '2',
+            toggle_pipeline_mode: '2',
+            toggle_model_adapter: '4',
+        },
+    });
+    const combinedHudOff = hudOffMsgs.map((m) => m.content).join('\n');
+    assert.ok(combinedHudOff.includes('STEP 2 — LEAVE HUD: Disabled'), 'HUD=1 must emit disabled notice');
+    assert.ok(!/<statusdata>/i.test(combinedHudOff), 'HUD=1 must not contain <statusdata> even with Bianca/DeepSeek/pipeline=2');
+    for (const leakedHudPhrase of ['Never omit Step 2', 'omitted the Leave HUD', 'lock the closing Leave HUD']) {
+        assert.ok(!combinedHudOff.includes(leakedHudPhrase), `HUD=1 must not emit ${leakedHudPhrase}`);
+    }
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedHudOff), 'No unresolved CBS macros in HUD=1 build');
+
+    // GRADIA=1 + DeepSeek=4 must not ask for <statusdata>
+    const gradiaDeepSeekMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_gradia_compat_mode: '1', toggle_model_adapter: '4' },
+    });
+    assert.ok(
+        !gradiaDeepSeekMsgs.map((m) => m.content).join('\n').includes('output the concise plain-text `<statusdata>` block'),
+        'GRADIA=1 + DeepSeek=4 must not emit <statusdata> instruction'
+    );
+
+    // Text-only HUD (state_tracker=2) follows KO/EN output language
+    const textHudKo = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter.',
+        remoteToggleValues: { toggle_state_tracker: '2', toggle_output_lang: '0' },
+    }).map((m) => m.content).join('\n');
+    assert.ok(textHudKo.includes('STEP 2 — LEAVE STATE TRACKER') && textHudKo.includes('• 현장:'), 'state_tracker=2 KO must use Korean HUD fields');
+    const textHudEn = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter.',
+        remoteToggleValues: { toggle_state_tracker: '2', toggle_output_lang: '1' },
+    }).map((m) => m.content).join('\n');
+    assert.ok(textHudEn.includes('STEP 2 — LEAVE STATE TRACKER') && textHudEn.includes('• On-Scene:'), 'state_tracker=2 EN must use English HUD fields');
+
+    // EN (1) and JP (2) builds with prose_tone=2, bianca=1, pipeline=2, all AIDEs ON must have ZERO Korean characters
+    for (const langVal of ['1', '2']) {
+        const langMsgs = relay.buildDirectPromptMessages({
+            preset: leave,
+            snap: baseSnap,
+            historyMessages: history,
+            userText: 'Go.',
+            remoteToggleValues: {
+                toggle_output_lang: langVal,
+                toggle_prose_tone: '2',
+                toggle_bianca_inject: '1',
+                toggle_pipeline_mode: '2',
+                toggle_aide_core_continuity: '1',
+                toggle_aide_prose_polish: '1',
+                toggle_sub_knowledge_boundary: '1',
+                toggle_sub_dialogue: '1',
+                toggle_sub_body_state: '1',
+                toggle_sub_body_repro: '1',
+                toggle_sub_relationship_sim: '1',
+                toggle_sub_world_dynamics: '1',
+                toggle_sub_forced_bond: '1',
+                toggle_sub_intimacy: '1',
+                toggle_sub_intimacy_asset: '1',
+                toggle_nsfw_mode: '3',
+            },
+        }).map((m) => m.content).join('\n');
+        assert.ok(!/[가-힣]/.test(langMsgs), `toggle_output_lang=${langVal} must have zero Korean character leakage`);
+    }
+
+    // Leave HUD regex[1] matches closed HUD before card status line, at EOF, and unclosed HUD at EOF
+    const decodedLeave = relay.decodeRisupPreset(leave.rawRisup);
+    const hudRegex1 = new RegExp(decodedLeave.regex[1].in, 'is');
+    assert.ok(hudRegex1.test('Prose.\n<statusdata>\n📖 Leave HUD · 09:00 · Room\n• 현장: A\n</statusdata>\n[ 05/14 | Room | Ok ]'));
+    assert.ok(hudRegex1.test('Prose.\n<statusdata>\n📖 Leave HUD · 09:00 · Room\n• 현장: A\n</statusdata>'));
+    assert.ok(hudRegex1.test('Prose.\n<statusdata>\n📖 Leave HUD · 09:00 · Room\n• 현장: A\n• 정사: 잘린'), 'Unclosed <statusdata> at EOF should still match HUD card regex');
     const loreSnap = {
         ...baseSnap,
         charContext: {
@@ -2733,7 +2940,7 @@ test('CBS negative-number comparisons, keywords, and Leave Preset r1.1 AIDE/enco
     // Upgraded bundled Leave preset checks
     const leave = relay.loadBundledLeavePreset();
     assert.equal(leave.temperature, 0.8);
-    assert.equal(leave.maxResponse, 8192);
+    assert.equal(leave.maxResponse, 16384);
     assert.ok(leave.defaultVariables.includes('toggle_pipeline_mode=1'));
     assert.ok(leave.defaultVariables.includes('toggle_sub_body_state=1'));
     assert.ok(leave.defaultVariables.includes('toggle_sub_relationship_sim=1'));
@@ -2811,9 +3018,21 @@ test('CBS negative-number comparisons, keywords, and Leave Preset r1.1 AIDE/enco
         remoteToggleValues: { toggle_state_tracker: '2' },
     });
     const combinedTextTracker = msgsTextTracker.map((m) => m.content).join('\n');
-    assert.ok(combinedTextTracker.includes('- Status:'));
-    assert.ok(!combinedTextTracker.includes('- Body & Sleep:'));
-    assert.ok(!combinedTextTracker.includes('wakefulness 0-100'));
+    assert.ok(combinedTextTracker.includes('• 상태:'));
+    assert.ok(!combinedTextTracker.includes('• 몸·수면:'));
+    assert.ok(!combinedTextTracker.includes('각성 0-100'));
+
+    const msgsTextTrackerEn = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: { charName: 'Alice', charContext: { name: 'Alice', desc: 'Room.' } },
+        historyMessages: [{ index: 0, role: 'user', raw: 'Hi' }],
+        userText: 'Go',
+        remoteToggleValues: { toggle_state_tracker: '2', toggle_output_lang: '1' },
+    });
+    const combinedTextTrackerEn = msgsTextTrackerEn.map((m) => m.content).join('\n');
+    assert.ok(combinedTextTrackerEn.includes('• Status:'));
+    assert.ok(!combinedTextTrackerEn.includes('- Body & Sleep:'));
+    assert.ok(!combinedTextTrackerEn.includes('wakefulness 0-100'));
 });
 
 test('selectCacheFriendlyHistory preserves prefix across 5 turns & reconcileLeaveHayakuFooterContract fixes </statusdata>', () => {
@@ -2958,6 +3177,40 @@ test('selectCacheFriendlyHistory preserves prefix across 5 turns & reconcileLeav
         { isRpMode: false }
     );
     assert.ok(auditExpandedCrutch.issues.some((i) => i.code === 'crutch_adverb_overuse'));
+
+    const auditTwoCrutch = relay.auditDraftWithDeterministicGuards(
+        '그녀가 아주 작게 숨을 내쉬더니 아주 조금 뒤로 물러섰다.',
+        { isRpMode: false }
+    );
+    assert.ok(auditTwoCrutch.issues.some((i) => i.code === 'crutch_adverb_overuse'), '2 crutch adverbs must trigger crutch_adverb_overuse');
+
+    const auditOneCrutch = relay.auditDraftWithDeterministicGuards(
+        '그녀가 아주 작게 숨을 내쉬고 창밖을 보았다.',
+        { isRpMode: false }
+    );
+    assert.ok(!auditOneCrutch.issues.some((i) => i.code === 'crutch_adverb_overuse'), '1 crutch adverb must be allowed');
+
+    const auditDialogueEcho = relay.auditDraftWithDeterministicGuards(
+        '"열한 층."\n\n"……열한 층."\n\n세연이 컵을 내려놓았다.',
+        { isRpMode: false }
+    );
+    assert.ok(auditDialogueEcho.issues.some((i) => i.code === 'dialogue_echo_loop'), 'Verbatim ellipsis echo dialogue must trigger dialogue_echo_loop');
+
+    const auditNoFalseEcho = relay.auditDraftWithDeterministicGuards(
+        '{"a":0.95,"b":0.95}\n\n"네."\n\n"……네."',
+        { isRpMode: false }
+    );
+    assert.ok(!auditNoFalseEcho.issues.some((i) => i.code === 'dialogue_echo_loop'), 'JSON scores and trivial backchannels must not trigger dialogue_echo_loop');
+
+    // Footer order violation must detect [ MM/DD ... ], ◈CG, and <hy-status .../> before <statusdata>
+    for (const statusSample of [
+        'Prose.\n\n[ 05/14 (Wed) 04:52 | 2층 | 계속 ]\n\n<statusdata>\n📖 Leave HUD\n</statusdata>',
+        'Prose.\n\n◈CG\n◈\n\n<statusdata>\n📖 Leave HUD\n</statusdata>',
+        'Prose.\n\n<hy-status time="2027-04-07 23:27" user_place="거실"/>\n\n<statusdata>\n📖 Leave HUD\n</statusdata>',
+    ]) {
+        const orderAudit = relay.auditDraftWithDeterministicGuards(statusSample, { isRpMode: false });
+        assert.ok(orderAudit.issues.some((i) => i.code === 'footer_order_violation'), `footer_order_violation expected for: ${statusSample.slice(0, 40)}`);
+    }
 
     const auditEn = relay.auditDraftWithDeterministicGuards(
         'She said "Still don\'t feel it?" and nodded. Jin smiled as she very slowly, faintly slightly, ever so quietly stepped back.',
@@ -3126,7 +3379,7 @@ test('Anthropic cache_control + preset sampling fallback, deterministic guards, 
             assert.equal(capturedAnthropic.length, 1);
             const antBody = capturedAnthropic[0];
             assert.equal(antBody.temperature, 0.8, 'Leave preset temperature 0.8 should apply when profile leaves it blank');
-            assert.equal(antBody.max_tokens, 8192, 'Leave preset maxResponse 8192 should apply when profile leaves it blank');
+            assert.equal(antBody.max_tokens, 16384, 'Leave preset maxResponse 16384 should apply when profile leaves it blank');
             assert.ok(Array.isArray(antBody.system), 'Anthropic system should serialize as content-block array when cachePoint is active');
             assert.ok(antBody.system.some((b) => b.cache_control && b.cache_control.type === 'ephemeral'));
         } finally {
@@ -6960,6 +7213,84 @@ test('two_pass Pass 1 prioritizes character lore, lorebook, ARAYA memory, and la
     const pass2Dir = polished[polished.length - 1].content;
     assert.ok(pass2Dir.includes('CANON & CONTINUITY OVERRIDE:'), 'Pass 2 directive must include CANON & CONTINUITY OVERRIDE');
     assert.ok(pass2Dir.includes('preserve valid forward plot progress'), 'Pass 2 directive must qualify plot preservation with valid');
+
+    // 5) Real Leave preset with all AIDEs + Bianca + ARAYA keeps all AIDEs intact in Pass 1 while stripping footer locks
+    const realLeave = relay.loadBundledLeavePreset();
+    const realBuilt = relay.buildDirectPromptMessages({
+        preset: realLeave,
+        snap: {
+            charName: '세연세아',
+            charContext: {
+                name: '세연세아',
+                desc: 'Character sheet.',
+                userName: '푸딩',
+                userPersona: 'User persona.',
+            },
+        },
+        historyMessages: [{ index: 0, role: 'user', raw: '안녕' }, { index: 1, role: 'char', raw: '안녕.' }],
+        userText: '계속',
+        remoteToggleValues: {
+            toggle_memory_backend: '3',
+            toggle_aide_core_continuity: '1',
+            toggle_aide_prose_polish: '1',
+            toggle_sub_knowledge_boundary: '1',
+            toggle_sub_dialogue: '1',
+            toggle_sub_body_state: '1',
+            toggle_sub_body_repro: '1',
+            toggle_sub_relationship_sim: '1',
+            toggle_sub_world_dynamics: '1',
+            toggle_sub_forced_bond: '1',
+            toggle_sub_intimacy: '1',
+            toggle_nsfw_mode: '2',
+            toggle_bianca_inject: '2',
+            toggle_bianca_love_frame: '2',
+        },
+    });
+    const realPass1 = relay.buildTwoPassDraftMessages({
+        builtMessages: realBuilt,
+        historyMessages: [{ index: 0, role: 'user', raw: '안녕' }, { index: 1, role: 'char', raw: '안녕.' }],
+        userText: '계속',
+        charName: '세연세아',
+        personaName: '푸딩',
+        isRpMode: false,
+    });
+    const realPass1Sys = realPass1[0].content;
+    for (const expectedMarker of [
+        '[LEAVE ENGINE — OUTPUT CONTRACT',
+        'KOREAN NUMERAL-COUNTER USAGE',
+        '[LEAVE CORE AIDE',
+        '[SUB-AIDE: Knowledge Boundary]',
+        '[SUB-AIDE: Dialogue & Speechcraft]',
+        '[SUB-AIDE: Status (Physical & Sleep)]',
+        '[SUB-AIDE: Intimacy Staging]',
+        '[SUB-AIDE: Relationship Simulator]',
+        '[SUB-AIDE: World Dynamics',
+        'ARAYA Standalone Long-Term Memory',
+        '[SUB-AIDE: Forced Bond',
+        '[LEAVE AIDE — PROSE POLISH',
+        '[LEAVE BIANCA LOVE FRAME',
+        'BIANCA WORKSPACE PERSONA',
+    ]) {
+        assert.ok(realPass1Sys.includes(expectedMarker), `Pass 1 must preserve ${expectedMarker}`);
+    }
+    assert.ok(!realPass1Sys.includes('[LEAVE FINAL EXECUTION CHECK'), 'Pass 1 must strip trailing execution check');
+    assert.ok(!realPass1Sys.includes('STATE HUD CARD:'), 'Pass 1 must strip footer STATE HUD CARD directive');
+
+    // 6) Unclosed truncated <statusdata> is stripped from recent chat history yet recovered into continuity snapshot
+    const unclosedPass1 = relay.buildTwoPassDraftMessages({
+        builtMessages: [{ role: 'system', content: '[CHARACTER LORE]\nDesc' }],
+        historyMessages: [
+            { role: 'user', raw: '계속' },
+            { role: 'assistant', raw: '이전 본문\n\n<statusdata>\n📖 Leave HUD · 21:00\n• 현장: 세희 | UNCLOSED_SNAP_MARKER' },
+        ],
+        userText: '다음',
+        charName: '세연세아',
+        personaName: '푸딩',
+    });
+    assert.ok(unclosedPass1[0].content.includes('UNCLOSED_SNAP_MARKER'), 'Unclosed <statusdata> should be extracted into LATEST CONTINUITY SNAPSHOT');
+    for (const m of unclosedPass1.slice(1)) {
+        assert.ok(!m.content.includes('UNCLOSED_SNAP_MARKER') && !/<statusdata>/i.test(m.content), 'Unclosed <statusdata> must be stripped from recent chat turns in Pass 1');
+    }
 });
 
 test('empty input sends the continuation line, and reply requests can be cancelled (direct router + queued native)', async () => {

@@ -6005,7 +6005,7 @@ function expandIdentityCbs(text, cbsCtx = {}) {
 
 function stripAuxBlocksForLoreScan(text) {
     return String(text || '')
-        .replace(/<statusdata\b[^>]*>[\s\S]*?<\/statusdata>/gi, '')
+        .replace(/<statusdata\b[^>]*>[\s\S]*?(?:<\/statusdata>|$)/gi, '')
         .replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc>/gi, '')
         .replace(/<!--\s*HAYAKU_STATE_PACKET_START[\s\S]*?HAYAKU_STATE_PACKET_END\s*-->/gi, '')
         .replace(/HAYAKU_STATE_PACKET_START[\s\S]*?HAYAKU_STATE_PACKET_END/gi, '')
@@ -6859,7 +6859,7 @@ function stripAuxBlocksFromProse(text) {
     return String(text || '')
         .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
         .replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, '')
-        .replace(/<statusdata>[\s\S]*?<\/statusdata>/gi, '')
+        .replace(/<statusdata\b[^>]*>[\s\S]*?(?:<\/statusdata>|$)/gi, '')
         .replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc>/gi, '')
         .replace(/(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)/gi, '')
         .replace(/(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*```)?/gi, '')
@@ -7295,7 +7295,7 @@ function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', 
         ...(visibleDraft.match(/\b(?:very|ever\s+so|almost|barely|faintly|slightly)\s+(?:slowly|quietly|softly|slightly|gently|briefly|lowly|faintly)\b/gi) || []),
         ...(visibleDraft.match(/(?:とても|ごく|ほんの|かすかに|すごく)\s*(?:ゆっくり|小さく|わずかに|静かに|低く|薄く|少し|軽く|短く)/g) || []),
     ];
-    if (crutchMatches.length >= 3) {
+    if (crutchMatches.length >= 2) {
         issues.push({
             code: 'crutch_adverb_overuse',
             message: `Repetitive crutch intensifier adverbs detected (${crutchMatches.length} matches). Keep at most 1 per scene and replace the rest with concrete physical timing or motion.`,
@@ -7316,9 +7316,47 @@ function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', 
         }
     }
 
+    // 4b) Intra-scene verbatim ellipsis-echoed dialogue (e.g., "열한 층."\n\n"……열한 층.")
+    {
+        const quoteSpans = [];
+        const quoteRe = /(?:["“]([^"”\n]{1,60})["”]|[「『]([^」』\n]{1,60})[」』])/g;
+        let qm;
+        while ((qm = quoteRe.exec(visibleDraft)) !== null) {
+            quoteSpans.push({ raw: String(qm[1] || qm[2] || '').trim(), idx: qm.index, end: qm.index + qm[0].length });
+        }
+        const trivialEchoes = new Set([
+            '네', '예', '응', '어', '아니', '아니요', '아니야', '뭐', '왜', '잠깐', '잠깐만', '글쎄',
+            '알았어', '알겠어요', '괜찮아', '괜찮아요', '고마워', '미안',
+            'yes', 'no', 'yeah', 'ok', 'okay', 'what', 'why', 'wait',
+            'はい', 'いいえ', 'うん', 'えっ', 'なに',
+        ]);
+        const normEchoQuote = (s) => s.replace(/^[….\-—·\s]+|[.?!~…\s]+$/g, '').replace(/\s+/g, ' ').trim();
+        const echoHits = [];
+        for (let i = 1; i < quoteSpans.length; i += 1) {
+            const prev = quoteSpans[i - 1];
+            const curr = quoteSpans[i];
+            if (curr.idx - prev.end > 260) continue;
+            if (/[:{}\[\]]/.test(prev.raw) || /[:{}\[\]]/.test(curr.raw)) continue;
+            const a = normEchoQuote(prev.raw);
+            const b = normEchoQuote(curr.raw);
+            if (!a || !b || b.length < 2) continue;
+            if (!/[가-힣A-Za-zぁ-んァ-ヶ一-龥]/.test(b)) continue;
+            if (trivialEchoes.has(b.toLowerCase())) continue;
+            if (a === b && /^[….\-—]/.test(curr.raw)) {
+                echoHits.push(`"${prev.raw}" -> "${curr.raw}"`);
+            }
+        }
+        if (echoHits.length > 0) {
+            issues.push({
+                code: 'dialogue_echo_loop',
+                message: `Echo dialogue detected (${echoHits.slice(0, 3).join('; ')}). Replace parroted repeat lines with a direct character reaction, deflection, action, or counter-move.`,
+            });
+        }
+    }
+
     // 5) Footer order check (status line placed before <statusdata>)
     const hudIdx = rawDraft.search(/<statusdata>/i);
-    const cardStatusIdx = rawDraft.search(/^\s*\[[☀️🌤️⛅🌥️🌦️🌧️⛈️🌩️❄️🌫️🌙✨][^\n]*\]/m);
+    const cardStatusIdx = rawDraft.search(/^\s*(?:\[(?:[☀️🌤️⛅🌥️🌦️🌧️⛈️🌩️❄️🌫️🌙✨]|\s*\d{2}\/\d{2}\b)[^\n]*\]|◈CG\b|<hy-status\b)/m);
     if (hudIdx >= 0 && cardStatusIdx >= 0 && cardStatusIdx < hudIdx) {
         issues.push({
             code: 'footer_order_violation',
@@ -7410,6 +7448,7 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
     const safeChar = charName || 'Character';
     const TIER1_RE = /<ARAYA_MEMORY>|<LIBRA_MEMORY>|\[ACTIVE SCENE\]|\[STORY ARCS\]|\[AXIS SUMMARY\]|\[Memory\]|\[CHARACTER LORE\b|\[Character Description\]|\[Character:|\[USER PERSONA\b|\[User Persona:|\[Author's Note\]|\[OOC DIRECTOR NOTES\b/i;
     const TIER2_RE = /\[(?:Static World|World\s*\/\s*Module) Lorebook\]/i;
+    const TIER3_AIDE_RE = /\[LEAVE ENGINE\b|\[LEAVE WRITING MODE\b|\[LEAVE CORE AIDE\b|\[LEAVE STATE HUD\b|\[SUB-AIDE:|\[LEAVE AIDE\b|\[LEAVE MATURE GUIDANCE\b|\[LEAVE BIANCA LOVE FRAME\b/i;
     const candidates = [];
     for (let i = 0; i < baseMsgs.length; i += 1) {
         const m = baseMsgs[i];
@@ -7421,12 +7460,27 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
             .replace(/(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*```)?/gi, '')
             .trim();
         if (!cleanSysTxt) continue;
-        if (/\[LEAVE FINAL EXECUTION CHECK\b|<statusdata>|HAYAKU SIDE-WRITE FINAL REMINDER|HAYAKU_STATE_PACKET_START/i.test(cleanSysTxt)) {
+        if (/\[LEAVE FINAL EXECUTION CHECK\b|\[FINAL OUTPUT LOCK\b|\[HARD STOP CHECK\]|\[LEAVE OOC COMMITMENT LOCK\b|HAYAKU SIDE-WRITE FINAL REMINDER|HAYAKU_STATE_PACKET_START/i.test(cleanSysTxt)) {
             continue;
         }
-        const tier = TIER1_RE.test(cleanSysTxt) ? 1 : (TIER2_RE.test(cleanSysTxt) ? 2 : 3);
-        const maxChars = tier <= 2 ? 24000 : 6000;
-        candidates.push({ idx: i, text: cleanSysTxt, tier, maxChars });
+        const pass1SysTxt = cleanSysTxt
+            .replace(/^[ \t]*-\s*(?:STATE HUD CARD|STATE TRACKER TAG|FOOTER ORDER OVERRIDE|(?:STRUCTURED|ARAYA|EXTERNAL)\s+MEMORY PACKET CONTRACT|\[?`?ARAYA_PACKET_GUIDE`?\]?)[^\n]*(?:\n|$)/gim, '')
+            .replace(/^[ \t]*\*[ \t]*\*\*(?:Leave HUD & Character-Card Status Exception|Post-Prose Output Contract Preservation)\*\*[^\n]*(?:\n|$)/gim, '')
+            .trim();
+        if (!pass1SysTxt) continue;
+        let tier = 4;
+        let maxChars = /BIANCA WORKSPACE PERSONA|BIANCA WRITING DISCIPLINE/i.test(pass1SysTxt) ? 24000 : 6000;
+        if (TIER1_RE.test(pass1SysTxt)) {
+            tier = 1;
+            maxChars = 24000;
+        } else if (TIER2_RE.test(pass1SysTxt)) {
+            tier = 2;
+            maxChars = 24000;
+        } else if (TIER3_AIDE_RE.test(pass1SysTxt)) {
+            tier = 3;
+            maxChars = 12000;
+        }
+        candidates.push({ idx: i, text: pass1SysTxt, tier, maxChars });
     }
     const TOTAL_BUDGET = 60000;
     const prioritized = candidates.slice().sort((a, b) => (a.tier - b.tier) || (a.idx - b.idx));
@@ -7436,7 +7490,7 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
         const sepLen = selected.length ? 2 : 0;
         const remaining = TOTAL_BUDGET - usedChars - sepLen;
         if (remaining <= 0) break;
-        if (item.tier === 3 && remaining < 64) continue;
+        if (item.tier >= 3 && remaining < 64) continue;
         const chunk = item.text.slice(0, Math.min(item.maxChars, remaining)).trim();
         if (!chunk) continue;
         selected.push({ idx: item.idx, text: chunk });
@@ -7451,7 +7505,7 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
         const hm = histArr[i];
         if (!hm || hm.role === 'user') continue;
         const raw = String(hm.raw || hm.text || '');
-        const match = raw.match(/<statusdata>([\s\S]*?)<\/statusdata>/i);
+        const match = raw.match(/<statusdata\b[^>]*>([\s\S]*?)(?:<\/statusdata>|$)/i);
         if (match && match[1]) {
             latestStatusData = match[1].replace(/<\/?statusdata>/gi, '').trim().slice(0, 1500);
             if (latestStatusData) break;
@@ -7509,7 +7563,7 @@ function appendTwoPassPolishDirective(finalMsgs, { draftText = '', terminalTail 
         : 'NONE — Candidate passed all structural checks. Elevate prose cadence, sensory specificity, and strict closing footer order.';
     const directive = [
         '[TWO-PASS EDITORIAL POLISH — PASS 2 FINISHING]',
-        'Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., "아주 천천히", "very slowly", "とてもゆっくり" max 1), balancing sentence rhythm, and appending all required closing blocks in exact order (Prose -> <statusdata> -> Card Status Line -> External Memory Packet).',
+        'Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., "아주 천천히", "아주 작게", "아주 조금", "very slowly", "とてもゆっくり" max 1), eliminating parroted echo dialogue, checking idiomatic Korean numeral-counter usage (e.g., `십일 층`/`11층` not `열한 층`, `열한 시` not `십일 시`), balancing sentence rhythm, and appending all required closing blocks in exact order (Prose -> <statusdata> -> Card Status Line -> External Memory Packet).',
         'Protect each speaker\'s living voice (character sheet / Voice Guard cadence, endings like "~", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash).',
         'CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue.',
         terminalTail ? `\n<terminal_scene_tail_anchor>\n${terminalTail.slice(-1200)}\n</terminal_scene_tail_anchor>` : '',
