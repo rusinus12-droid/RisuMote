@@ -1329,29 +1329,30 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     assert.ok(!combinedNoPolishKo.includes('IDIOMATIC KOREAN NUMERALS'), 'Prose polish numeral rule is omitted when prose polish is off');
     assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedNoPolishKo), 'No unresolved preset CBS macros when prose polish is off');
 
-    // World Dynamics ARAYA branch vs default LIBRA branch
+    // World Dynamics default ARAYA branch vs explicit LIBRA branch
     const arayaWorldMsgs = relay.buildDirectPromptMessages({
-        preset: leave,
-        snap: baseSnap,
-        historyMessages: history,
-        userText: 'Enter the classroom.',
-        remoteToggleValues: { toggle_memory_backend: '3', toggle_sub_world_dynamics: '1' },
-    });
-    const arayaWorldBlock = arayaWorldMsgs.find((m) => m.content.includes('[SUB-AIDE: World Dynamics'));
-    assert.ok(arayaWorldBlock, 'World Dynamics block should be present');
-    assert.ok(arayaWorldBlock.content.includes('ARAYA Standalone Long-Term Memory'), 'World Dynamics must cite ARAYA when memory_backend=3');
-    assert.ok(!arayaWorldBlock.content.includes('LIBRA canonical recall'), 'World Dynamics must not cite LIBRA when memory_backend=3');
-    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(arayaWorldMsgs.map((m) => m.content).join('\n')), 'No unresolved CBS macros in ARAYA World Dynamics build');
-
-    const defaultWorldMsgs = relay.buildDirectPromptMessages({
         preset: leave,
         snap: baseSnap,
         historyMessages: history,
         userText: 'Enter the classroom.',
         remoteToggleValues: { toggle_sub_world_dynamics: '1' },
     });
-    const defaultWorldBlock = defaultWorldMsgs.find((m) => m.content.includes('[SUB-AIDE: World Dynamics'));
-    assert.ok(defaultWorldBlock && defaultWorldBlock.content.includes('LIBRA canonical recall'), 'Default World Dynamics should cite LIBRA canonical recall');
+    const arayaWorldBlock = arayaWorldMsgs.find((m) => m.content.includes('[SUB-AIDE: World Dynamics'));
+    assert.ok(arayaWorldBlock, 'World Dynamics block should be present');
+    assert.ok(arayaWorldBlock.content.includes('ARAYA Standalone Long-Term Memory'), 'Default World Dynamics must cite ARAYA when memory_backend defaults to 3');
+    assert.ok(!arayaWorldBlock.content.includes('LIBRA canonical recall'), 'Default World Dynamics must not cite LIBRA when memory_backend defaults to 3');
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(arayaWorldMsgs.map((m) => m.content).join('\n')), 'No unresolved CBS macros in ARAYA World Dynamics build');
+
+    const libWorldMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_memory_backend: '0', toggle_sub_world_dynamics: '1' },
+    });
+    const libWorldBlock = libWorldMsgs.find((m) => m.content.includes('[SUB-AIDE: World Dynamics'));
+    assert.ok(libWorldBlock && libWorldBlock.content.includes('LIBRA canonical recall'), 'Explicit memory_backend=0 World Dynamics should cite LIBRA canonical recall');
+    assert.ok(!libWorldBlock.content.includes('ARAYA Standalone Long-Term Memory'), 'Explicit memory_backend=0 World Dynamics must not cite ARAYA');
 
     // Procedural drafting pipeline toggles (0: single-pass, 1: lightweight 4-step, 2: full 4-stage)
     const pm0Msgs = relay.buildDirectPromptMessages({
@@ -1975,7 +1976,7 @@ test('Cheongwon High School regression: large lorebooks (>6k), character sheet s
         assert.ok(fullText.includes('Character Sheet: 강다인'), 'Character lorebook must activate from prior turns');
         assert.ok(fullText.includes('Location Detail: 신관 음악실'), 'Location lorebook must activate');
         assert.ok(fullText.includes('CARD_STATUS_LOCK_REMINDER'), 'replaceGlobalNote must populate globalNote slot');
-        assert.ok(!fullText.includes('MEMORY_SUMMARY_DAIN'), 'Leave default toggle_memory_backend=0 suppresses memory via innerFormat');
+        assert.ok(!fullText.includes('MEMORY_SUMMARY_DAIN'), 'Leave default toggle_memory_backend=3 (ARAYA) suppresses native memory via innerFormat');
 
         const builtWithMem = relay.buildDirectPromptMessages({
             preset: leave,
@@ -4975,21 +4976,35 @@ test('ARAYA relay integration: packet stripping, footer dedup, two-pass, cache g
     assert.equal(arayaEpReq.eligible, false);
     assert.equal(arayaEpReq.excludedReason, 'araya');
 
-    // 5) Leave preset memory_backend=3 places [ARAYA.memory] after cachePoint & switches guides/OOC
+    // 5) Leave preset defaults to memory_backend=3 (ARAYA), placing [ARAYA.memory] after cachePoint & switching guides/OOC
     const leavePreset = relay.loadBundledLeavePreset();
+    assert.ok(/\btoggle_memory_backend=3\b/.test(leavePreset.defaultVariables || ''), 'Leave default toggle_memory_backend must be 3 (ARAYA)');
     const baseSnap = {
         charName: 'Arin',
         charContext: { name: 'Arin', personaName: '유저', desc: 'Library setting.' },
     };
-    const defaultMsgs = relay.buildDirectPromptMessages({
+    const implicitDefaultMsgs = relay.buildDirectPromptMessages({
+        preset: leavePreset,
+        snap: baseSnap,
+        historyMessages: [{ role: 'user', raw: '과거 대화' }, { role: 'assistant', raw: '과거 응답' }],
+        userText: '현재 입력',
+        remoteToggleValues: {},
+    });
+    const implicitJoined = implicitDefaultMsgs.map((m) => m.content).join('\n');
+    assert.ok(implicitJoined.includes('ARAYA STANDALONE MEMORY GUIDE'), 'implicit default emits ARAYA guide');
+    assert.ok(implicitJoined.includes('ARAYA MEMORY PACKET CONTRACT'), 'implicit default emits ARAYA packet contract');
+    assert.ok(implicitDefaultMsgs.some((m) => m.content.includes('[ARAYA.memory]')), 'implicit default emits [ARAYA.memory]');
+    assert.ok(!implicitJoined.includes('LIBRA · HAYAKU · FLASHBACK GUIDE'), 'implicit default omits LIB guide');
+
+    const libMsgs = relay.buildDirectPromptMessages({
         preset: leavePreset,
         snap: baseSnap,
         historyMessages: [{ role: 'user', raw: '과거 대화' }, { role: 'assistant', raw: '과거 응답' }],
         userText: '현재 입력',
         remoteToggleValues: { toggle_memory_backend: '0' },
     });
-    assert.ok(defaultMsgs.some((m) => m.content.includes('LIBRA · HAYAKU · FLASHBACK GUIDE')), 'backend=0 emits LIB guide');
-    assert.ok(!defaultMsgs.some((m) => m.content.includes('[ARAYA.memory]')), 'backend=0 suppresses [ARAYA.memory]');
+    assert.ok(libMsgs.some((m) => m.content.includes('LIBRA · HAYAKU · FLASHBACK GUIDE')), 'backend=0 emits LIB guide');
+    assert.ok(!libMsgs.some((m) => m.content.includes('[ARAYA.memory]')), 'backend=0 suppresses [ARAYA.memory]');
 
     const arayaMsgs = relay.buildDirectPromptMessages({
         preset: leavePreset,
