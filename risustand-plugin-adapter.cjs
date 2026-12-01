@@ -245,7 +245,7 @@ function parseAttributesFromHtml(html) {
     return { tagName, attrs };
 }
 
-function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null } = {}) {
+function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null, withChatScreen = true } = {}) {
     const VOID_HTML_TAGS = new Set([
         'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
         'link', 'meta', 'param', 'source', 'track', 'wbr',
@@ -2604,7 +2604,9 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
     const chatScreen = new MockElement('div');
     chatScreen.className = 'default-chat-screen rs-chat-surface';
     chatScreen._rect = { top: 0, left: 0, right: 1024, bottom: 900, width: 1024, height: 900 };
-    body.appendChild(chatScreen);
+    // A plugin's own iframe document (RisuAI API v3 `document`) has no chat screen;
+    // only the RisuAI root document (getRootDocument) hosts `.default-chat-screen`.
+    if (withChatScreen) body.appendChild(chatScreen);
 
     documentElement.appendChild(head);
     documentElement.appendChild(body);
@@ -2858,6 +2860,73 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             activePressEl = null;
             if (isolateRect && savedRect) rawTarget._rect = savedRect;
         }
+    }
+
+    /**
+     * Replays a finished pointer drag on `targetEl`: pointerdown/mousedown at the start,
+     * a few pointermove/mousemove steps, then pointerup/mouseup at the end (no click).
+     * Moves are dispatched on the target and bubble to the document, which is where drag
+     * implementations usually listen while a drag is in progress.
+     */
+    async function dispatchPointerDrag(targetEl, { startX = 0, startY = 0, endX = 0, endY = 0, steps = 4 } = {}) {
+        const rawTarget = unwrapEl(targetEl);
+        if (!rawTarget || rawTarget.nodeType !== 1) return false;
+        const sx = Number(startX) || 0;
+        const sy = Number(startY) || 0;
+        const ex = Number(endX) || 0;
+        const ey = Number(endY) || 0;
+        const fields = (x, y, buttons) => ({
+            clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y,
+            button: 0, buttons, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+        });
+        activePressEl = rawTarget;
+        hoverEl = rawTarget;
+        try {
+            await dispatchPathEvent(rawTarget, 'pointerdown', fields(sx, sy, 1), { bubbles: true });
+            await dispatchPathEvent(rawTarget, 'mousedown', fields(sx, sy, 1), { bubbles: true });
+            const n = Math.max(1, Math.min(12, Math.floor(Number(steps) || 4)));
+            for (let i = 1; i <= n; i += 1) {
+                const x = Math.round(sx + ((ex - sx) * i) / n);
+                const y = Math.round(sy + ((ey - sy) * i) / n);
+                await dispatchPathEvent(rawTarget, 'pointermove', fields(x, y, 1), { bubbles: true });
+                await dispatchPathEvent(rawTarget, 'mousemove', fields(x, y, 1), { bubbles: true });
+            }
+            await dispatchPathEvent(rawTarget, 'pointerup', fields(ex, ey, 0), { bubbles: true });
+            await dispatchPathEvent(rawTarget, 'mouseup', fields(ex, ey, 0), { bubbles: true });
+            await new Promise((r) => setTimeout(r, 0));
+            return true;
+        } finally {
+            activePressEl = null;
+        }
+    }
+
+    // The remote client's viewport, so plugins that clamp floating widgets to the visible
+    // area (body.getBoundingClientRect()) do so against the phone/browser actually used.
+    function setViewportSize(width, height) {
+        const w = Math.round(Number(width));
+        const h = Math.round(Number(height));
+        if (!(w >= 200 && w <= 8192 && h >= 200 && h <= 8192)) return;
+        const rect = { top: 0, left: 0, right: w, bottom: h, width: w, height: h };
+        documentElement._rect = { ...rect };
+        body._rect = { ...rect };
+    }
+
+    async function dispatchKeyboard(targetEl, type = 'keydown', init = {}) {
+        const rawTarget = unwrapEl(targetEl) || focusedEl || body;
+        const evType = type === 'keyup' ? 'keyup' : 'keydown';
+        const fields = {
+            key: String((init && init.key) || ''),
+            code: String((init && init.code) || ''),
+            altKey: Boolean(init && init.altKey),
+            ctrlKey: Boolean(init && init.ctrlKey),
+            metaKey: Boolean(init && init.metaKey),
+            shiftKey: Boolean(init && init.shiftKey),
+            repeat: Boolean(init && init.repeat),
+            isComposing: false,
+        };
+        const pair = await dispatchPathEvent(rawTarget, evType, fields, { bubbles: true });
+        await new Promise((r) => setTimeout(r, 0));
+        return { defaultPrevented: Boolean(pair && pair.state && pair.state.defaultPrevented) };
     }
 
     async function dispatchElementInput(targetEl, { value, checked, eventType = 'input', fireClick = false } = {}) {
@@ -3639,6 +3708,9 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         chatScreen,
         dispatchSurfaceClick,
         dispatchElementInput,
+        dispatchKeyboard,
+        dispatchPointerDrag,
+        setViewportSize,
         findRootInteractiveElement,
         findChatSurfaceInteractiveElement,
         mountSurfaceActionElement,
@@ -4380,9 +4452,80 @@ function buildLiveGuiViewerSrcdoc({ plugin, theme = 'dark' }) {
     rootEl.style.cssText = String(attrs.bodyStyle || '');
   }
 
+  // Images served by the relay (/api/asset/..., /api/plugins/vm-blob/...) are fetched by the
+  // authenticated parent page and handed over as bytes: this opaque, sandboxed frame has no
+  // credentials, and browsers may refuse its network loads to local/private hosts outright.
+  const ASSET_PREFIXES = ['/api/asset/', '/api/plugins/vm-blob/'];
+  const assetBlobs = new Map();
+  const assetPending = new Map();
+  const assetFailed = new Set();
+  let assetSeq = 0;
+
+  function isRelayAsset(u) {
+    const s = String(u || '');
+    for (let i = 0; i < ASSET_PREFIXES.length; i += 1) {
+      if (s.indexOf(ASSET_PREFIXES[i]) === 0) return true;
+    }
+    return false;
+  }
+
+  function prepareAssetHtml(html) {
+    let out = html;
+    assetBlobs.forEach((blobUrl, u) => {
+      out = out.split('"' + u + '"').join('"' + blobUrl + '"');
+      const amp = u.split('&').join('&amp;');
+      if (amp !== u) out = out.split('"' + amp + '"').join('"' + blobUrl + '"');
+    });
+    for (let i = 0; i < ASSET_PREFIXES.length; i += 1) {
+      out = out.split(' src="' + ASSET_PREFIXES[i]).join(' data-rs-asset-src="' + ASSET_PREFIXES[i]);
+    }
+    return out;
+  }
+
+  function requestAsset(u) {
+    if (assetBlobs.has(u)) return Promise.resolve(assetBlobs.get(u));
+    if (assetFailed.has(u)) return Promise.resolve('');
+    if (assetPending.has(u)) return assetPending.get(u).promise;
+    let resolveFn = null;
+    const promise = new Promise((r) => { resolveFn = r; });
+    assetSeq += 1;
+    assetPending.set(u, { promise, resolve: resolveFn });
+    window.parent.postMessage({ __rsLiveGuiAsset: 1, pluginName: meta.name, reqId: 'a' + assetSeq, url: u }, '*');
+    return promise;
+  }
+
+  function hydrateAssets() {
+    const els = rootEl.querySelectorAll('[data-rs-asset-src]');
+    for (let i = 0; i < els.length; i += 1) {
+      const el = els[i];
+      const u = (el.getAttribute('data-rs-asset-src') || '').split('&amp;').join('&');
+      if (!isRelayAsset(u)) continue;
+      requestAsset(u).then((blobUrl) => {
+        if (!blobUrl || !el.isConnected) return;
+        el.setAttribute('src', blobUrl);
+        el.removeAttribute('data-rs-asset-src');
+      });
+    }
+  }
+
   window.addEventListener('message', (ev) => {
     const d = ev && ev.data;
     if (!d || typeof d !== 'object') return;
+    if (d.__rsLiveGuiAssetRes === 1 && d.url) {
+      const pending = assetPending.get(d.url);
+      if (!pending) return;
+      assetPending.delete(d.url);
+      let blobUrl = '';
+      if (d.ok && d.buffer) {
+        try {
+          blobUrl = URL.createObjectURL(new Blob([d.buffer], { type: d.type || 'application/octet-stream' }));
+          assetBlobs.set(d.url, blobUrl);
+        } catch (_) {}
+      }
+      if (!blobUrl) assetFailed.add(d.url);
+      pending.resolve(blobUrl);
+      return;
+    }
     if (d.__rsLiveGuiRender === 1) {
       if (d.unchanged === true && !d.emptyMessage) return;
       const snap = captureViewSnapshot();
@@ -4400,7 +4543,8 @@ function buildLiveGuiViewerSrcdoc({ plugin, theme = 'dark' }) {
       }
       const html = String(d.html || '');
       if (html.trim()) {
-        rootEl.innerHTML = html;
+        rootEl.innerHTML = prepareAssetHtml(html);
+        hydrateAssets();
       } else {
         rootEl.innerHTML = '<div id="__rs_live_boot">' + (d.emptyMessage ? String(d.emptyMessage) : '표시할 라이브 GUI DOM이 없습니다.') + '</div>';
       }
@@ -4490,6 +4634,33 @@ function buildLiveGuiViewerSrcdoc({ plugin, theme = 'dark' }) {
       payload.fireClick = true;
     }
     window.parent.postMessage({ ...payload }, '*');
+  });
+
+  // Navigation/dismiss keys go to the backend VM so plugin shortcuts (Escape to close,
+  // arrow keys to page through images, Enter to confirm) behave like in RisuAI.
+  const FORWARD_KEYS = ['Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'PageUp', 'PageDown', 'Home', 'End', 'Delete'];
+  document.addEventListener('keydown', (e) => {
+    const k = String(e.key || '');
+    if (FORWARD_KEYS.indexOf(k) < 0 || e.isComposing) return;
+    const t = e.target;
+    const tag = t && t.tagName ? String(t.tagName).toUpperCase() : '';
+    const editing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(t && t.isContentEditable);
+    if (editing && k !== 'Escape' && k !== 'Enter') return;
+    const host = t && t.closest ? t.closest('[data-rs-vm-nid]') : null;
+    const nid = host ? Number(host.getAttribute('data-rs-vm-nid') || 0) : 0;
+    if (!editing && k.indexOf('Arrow') === 0) e.preventDefault();
+    window.parent.postMessage({
+      __rsLiveGuiEvent: 1,
+      pluginName: meta.name,
+      eventType: 'keydown',
+      nodeId: nid,
+      key: k,
+      code: String(e.code || ''),
+      altKey: Boolean(e.altKey),
+      ctrlKey: Boolean(e.ctrlKey),
+      metaKey: Boolean(e.metaKey),
+      shiftKey: Boolean(e.shiftKey),
+    }, '*');
   });
 
   window.parent.postMessage({ __rsLiveGuiReady: 1, pluginName: meta.name }, '*');
@@ -5377,7 +5548,8 @@ function createPluginAdapter({
     const lastErrors = new Map(); // name -> string
     const pluginChannels = new Map(); // `${pluginName}\0${channel}` -> Set<Function>
     const providers = new Map(); // providerName -> { pluginName, fn, options }
-    const pluginDoms = new Map(); // pluginName -> mockDom
+    const pluginDoms = new Map(); // pluginName -> root mockDom (RisuAI main document: getRootDocument, chat screen, root widgets)
+    const pluginFrameDoms = new Map(); // pluginName -> frame mockDom (the plugin's own iframe `document`, shown by showContainer)
     const chatPanels = new Map(); // `${pluginName}::${panelId}` -> { id, pluginName, displayName, className, html }
     const guiIpcOutbox = []; // [{ seq, targetPlugin, channel, message, sender, at }]
     let guiIpcSeq = 0;
@@ -5386,6 +5558,137 @@ function createPluginAdapter({
     let runtimeTurnRunSeq = 0;
     let activeHookFrame = null; // { stage, step, total, pluginName, explicit, handle, logs, fetchCount, llmCount }
     let activeActionTracker = null; // { dbMutated, surfaceMutated, openedContainerPlugin }
+
+    // Object URLs created inside plugin VMs (`URL.createObjectURL(blob)` → `blob:nodedata:…`)
+    // only exist in this Node process. When plugin DOM is shipped to the phone (live GUI,
+    // chat surface projections, root widgets) those URLs are rewritten to capability URLs
+    // served by the relay (`/api/plugins/vm-blob/<id>`), so plugin-rendered images load.
+    const VM_OBJECT_URL_MAX = 256;
+    const vmObjectUrls = new Map(); // nodeBlobUrl -> { id, pluginName, blob }
+    const vmObjectUrlIds = new Map(); // id -> nodeBlobUrl
+    const VM_MOCK_ORIGIN = 'https://risuai.local';
+
+    function makeSandboxUrlClass(pluginName) {
+        class SandboxURL extends URL {
+            static createObjectURL(obj) {
+                const url = URL.createObjectURL(obj);
+                const id = crypto.randomBytes(16).toString('hex');
+                vmObjectUrls.set(url, { id, pluginName, blob: obj });
+                vmObjectUrlIds.set(id, url);
+                while (vmObjectUrls.size > VM_OBJECT_URL_MAX) {
+                    const [oldUrl, oldRec] = vmObjectUrls.entries().next().value;
+                    vmObjectUrls.delete(oldUrl);
+                    vmObjectUrlIds.delete(oldRec.id);
+                    try { URL.revokeObjectURL(oldUrl); } catch (_) {}
+                }
+                return url;
+            }
+
+            static revokeObjectURL(url) {
+                const key = String(url || '');
+                const rec = vmObjectUrls.get(key);
+                if (rec) {
+                    vmObjectUrls.delete(key);
+                    vmObjectUrlIds.delete(rec.id);
+                }
+                try { URL.revokeObjectURL(key); } catch (_) {}
+            }
+        }
+        return SandboxURL;
+    }
+
+    function revokePluginObjectUrls(pluginName) {
+        for (const [url, rec] of [...vmObjectUrls.entries()]) {
+            if (rec.pluginName !== pluginName) continue;
+            vmObjectUrls.delete(url);
+            vmObjectUrlIds.delete(rec.id);
+            try { URL.revokeObjectURL(url); } catch (_) {}
+        }
+    }
+
+    /**
+     * Awaits a dispatched UI event, but returns as soon as a plugin opens its container
+     * (showContainer) during it, so the client can show the container without waiting for
+     * the rest of the plugin's handler (scans, history loads) — that keeps running and
+     * reaches the viewer through polling.
+     */
+    function untilContainerOpened(dispatchPromise, tracker) {
+        const p = Promise.resolve(dispatchPromise);
+        if (!tracker) return p;
+        let timer = null;
+        const opened = new Promise((resolve) => {
+            timer = setInterval(() => {
+                if (tracker.openedContainerPlugin) resolve('opened');
+            }, 20);
+        });
+        p.catch((err) => {
+            console.warn('[PluginDom] dispatch after container open failed:', err && err.message ? err.message : String(err));
+        });
+        return Promise.race([p, opened]).finally(() => { if (timer) clearInterval(timer); });
+    }
+
+    async function readVmObjectUrl(id) {
+        const url = vmObjectUrlIds.get(String(id || ''));
+        const rec = url ? vmObjectUrls.get(url) : null;
+        if (!rec || !rec.blob || typeof rec.blob.arrayBuffer !== 'function') return null;
+        const buf = Buffer.from(await rec.blob.arrayBuffer());
+        let mime = String(rec.blob.type || '').trim().toLowerCase();
+        if (!mime || mime === 'application/octet-stream') mime = detectImageMimeFromBuf(buf);
+        return { mime, buffer: buf };
+    }
+
+    /**
+     * Makes plugin-produced HTML/CSS loadable by the remote client:
+     * - `blob:nodedata:<uuid>` object URLs → `/api/plugins/vm-blob/<id>`
+     * - URLs that a plugin absolutized against the VM's mock origin (`https://risuai.local/...`,
+     *   e.g. Asset Maid resolving `/api/asset/...` via `new URL(src, location.href)`) → relative.
+     */
+    function externalizeVmText(text) {
+        let out = String(text ?? '');
+        if (!out) return out;
+        if (out.includes('blob:nodedata:')) {
+            out = out.replace(/blob:nodedata:[0-9a-f-]{36}/gi, (m) => {
+                const rec = vmObjectUrls.get(m);
+                return rec ? `/api/plugins/vm-blob/${rec.id}` : m;
+            });
+        }
+        if (out.includes(VM_MOCK_ORIGIN)) {
+            out = out.split(`${VM_MOCK_ORIGIN}/`).join('/');
+        }
+        return out;
+    }
+
+    // Messages last synced into the root chat screen by syncAndProjectChatSurface.
+    let lastSurfaceSync = null; // { charIndex, chatIndex, messages }
+
+    /**
+     * Surface plugins read the chat DOM the way RisuAI renders it, where image tokens are
+     * already loadable URLs. RisuStand snapshots carry `[[RSASSET:id]]` placeholders instead,
+     * so swap in the snapshot's externalized URL (`/api/asset/...`, http(s)). Asset Maid, for
+     * example, only treats such sources as "host renderable" when building its chat image
+     * controls and history swaps.
+     */
+    function resolveSurfaceAssetPlaceholders(m, assetMap) {
+        if (!m || typeof m !== 'object' || !assetMap || typeof assetMap !== 'object') return m;
+        const resolve = (src) => (String(src).includes('[[RSASSET:')
+            ? String(src).replace(/\[\[RSASSET:([^\]]+)\]\]/g, (full, key) => {
+                const url = assetMap[key];
+                return (typeof url === 'string' && /^(?:\/api\/asset\/|https?:\/\/)/i.test(url)) ? url : full;
+            })
+            : src);
+        if (typeof m.html === 'string' && m.html.includes('[[RSASSET:')) return { ...m, html: resolve(m.html) };
+        if (!m.html && typeof m.raw === 'string' && m.raw.includes('[[RSASSET:')) return { ...m, raw: resolve(m.raw) };
+        return m;
+    }
+
+    function externalizeVmTextMap(obj) {
+        if (!obj || typeof obj !== 'object') return obj;
+        const out = Array.isArray(obj) ? [] : Object.create(null);
+        for (const [k, v] of Object.entries(obj)) {
+            out[k] = typeof v === 'string' ? externalizeVmText(v) : v;
+        }
+        return out;
+    }
 
     function ensureRuntimeLedger(pluginName) {
         const key = String(pluginName || '');
@@ -7248,7 +7551,10 @@ function createPluginAdapter({
             ['getPluginRoot', wrapVmAsync(async () => asyncDoc.body, { internalize: false })],
             ['createMutationObserver', wrapVmAsync(async (cb) => sharedMockDom.createMutationObserver(cb), { internalize: false })],
             ['showContainer', wrapVmAsync(async () => {
-                if (record && record.liveGui) record.liveGui.open = true;
+                if (record && record.liveGui) {
+                    record.liveGui.open = true;
+                    record.liveGui.openSeq = (Number(record.liveGui.openSeq) || 0) + 1;
+                }
                 if (activeActionTracker && !activeActionTracker.openedContainerPlugin) {
                     activeActionTracker.openedContainerPlugin = pluginName;
                 }
@@ -7325,6 +7631,8 @@ function createPluginAdapter({
         if (!inst) return;
         activeHosts.delete(name);
         pluginDoms.delete(name);
+        pluginFrameDoms.delete(name);
+        revokePluginObjectUrls(name);
         for (const k of [...chatPanels.keys()]) {
             if (k.startsWith(`${name}::`)) chatPanels.delete(k);
         }
@@ -7380,6 +7688,11 @@ function createPluginAdapter({
             }
         }
         class Text extends Node {
+            // `new Text('x')` must yield a real (mock) text node, like in browsers.
+            constructor(data = '') {
+                super();
+                if (sharedMockDom && sharedMockDom.syncDoc) return sharedMockDom.syncDoc.createTextNode(String(data ?? ''));
+            }
             static [Symbol.hasInstance](x) {
                 return Boolean(x && typeof x === 'object' && (x.nodeType === 3 || Object.prototype.isPrototypeOf.call(Text.prototype, x)));
             }
@@ -7390,6 +7703,12 @@ function createPluginAdapter({
             }
         }
         class DocumentFragment extends Node {
+            // Radix UI (Select/Popover) builds portals into `new DocumentFragment()`;
+            // React's createPortal rejects anything without nodeType 11.
+            constructor() {
+                super();
+                if (MockEl) return new MockEl('#document-fragment');
+            }
             static [Symbol.hasInstance](x) {
                 return Boolean(x && typeof x === 'object' && (x.nodeType === 11 || Object.prototype.isPrototypeOf.call(DocumentFragment.prototype, x)));
             }
@@ -7526,6 +7845,44 @@ function createPluginAdapter({
             supports: () => true,
         };
         const noopObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
+        // The headless VM has no real viewport. Lazy UIs (thumbnails, infinite lists, image
+        // galleries) wait for IntersectionObserver before rendering content, so report every
+        // observed element as fully visible once, asynchronously, like an on-screen element.
+        class IntersectionObserver {
+            constructor(cb, opts = {}) {
+                this._cb = typeof cb === 'function' ? cb : () => {};
+                this._targets = new Set();
+                this._disconnected = false;
+                this.root = (opts && opts.root) || null;
+                this.rootMargin = String((opts && opts.rootMargin) || '0px');
+                this.thresholds = [].concat((opts && opts.threshold !== undefined) ? opts.threshold : 0);
+            }
+            observe(target) {
+                if (!target || this._targets.has(target)) return;
+                this._targets.add(target);
+                const timer = setTimeout(() => {
+                    if (this._disconnected || !this._targets.has(target)) return;
+                    let rect = { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 };
+                    try { if (typeof target.getBoundingClientRect === 'function') rect = target.getBoundingClientRect(); } catch (_) {}
+                    const entry = {
+                        target,
+                        isIntersecting: true,
+                        intersectionRatio: 1,
+                        boundingClientRect: rect,
+                        intersectionRect: rect,
+                        rootBounds: { top: 0, left: 0, right: 1280, bottom: 800, width: 1280, height: 800, x: 0, y: 0 },
+                        time: Date.now(),
+                    };
+                    try { this._cb([entry], this); } catch (err) {
+                        console.error('[PluginDom] IntersectionObserver callback error:', err && err.message ? err.message : String(err));
+                    }
+                }, 0);
+                if (timer && typeof timer.unref === 'function') timer.unref();
+            }
+            unobserve(target) { this._targets.delete(target); }
+            disconnect() { this._disconnected = true; this._targets.clear(); }
+            takeRecords() { return []; }
+        }
         class Storage {
             static [Symbol.hasInstance](x) {
                 return Boolean(x && typeof x === 'object' && typeof x.getItem === 'function' && typeof x.setItem === 'function');
@@ -7568,24 +7925,7 @@ function createPluginAdapter({
             if (src !== undefined) el.setAttribute('src', String(src));
             return el;
         };
-        return {
-            EventTarget,
-            Node,
-            Element,
-            HTMLElement,
-            SVGElement,
-            Text,
-            Document,
-            DocumentFragment,
-            Storage,
-            NodeList,
-            HTMLCollection,
-            NamedNodeMap,
-            DOMTokenList,
-            CSSStyleDeclaration,
-            Option,
-            Image,
-            Audio,
+        const htmlTagClasses = {
             HTMLInputElement: makeHtmlTagClass('INPUT'),
             HTMLTextAreaElement: makeHtmlTagClass('TEXTAREA'),
             HTMLButtonElement: makeHtmlTagClass('BUTTON'),
@@ -7609,6 +7949,71 @@ function createPluginAdapter({
             HTMLStyleElement: makeHtmlTagClass('STYLE'),
             HTMLScriptElement: makeHtmlTagClass('SCRIPT'),
             HTMLTemplateElement: makeHtmlTagClass('TEMPLATE'),
+        };
+        // Browser DOM libraries reach for native prototype members directly, e.g. Radix UI's
+        // `Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set`
+        // or `HTMLInputElement.prototype 'checked'`, and call them on real nodes. Expose the
+        // mock element's accessors/methods on every DOM interface prototype so those calls
+        // forward to the actual MockElement implementation instead of throwing.
+        if (MockEl) {
+            const forwardDescs = new Map();
+            for (let proto = MockEl.prototype; proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+                for (const key of Object.getOwnPropertyNames(proto)) {
+                    if (key === 'constructor' || forwardDescs.has(key)) continue;
+                    const d = Object.getOwnPropertyDescriptor(proto, key);
+                    if (!d) continue;
+                    if (typeof d.get === 'function' || typeof d.set === 'function') {
+                        forwardDescs.set(key, {
+                            configurable: true,
+                            enumerable: true,
+                            get: typeof d.get === 'function' ? function forwardedGet() { return d.get.call(this); } : undefined,
+                            set: typeof d.set === 'function' ? function forwardedSet(v) { d.set.call(this, v); } : undefined,
+                        });
+                    } else if (typeof d.value === 'function') {
+                        const impl = d.value;
+                        forwardDescs.set(key, {
+                            configurable: true,
+                            enumerable: false,
+                            writable: true,
+                            value: function forwardedMethod(...args) { return impl.apply(this, args); },
+                        });
+                    }
+                }
+            }
+            const targets = [Element.prototype, HTMLElement.prototype, SVGElement.prototype, ...Object.values(htmlTagClasses).map((C) => C.prototype)];
+            for (const target of targets) {
+                for (const [key, desc] of forwardDescs) {
+                    try { Object.defineProperty(target, key, desc); } catch (_) {}
+                }
+            }
+            for (const evMethod of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
+                const noop = EventTarget.prototype[evMethod];
+                EventTarget.prototype[evMethod] = function forwardedEventTargetMethod(...args) {
+                    const own = this && this[evMethod];
+                    if (typeof own === 'function' && own !== EventTarget.prototype[evMethod]) return own.apply(this, args);
+                    return noop.apply(this, args);
+                };
+            }
+        }
+        return {
+            EventTarget,
+            Node,
+            Element,
+            HTMLElement,
+            SVGElement,
+            Text,
+            Document,
+            DocumentFragment,
+            Storage,
+            NodeList,
+            HTMLCollection,
+            NamedNodeMap,
+            DOMTokenList,
+            CSSStyleDeclaration,
+            Option,
+            Image,
+            Audio,
+            ...htmlTagClasses,
             Event,
             CustomEvent,
             UIEvent,
@@ -7622,7 +8027,7 @@ function createPluginAdapter({
             getSelection: () => (sharedMockDom && sharedMockDom.syncDoc ? sharedMockDom.syncDoc.getSelection() : { rangeCount: 0, isCollapsed: true, toString: () => '', removeAllRanges() {}, addRange() {}, getRangeAt: () => null }),
             getComputedStyle: (el) => (el && el.style ? el.style : {}),
             ResizeObserver: noopObserver,
-            IntersectionObserver: noopObserver,
+            IntersectionObserver,
             navigator: {
                 userAgent: 'Mozilla/5.0 RisuStand/1.0',
                 language: 'ko-KR',
@@ -7649,7 +8054,7 @@ function createPluginAdapter({
             seq: 0,
             uiItems: [],
             uiCallbacks: new Map(),
-            liveGui: { open: false, activeEntryId: '', lastStylesRev: '', lastRev: '', preOpenNodes: new Set(), preOpenStates: new Map(), capturingLogs: false, capturedLogs: [] },
+            liveGui: { open: false, openSeq: 0, attached: false, activeEntryId: '', lastStylesRev: '', lastRev: '', preOpenNodes: new Set(), preOpenStates: new Map(), capturingLogs: false, capturedLogs: [] },
             providers: [],
             hooks: { replacers: [], scriptHandlers: [], chatListeners: [] },
         };
@@ -7662,10 +8067,23 @@ function createPluginAdapter({
                 }
             },
         });
+        // RisuAI API v3 runs every plugin inside its own sandboxed iframe: the global
+        // `document` is that iframe's document (shown/hidden by showContainer/hideContainer),
+        // while getRootDocument() hands out the RisuAI main document. Keeping them as two
+        // separate mock DOMs prevents frameworks that own their document (React's
+        // `document.body.replaceChildren(root)`, Radix portals, etc.) from wiping the chat
+        // screen that surface plugins observe in the root document.
+        // Legacy API 2.x plugins run in RisuAI's main window, so for them `document` *is* the
+        // main document and both handles keep pointing at the same mock DOM.
+        const apiNum = Number.parseFloat(String((entry.header && entry.header.apiVersion) || '3.0'));
+        const runsInMainWindow = Number.isFinite(apiNum) && apiNum < 3;
+        const frameMockDom = runsInMainWindow ? sharedMockDom : createHeadlessMockDom({ withChatScreen: false });
         pluginDoms.set(name, sharedMockDom);
+        pluginFrameDoms.set(name, frameMockDom);
         let trackedUnloads = [];
         const timers = new Set();
-        const { syncDoc, asyncDoc } = sharedMockDom;
+        const { syncDoc: rootSyncDoc, asyncDoc } = sharedMockDom;
+        const { syncDoc } = frameMockDom;
         const sandboxCrypto = createSandboxCrypto();
         const triggerSandboxReload = () => {
             if (isRpcConnected()) {
@@ -7745,7 +8163,7 @@ function createPluginAdapter({
             WritableStream,
             TransformStream,
             performance,
-            URL,
+            URL: makeSandboxUrlClass(name),
             URLSearchParams,
             TextEncoder,
             TextDecoder,
@@ -7794,11 +8212,12 @@ function createPluginAdapter({
             matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
             requestAnimationFrame: (fn) => sandbox.setTimeout(fn, 16),
             cancelAnimationFrame: (id) => sandbox.clearTimeout(id),
-            ...buildSandboxDomGlobals(sharedMockDom),
+            ...buildSandboxDomGlobals(frameMockDom),
             location: mockLocation,
         };
         syncDoc.location = mockLocation;
         syncDoc.defaultView = sandbox;
+        rootSyncDoc.location = mockLocation;
         asyncDoc.location = mockLocation;
         asyncDoc.defaultView = { location: mockLocation, reload: triggerSandboxReload };
         const windowListeners = new Map();
@@ -8889,8 +9308,8 @@ function createPluginAdapter({
         return {
             pluginName,
             displayName: getPluginDisplayName(pluginName),
-            styles: collectMockDomStyles(mockDom),
-            html: entries.map((e) => e.html).join('\n'),
+            styles: collectMockDomStyles(mockDom).map((s) => externalizeVmText(s)),
+            html: externalizeVmText(entries.map((e) => e.html).join('\n')),
             modalKey: primary.key,
             modalLabel: primary.label,
             autoPopup: primary.autoPopup !== false,
@@ -8916,13 +9335,22 @@ function createPluginAdapter({
         if (!Number.isNaN(cIdx) && !Number.isNaN(chIdx) && cIdx >= 0 && chIdx >= 0) {
             lastActiveLocation = { charIndex: cIdx, chatIndex: chIdx };
         }
+        // Re-sync the chat rows exactly as the last display projection did (display-Lua HTML,
+        // resolved image URLs, same message ids). Re-syncing from the raw snapshot instead
+        // would rewrite every row and wipe the DOM a surface plugin has just decorated, so
+        // the click would land on a detached stand-in instead of the live control.
         const snap = getFallbackSnapshot();
         const baseChatUuid = String((snap && (snap.chatUuid || snap.chatId)) || `rs-chat-${Math.max(0, cIdx)}-${Math.max(0, chIdx)}`);
-        const syncedMsgs = (snap && Array.isArray(snap.messages))
-            ? snap.messages.map((m) => (m && !m.isFirstMessage && Number(m.index) >= 0 && !m.chatId
-                ? { ...m, chatId: `rs-msg-${baseChatUuid}-${m.index}` }
-                : m))
-            : [];
+        const syncedMsgs = (lastSurfaceSync && lastSurfaceSync.charIndex === cIdx && lastSurfaceSync.chatIndex === chIdx)
+            ? lastSurfaceSync.messages
+            : ((snap && Array.isArray(snap.messages))
+                ? snap.messages.map((m) => resolveSurfaceAssetPlaceholders(
+                    (m && !m.isFirstMessage && Number(m.index) >= 0 && !m.chatId
+                        ? { ...m, chatId: `rs-msg-${baseChatUuid}-${m.index}` }
+                        : m),
+                    snap.assetMap
+                ))
+                : []);
         const resolvedCid = String(chatId || '').trim()
             || ((syncedMsgs.find((m) => m && Number(m.index) === Number(msgIndex)) || {}).chatId || '');
 
@@ -8954,12 +9382,12 @@ function createPluginAdapter({
                         : null;
                     if (liveEl) {
                         matchedLive = true;
-                        await mockDom.dispatchSurfaceClick(liveEl, 24, 24);
+                        await untilContainerOpened(mockDom.dispatchSurfaceClick(liveEl, 24, 24), tracker);
                         dispatchedCount += 1;
                     } else {
                         const el = mockDom.mountSurfaceActionElement(actionHtml, dataset, { msgIndex, chatId: resolvedCid });
                         try {
-                            await mockDom.dispatchSurfaceClick(el, 24, 24);
+                            await untilContainerOpened(mockDom.dispatchSurfaceClick(el, 24, 24), tracker);
                             dispatchedCount += 1;
                         } finally {
                             if (el && el._rsTempWrapper) el._rsTempWrapper.remove();
@@ -8987,8 +9415,8 @@ function createPluginAdapter({
                             return {
                                 pluginName: pName,
                                 displayName: getPluginDisplayName(pName),
-                                styles: collectMockDomStyles(mockDom),
-                                html: afterHtml,
+                                styles: collectMockDomStyles(mockDom).map((s) => externalizeVmText(s)),
+                                html: externalizeVmText(afterHtml),
                             };
                         }
                     }
@@ -9041,8 +9469,12 @@ function createPluginAdapter({
         const baseChatUuid = String(baseSnap.chatUuid || baseSnap.chatId || `rs-chat-${charIdPart}-${Math.max(0, chIdx)}`);
         const msgsWithIds = baseSnap.messages.map((m) => {
             if (!m || m.isFirstMessage || Number(m.index) < 0) return m;
-            return m.chatId ? m : { ...m, chatId: `rs-msg-${baseChatUuid}-${m.index}` };
+            return resolveSurfaceAssetPlaceholders(
+                m.chatId ? m : { ...m, chatId: `rs-msg-${baseChatUuid}-${m.index}` },
+                baseSnap.assetMap
+            );
         });
+        lastSurfaceSync = { charIndex: cIdx, chatIndex: chIdx, messages: msgsWithIds };
         const expectedCharIds = msgsWithIds
             .filter((m) => m && !m.isFirstMessage && Number(m.index) >= 0 && m.role !== 'user' && m.chatId && String(m.raw || m.text || m.html || '').trim())
             .map((m) => String(m.chatId));
@@ -9107,11 +9539,11 @@ function createPluginAdapter({
         }
 
         return {
-            footersByChatId: merged.footersByChatId,
-            footersByIndex: merged.footersByIndex,
-            bodyHtmlByChatId: merged.bodyHtmlByChatId,
+            footersByChatId: externalizeVmTextMap(merged.footersByChatId),
+            footersByIndex: externalizeVmTextMap(merged.footersByIndex),
+            bodyHtmlByChatId: externalizeVmTextMap(merged.bodyHtmlByChatId),
             assetPathsByName,
-            styles: merged.styles || [],
+            styles: (merged.styles || []).map((s) => externalizeVmText(s)),
         };
     }
 
@@ -9139,9 +9571,12 @@ function createPluginAdapter({
         if (!mockDom || !activeHosts.has(pName)) return { ok: false, dispatchedCount: 0, activeOverlay: null };
         const cIdx = Number(charIndex);
         const chIdx = Number(chatIndex);
-        const needTempTurn = !turnCache.active && !Number.isNaN(cIdx) && !Number.isNaN(chIdx) && cIdx >= 0 && chIdx >= 0;
-        if (needTempTurn) {
-            await prepareTurn(cIdx, chIdx, getFallbackSnapshot());
+        // No temp turn here: preparing one re-downloads and deep-copies the whole character
+        // (every chat) from the PC on each click, which made widget clicks take seconds on
+        // large characters. Plugin DB reads during the click use the normal cached RPC path,
+        // exactly like chat surface actions.
+        if (!Number.isNaN(cIdx) && !Number.isNaN(chIdx) && cIdx >= 0 && chIdx >= 0) {
+            lastActiveLocation = { charIndex: cIdx, chatIndex: chIdx };
         }
         const prevTracker = activeActionTracker;
         const tracker = { dbMutated: false, surfaceMutated: false, openedContainerPlugin: '' };
@@ -9156,7 +9591,7 @@ function createPluginAdapter({
                 if ((eventType === 'input' || eventType === 'change') && typeof mockDom.dispatchElementInput === 'function') {
                     await mockDom.dispatchElementInput(liveEl, { value, checked, eventType });
                 } else {
-                    await mockDom.dispatchSurfaceClick(liveEl, Number(x) || 24, Number(y) || 24);
+                    await untilContainerOpened(mockDom.dispatchSurfaceClick(liveEl, Number(x) || 24, Number(y) || 24), tracker);
                 }
                 await new Promise((r) => setTimeout(r, 35));
                 const overlaySnap = getPluginOverlaySnapshot(pName);
@@ -9168,11 +9603,14 @@ function createPluginAdapter({
                     surfaceMutated: tracker.surfaceMutated,
                     overlayChanged: Boolean(overlaySnap && overlaySnap.html !== beforeOverlayHtml),
                     activeOverlay: overlaySnap,
+                    openPluginGui: tracker.openedContainerPlugin
+                        ? { pluginName: tracker.openedContainerPlugin, displayName: getPluginDisplayName(tracker.openedContainerPlugin) }
+                        : null,
                 };
             }
             const el = mockDom.mountSurfaceActionElement(actionHtml, dataset);
             try {
-                await mockDom.dispatchSurfaceClick(el, Number(x) || 24, Number(y) || 24);
+                await untilContainerOpened(mockDom.dispatchSurfaceClick(el, Number(x) || 24, Number(y) || 24), tracker);
                 await new Promise((r) => setTimeout(r, 25));
                 const overlaySnap = getPluginOverlaySnapshot(pName);
                 return {
@@ -9183,13 +9621,61 @@ function createPluginAdapter({
                     surfaceMutated: tracker.surfaceMutated,
                     overlayChanged: Boolean(overlaySnap && overlaySnap.html !== beforeOverlayHtml),
                     activeOverlay: overlaySnap,
+                    openPluginGui: tracker.openedContainerPlugin
+                        ? { pluginName: tracker.openedContainerPlugin, displayName: getPluginDisplayName(tracker.openedContainerPlugin) }
+                        : null,
                 };
             } finally {
                 el.remove();
             }
         } finally {
             activeActionTracker = prevTracker;
-            if (needTempTurn) endTurn();
+        }
+    }
+
+    /**
+     * A floating root widget (e.g. a draggable plugin avatar) was dragged on the client.
+     * Replays the finished gesture on the live element so the plugin's own drag handlers
+     * compute, apply and persist the new position exactly as they would in RisuAI.
+     */
+    async function dispatchRootWidgetDrag({
+        pluginName,
+        selector = '',
+        countNode = '',
+        actionHtml = '',
+        dataset = {},
+        textContent = '',
+        ariaLabel = '',
+        title = '',
+        className = '',
+        siblingIndex = -1,
+        startX = 0,
+        startY = 0,
+        endX = 0,
+        endY = 0,
+        viewportWidth = 0,
+        viewportHeight = 0,
+    } = {}) {
+        const pName = String(pluginName || '');
+        const mockDom = pluginDoms.get(pName);
+        if (!mockDom || !activeHosts.has(pName)) return { ok: false, matchedLive: false };
+        if (typeof mockDom.setViewportSize === 'function' && viewportWidth && viewportHeight) {
+            mockDom.setViewportSize(viewportWidth, viewportHeight);
+        }
+        const matchOpts = { selector, countNode, actionHtml, dataset, textContent, ariaLabel, title, className, siblingIndex };
+        const liveEl = typeof mockDom.findRootInteractiveElement === 'function'
+            ? mockDom.findRootInteractiveElement(matchOpts)
+            : null;
+        if (!liveEl || typeof mockDom.dispatchPointerDrag !== 'function') return { ok: true, matchedLive: false };
+        const prevTracker = activeActionTracker;
+        const tracker = { dbMutated: false, surfaceMutated: false, openedContainerPlugin: '' };
+        activeActionTracker = tracker;
+        try {
+            await mockDom.dispatchPointerDrag(liveEl, { startX, startY, endX, endY, steps: 4 });
+            await new Promise((r) => setTimeout(r, 25));
+            return { ok: true, matchedLive: true, dbMutated: tracker.dbMutated };
+        } finally {
+            activeActionTracker = prevTracker;
         }
     }
 
@@ -9255,7 +9741,9 @@ function createPluginAdapter({
 
             const mockDom = pluginDoms.get(entry.name);
             if (mockDom && (mockDom.body || mockDom.documentElement)) {
-                const liveGui = inst.record && inst.record.liveGui;
+                // Legacy (API 2.x) plugins share one document for their GUI and the root UI:
+                // nodes their open GUI added must not be mirrored as floating root widgets.
+                const sharedLiveGui = pluginFrameDoms.get(entry.name) === mockDom ? (inst.record && inst.record.liveGui) : null;
                 const styles = collectMockDomStyles(mockDom);
                 const blocks = [];
                 let nonIdleBlockCount = 0;
@@ -9274,13 +9762,13 @@ function createPluginAdapter({
                     if (!ch || ch === mockDom.chatScreen || ch.tagName === 'STYLE' || ch.tagName === 'SCRIPT') continue;
                     if (isNodeVisiblyHidden(ch)) continue;
                     if (typeof ch.hasAttribute === 'function' && ch.hasAttribute('data-plugin-chat-panel')) continue;
-                    if (liveGui && liveGui.open) {
+                    if (sharedLiveGui && sharedLiveGui.open) {
                         const isAmWidget = typeof ch.hasAttribute === 'function' && (
                             ch.hasAttribute('data-am-floating-viewport') ||
                             ch.hasAttribute('data-am-count-region') ||
                             ch.hasAttribute('data-am-toast-region')
                         );
-                        if (!isAmWidget && (!liveGui.preOpenNodes.has(ch) || liveGui.preOpenStates.has(ch))) {
+                        if (!isAmWidget && (!sharedLiveGui.preOpenNodes.has(ch) || sharedLiveGui.preOpenStates.has(ch))) {
                             continue;
                         }
                     }
@@ -9315,8 +9803,8 @@ function createPluginAdapter({
                     rootWidgets.push({
                         pluginName: entry.name,
                         displayName: entry.displayName || entry.name,
-                        styles,
-                        html: blocks.join('\n'),
+                        styles: styles.map((s) => externalizeVmText(s)),
+                        html: externalizeVmText(blocks.join('\n')),
                         modals: getKnownModalsList(entry.name),
                         fromIdleInclude: Boolean(includeIdleWidgets && idleOnlyBlockCount > 0 && nonIdleBlockCount === 0),
                     });
@@ -9328,12 +9816,13 @@ function createPluginAdapter({
             const list = getKnownModalsList(pName);
             if (list.length) modalsByPlugin[pName] = list;
         }
+        const containers = getOpenPluginContainers();
         const sig = crypto
             .createHash('sha1')
-            .update(JSON.stringify({ buttons, rootWidgets, modalsByPlugin }))
+            .update(JSON.stringify({ buttons, rootWidgets, modalsByPlugin, containers }))
             .digest('hex')
             .slice(0, 12);
-        return { rev: sig, buttons, rootWidgets, modalsByPlugin };
+        return { rev: sig, buttons, rootWidgets, modalsByPlugin, containers };
     }
 
     async function dispatchChatOutput({ charIndex, chatIndex, messageIndex }) {
@@ -9773,12 +10262,7 @@ function createPluginAdapter({
         return mockDom.serializeLiveGuiDom();
     }
 
-    function closeLiveBackendGui(pluginName) {
-        const pName = String(pluginName || '').trim();
-        const inst = activeHosts.get(pName);
-        const mockDom = pluginDoms.get(pName);
-        if (!inst || !mockDom) return { ok: false };
-        const live = inst.record && inst.record.liveGui;
+    function removeLiveGuiEntryNodes(live, mockDom) {
         const nodes = [
             ...((mockDom.body && mockDom.body.children) || []),
             ...((mockDom.documentElement && mockDom.documentElement.children) || []),
@@ -9809,30 +10293,145 @@ function createPluginAdapter({
                 } catch (_) {}
             }
         }
-        if (live) {
-            live.open = false;
-            live.activeEntryId = '';
-            live.lastStylesRev = '';
-            live.lastRev = '';
-            live.preOpenNodes.clear();
-            live.preOpenStates.clear();
+    }
+
+    function resetLiveGuiState(live) {
+        if (!live) return;
+        live.open = false;
+        live.attached = false;
+        live.activeEntryId = '';
+        live.lastStylesRev = '';
+        live.lastRev = '';
+        live.preOpenNodes.clear();
+        live.preOpenStates.clear();
+    }
+
+    /**
+     * Closes the remote view of a plugin's container.
+     * - Entry mode (RisuStand invoked a registerSetting/registerButton callback): nodes the
+     *   callback added are removed so re-opening the entry does not stack duplicate GUIs.
+     * - Attached mode (the plugin opened its own container, e.g. Asset Maid's image viewer
+     *   after a chat image click): the plugin owns that DOM exactly like its RisuAI iframe,
+     *   so it is never torn down. The plugin is asked to close itself with an Escape key
+     *   press (Radix/React dialogs and most plugin modals listen for it) and RisuStand then
+     *   treats the container as hidden.
+     */
+    async function closeLiveBackendGui(pluginName) {
+        const pName = String(pluginName || '').trim();
+        const inst = activeHosts.get(pName);
+        const mockDom = pluginFrameDoms.get(pName);
+        if (!inst || !mockDom) return { ok: false };
+        const live = inst.record && inst.record.liveGui;
+        if (live && live.attached) {
+            if (live.open) {
+                try {
+                    const res = typeof mockDom.dispatchKeyboard === 'function'
+                        ? await mockDom.dispatchKeyboard(null, 'keydown', { key: 'Escape', code: 'Escape' })
+                        : null;
+                    const rootDom = pluginDoms.get(pName);
+                    if (live.open && !(res && res.defaultPrevented) && rootDom && typeof rootDom.dispatchKeyboard === 'function') {
+                        await rootDom.dispatchKeyboard(rootDom.body, 'keydown', { key: 'Escape', code: 'Escape' });
+                    }
+                    await settleLiveGuiDom(mockDom, { pluginName: pName, waitForNonEmpty: false, maxWaitMs: 300, quietMs: 20, pollMs: 15 });
+                    if (live.open) {
+                        // Still open: press the container's own close control, as a user would.
+                        const closeBtn = mockDom.documentElement && typeof mockDom.documentElement.querySelector === 'function'
+                            ? mockDom.documentElement.querySelector([
+                                'button[aria-label="닫기"]', 'button[title="닫기"]',
+                                'button[aria-label="Close"]', 'button[aria-label="close"]', 'button[title="Close"]',
+                                '[data-dialog-close]', '[data-close]', '[data-dismiss]',
+                            ].join(', '))
+                            : null;
+                        if (closeBtn && !closeBtn.disabled && typeof mockDom.dispatchSurfaceClick === 'function') {
+                            await mockDom.dispatchSurfaceClick(closeBtn, 24, 24);
+                            await settleLiveGuiDom(mockDom, { pluginName: pName, waitForNonEmpty: false, maxWaitMs: 400, quietMs: 20, pollMs: 15 });
+                        }
+                    }
+                } catch (err) {
+                    console.warn(`[PluginLiveGUI:${pName}] attached close error:`, err && err.message ? err.message : String(err));
+                }
+            }
+            resetLiveGuiState(live);
+            return { ok: true, attached: true };
         }
+        removeLiveGuiEntryNodes(live, mockDom);
+        resetLiveGuiState(live);
         return { ok: true };
     }
 
-    async function openLiveBackendGui(pluginName, entryId = '') {
+    function buildLiveGuiPayload(inst, snap) {
+        const styles = ((snap && snap.styles) || []).map((s) => externalizeVmText(s));
+        const html = externalizeVmText((snap && snap.html) || '');
+        const rootAttrs = (snap && snap.rootAttrs) || null;
+        return {
+            styles,
+            html,
+            rootAttrs,
+            stylesRev: computeStylesRev(styles),
+            rev: computeLiveGuiRev(styles, html, rootAttrs),
+            hasContent: Boolean(html.trim()),
+        };
+    }
+
+    async function openLiveBackendGui(pluginName, entryId = '', { attach = false } = {}) {
         const pName = String(pluginName || '').trim();
         const inst = activeHosts.get(pName);
-        const mockDom = pluginDoms.get(pName);
+        const mockDom = pluginFrameDoms.get(pName);
         if (!inst || !mockDom) {
             throw new Error(`플러그인 '${pName}'이(가) 백엔드 어댑터에 활성화되어 있지 않습니다.`);
         }
+        const live = inst.record.liveGui;
+        const uiItems = Array.isArray(inst.record.uiItems) ? inst.record.uiItems : [];
+        if (attach) {
+            // Show whatever the plugin itself opened via showContainer(); never re-run entry
+            // callbacks or detach its DOM.
+            live.attached = true;
+            live.activeEntryId = '';
+            live.capturedLogs = [];
+            live.capturingLogs = true;
+            let snap = null;
+            try {
+                // First paint fast: only wait for visible content and a short quiet period.
+                // Ongoing plugin work (history loads, scans) reaches the viewer via polling.
+                snap = await settleLiveGuiDom(mockDom, {
+                    pluginName: pName,
+                    waitForNonEmpty: true,
+                    maxWaitMs: 1500,
+                    baselinePendingOps: pendingPluginAsyncOps.get(pName) || 0,
+                    quietMs: 30,
+                    pollMs: 15,
+                });
+            } finally {
+                live.capturingLogs = false;
+            }
+            const diagnostics = Array.isArray(live.capturedLogs) ? [...live.capturedLogs] : [];
+            const payload = buildLiveGuiPayload(inst, snap);
+            live.lastStylesRev = payload.stylesRev;
+            live.lastRev = payload.rev;
+            return {
+                ok: true,
+                pluginName: pName,
+                displayName: getPluginDisplayName(pName),
+                attached: true,
+                entryId: '',
+                entryName: '',
+                uiItems,
+                styles: payload.styles,
+                html: payload.html,
+                rootAttrs: payload.rootAttrs,
+                diagnostics,
+                rev: payload.rev,
+                openSeq: Number(live.openSeq) || 0,
+                hasContent: payload.hasContent,
+                closed: !live.open && !payload.hasContent,
+                error: '',
+            };
+        }
         invalidateReadCache();
-        if (inst.record.liveGui && inst.record.liveGui.open) {
-            closeLiveBackendGui(pName);
+        if (live && (live.open || live.attached)) {
+            await closeLiveBackendGui(pName);
         }
         snapshotPreOpenState(inst.record, mockDom);
-        const uiItems = Array.isArray(inst.record.uiItems) ? inst.record.uiItems : [];
         const pick = pickPreferredPluginGuiEntry(uiItems, entryId);
         if (!pick) {
             return {
@@ -9851,12 +10450,13 @@ function createPluginAdapter({
                 closed: true,
             };
         }
-        inst.record.liveGui.open = true;
-        inst.record.liveGui.activeEntryId = pick.id;
-        inst.record.liveGui.lastStylesRev = '';
-        inst.record.liveGui.lastRev = '';
-        inst.record.liveGui.capturedLogs = [];
-        inst.record.liveGui.capturingLogs = true;
+        live.open = true;
+        live.attached = false;
+        live.activeEntryId = pick.id;
+        live.lastStylesRev = '';
+        live.lastRev = '';
+        live.capturedLogs = [];
+        live.capturingLogs = true;
         const baselinePendingOps = pendingPluginAsyncOps.get(pName) || 0;
         const cb = inst.record.uiCallbacks ? inst.record.uiCallbacks.get(pick.id) : null;
         let runError = '';
@@ -9882,38 +10482,63 @@ function createPluginAdapter({
                 pollMs: 15,
             });
         } finally {
-            if (inst.record.liveGui) inst.record.liveGui.capturingLogs = false;
+            live.capturingLogs = false;
         }
-        const diagnostics = (inst.record.liveGui && Array.isArray(inst.record.liveGui.capturedLogs))
-            ? [...inst.record.liveGui.capturedLogs]
-            : [];
+        const diagnostics = Array.isArray(live.capturedLogs) ? [...live.capturedLogs] : [];
         if (runError || diagnostics.length > 0) {
             console.warn(`[PluginLiveGUI:${pName}]`, runError || diagnostics.join(' | '));
         }
-        const styles = (snap && snap.styles) || [];
-        const html = (snap && snap.html) || '';
-        const rootAttrs = (snap && snap.rootAttrs) || null;
-        const stylesRev = computeStylesRev(styles);
-        const rev = computeLiveGuiRev(styles, html, rootAttrs);
-        inst.record.liveGui.lastStylesRev = stylesRev;
-        inst.record.liveGui.lastRev = rev;
-        const hasContent = Boolean(html.trim());
-        const closed = !inst.record.liveGui.open && !hasContent;
+        const payload = buildLiveGuiPayload(inst, snap);
+        live.lastStylesRev = payload.stylesRev;
+        live.lastRev = payload.rev;
         return {
             ok: true,
             pluginName: pName,
             displayName: getPluginDisplayName(pName),
+            attached: false,
             entryId: pick.id,
             entryName: pick.name,
             uiItems,
-            styles,
-            html,
-            rootAttrs,
+            styles: payload.styles,
+            html: payload.html,
+            rootAttrs: payload.rootAttrs,
             diagnostics,
-            rev,
-            hasContent,
-            closed,
+            rev: payload.rev,
+            openSeq: Number(live.openSeq) || 0,
+            hasContent: payload.hasContent,
+            closed: !live.open && !payload.hasContent,
             error: runError,
+        };
+    }
+
+    function buildLiveGuiDelta(inst, live, snap, extra = {}) {
+        const payload = buildLiveGuiPayload(inst, snap);
+        const closed = !live.open || !payload.hasContent;
+        if (live.lastRev && payload.rev === live.lastRev && !closed) {
+            return {
+                ok: true,
+                ...extra,
+                unchanged: true,
+                stylesUnchanged: true,
+                rev: payload.rev,
+                hasContent: payload.hasContent,
+                closed,
+            };
+        }
+        const stylesUnchanged = Boolean(live.lastStylesRev && payload.stylesRev === live.lastStylesRev);
+        live.lastStylesRev = payload.stylesRev;
+        live.lastRev = payload.rev;
+        return {
+            ok: true,
+            ...extra,
+            unchanged: false,
+            stylesUnchanged,
+            ...(stylesUnchanged ? {} : { styles: payload.styles }),
+            html: payload.html,
+            rootAttrs: payload.rootAttrs,
+            rev: payload.rev,
+            hasContent: payload.hasContent,
+            closed,
         };
     }
 
@@ -9926,14 +10551,20 @@ function createPluginAdapter({
         fireClick = false,
         x = 24,
         y = 24,
+        key = '',
+        code = '',
+        altKey = false,
+        ctrlKey = false,
+        metaKey = false,
+        shiftKey = false,
     } = {}) {
         const pName = String(pluginName || '').trim();
         const inst = activeHosts.get(pName);
-        const mockDom = pluginDoms.get(pName);
+        const mockDom = pluginFrameDoms.get(pName);
         if (!inst || !mockDom) {
             throw new Error(`플러그인 '${pName}'이(가) 백엔드 어댑터에 활성화되어 있지 않습니다.`);
         }
-        const el = typeof mockDom.findElementByNodeId === 'function'
+        const el = (nodeId && typeof mockDom.findElementByNodeId === 'function')
             ? mockDom.findElementByNodeId(nodeId)
             : null;
         const live = inst.record.liveGui;
@@ -9946,8 +10577,22 @@ function createPluginAdapter({
         const t0 = Date.now();
         let tAfterDispatch = t0;
         let snap = null;
+        let matched = Boolean(el);
         try {
-            if (el) {
+            if (eventType === 'keydown' || eventType === 'keyup') {
+                // Keys typed in the remote viewer go to the plugin's own document first (its
+                // focused element), then — if nobody consumed them — to the RisuAI root
+                // document, where plugins such as Asset Maid register viewer shortcuts.
+                const keyInit = { key, code, altKey, ctrlKey, metaKey, shiftKey };
+                const res = typeof mockDom.dispatchKeyboard === 'function'
+                    ? await mockDom.dispatchKeyboard(el, eventType, keyInit)
+                    : null;
+                const rootDom = pluginDoms.get(pName);
+                if (!(res && res.defaultPrevented) && rootDom && typeof rootDom.dispatchKeyboard === 'function') {
+                    await rootDom.dispatchKeyboard(rootDom.body, eventType, keyInit);
+                }
+                matched = true;
+            } else if (el) {
                 if (eventType === 'input' || eventType === 'change') {
                     await mockDom.dispatchElementInput(el, { value, checked, eventType, fireClick: Boolean(fireClick) });
                 } else {
@@ -9983,43 +10628,42 @@ function createPluginAdapter({
         if (diagnostics.length > 0) {
             console.warn(`[PluginLiveGUI:${pName}:event]`, diagnostics.join(' | '));
         }
-        const styles = (snap && snap.styles) || [];
-        const html = (snap && snap.html) || '';
-        const rootAttrs = (snap && snap.rootAttrs) || null;
-        const stylesRev = computeStylesRev(styles);
-        const rev = computeLiveGuiRev(styles, html, rootAttrs);
-        const hasContent = Boolean(html.trim());
-        const closed = !inst.record.liveGui.open || !hasContent;
-        if (live && live.lastRev && rev === live.lastRev && !closed) {
-            return {
-                ok: true,
-                matched: Boolean(el),
-                unchanged: true,
-                stylesUnchanged: true,
-                diagnostics,
-                rev,
-                hasContent,
-                closed,
-            };
+        return buildLiveGuiDelta(inst, live, snap, { matched, diagnostics });
+    }
+
+    /**
+     * Returns the current container DOM if it changed since the client's last render.
+     * Plugins keep updating their container asynchronously after an interaction (image
+     * history loading, generation progress, React state transitions), so the remote viewer
+     * polls this while it is open.
+     */
+    async function pollLiveBackendGui(pluginName) {
+        const pName = String(pluginName || '').trim();
+        const inst = activeHosts.get(pName);
+        const mockDom = pluginFrameDoms.get(pName);
+        if (!inst || !mockDom) return { ok: false, closed: true };
+        const live = inst.record.liveGui;
+        const snap = mockDom.serializeLiveGuiDom();
+        return buildLiveGuiDelta(inst, live, snap, { openSeq: Number(live.openSeq) || 0 });
+    }
+
+    function getOpenPluginContainers() {
+        const out = [];
+        for (const [pName, inst] of activeHosts.entries()) {
+            const live = inst && inst.record && inst.record.liveGui;
+            if (!live || !live.open) continue;
+            const frameDom = pluginFrameDoms.get(pName);
+            const hasContent = Boolean(frameDom && typeof frameDom.hasVisibleLiveGuiContent === 'function' && frameDom.hasVisibleLiveGuiContent());
+            if (!hasContent) continue;
+            out.push({
+                pluginName: pName,
+                displayName: getPluginDisplayName(pName),
+                openSeq: Number(live.openSeq) || 0,
+                attached: Boolean(live.attached),
+                entryId: String(live.activeEntryId || ''),
+            });
         }
-        const stylesUnchanged = Boolean(live && live.lastStylesRev && stylesRev === live.lastStylesRev);
-        if (live) {
-            live.lastStylesRev = stylesRev;
-            live.lastRev = rev;
-        }
-        return {
-            ok: true,
-            matched: Boolean(el),
-            unchanged: false,
-            stylesUnchanged,
-            ...(stylesUnchanged ? {} : { styles }),
-            html,
-            rootAttrs,
-            diagnostics,
-            rev,
-            hasContent,
-            closed,
-        };
+        return out;
     }
 
     function getLiveGuiViewerSrcdoc(pluginName, theme = 'dark') {
@@ -10059,6 +10703,7 @@ function createPluginAdapter({
         pluginChannels.clear();
         providers.clear();
         pluginDoms.clear();
+        pluginFrameDoms.clear();
         chatPanels.clear();
         pluginRuntimeLedger.clear();
         guiIpcOutbox.length = 0;
@@ -10082,6 +10727,7 @@ function createPluginAdapter({
         dispatchSurfaceAction,
         syncAndProjectChatSurface,
         dispatchRootWidgetClick,
+        dispatchRootWidgetDrag,
         prepareFloatingPopupWidgets,
         getFloatingUiState,
         pollGuiIpc,
@@ -10110,9 +10756,12 @@ function createPluginAdapter({
         getLiveGuiViewerSrcdoc,
         openLiveBackendGui,
         dispatchLiveBackendGuiEvent,
+        pollLiveBackendGui,
         closeLiveBackendGui,
+        getOpenPluginContainers,
+        readVmObjectUrl,
         dispose,
-        _debug: { hookState, providers, pluginDoms, pluginRuntimeLedger, fallbackPluginStore, fallbackSafeLocal, fallbackLocalPlugin, webLocalStore, webSessionStore, dirtyStoreOps, fallbackAssetStore, fallbackInlayStore, getAllKnownEntries },
+        _debug: { hookState, providers, pluginDoms, pluginFrameDoms, pluginRuntimeLedger, fallbackPluginStore, fallbackSafeLocal, fallbackLocalPlugin, webLocalStore, webSessionStore, dirtyStoreOps, fallbackAssetStore, fallbackInlayStore, getAllKnownEntries },
     };
 }
 

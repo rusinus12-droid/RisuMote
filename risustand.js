@@ -10070,11 +10070,16 @@
                     'enabledModules',
                     'globalChatVariables',
                     'templateDefaultVariables',
+                    'customscript',
                 ]);
                 return {
                     charObj: buildSlimCharacterMeta(ch, cIdx),
                     chatObj,
                     modules: collectActiveModulesFromDb(db, chatObj, { includeHeavy: false }),
+                    // Global display regex, so the relay can re-apply it after Lua editDisplay.
+                    globalDisplayScripts: (db && Array.isArray(db.customscript))
+                        ? db.customscript.filter((sc) => sc && sc.type === 'editdisplay')
+                        : [],
                     globalChatVariables: (db && db.globalChatVariables && typeof db.globalChatVariables === 'object') ? db.globalChatVariables : {},
                     templateDefaultVariables: String((db && db.templateDefaultVariables) || ''),
                     charLowLevelAccess: Boolean(ch && ch.lowLevelAccess),

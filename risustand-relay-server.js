@@ -7863,6 +7863,15 @@ async function runCancellableDirectTurn(kind, fn) {
     }
 }
 
+// Lua modules read the active persona via getPersonaName()/getPersonaDescription().
+function modulePersonaFromSnap(snap) {
+    const ctx = (snap && snap.charContext) || (state.snapshot && state.snapshot.charContext) || {};
+    return {
+        personaName: String(ctx.personaName || 'User'),
+        personaPrompt: String(ctx.personaPrompt || ''),
+    };
+}
+
 async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = state.snapshot, run = null) {
     const profile = getActiveProfile();
     if (!profile) {
@@ -7897,6 +7906,7 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
                     charObj: tCtx0.charObj,
                     chatObj: tCtx0.chatObj,
                     onSyncBack: (objs) => adapter.setTurnObjects(objs),
+                    ...modulePersonaFromSnap(snap),
                 });
             }
             if (effectiveUserText) {
@@ -7904,7 +7914,7 @@ async function runDirectRemoteChat(charIndex, chatIndex, userText, snapView = st
                 effectiveUserText = await adapter.runEditInput(effectiveUserText);
             }
         } else if (modAdapter) {
-            await modAdapter.prepareTurn({ charIndex, chatIndex, charObj: null, chatObj: null });
+            await modAdapter.prepareTurn({ charIndex, chatIndex, charObj: null, chatObj: null, ...modulePersonaFromSnap(snap) });
             if (effectiveUserText) {
                 effectiveUserText = await modAdapter.runEditPhase('editInput', effectiveUserText);
             }
@@ -8153,6 +8163,7 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
                     charObj: tCtx0.charObj,
                     chatObj: tCtx0.chatObj,
                     onSyncBack: (objs) => adapter.setTurnObjects(objs),
+                    ...modulePersonaFromSnap(snap),
                 });
                 snap = syncSnapVarsFromChatObj(snap, tCtx0.chatObj);
             }
@@ -9551,6 +9562,24 @@ function renderWebApp() {
     #pluginGuiModal { padding:6px; }
     .plg-gui-dialog { width:100%; height:94dvh; border-radius:14px; }
   }
+  /* Plugin container (RisuAI showContainer('fullscreen')) mirrored from the backend VM */
+  #pluginContainerModal {
+    position:fixed; inset:0; z-index:176; background:#0b0b0d;
+  }
+  body.plg-ctr-open { overflow:hidden; }
+  .plg-ctr-shell { position:absolute; inset:0; display:flex; }
+  #pluginContainerFrame { flex:1; width:100%; height:100%; border:none; background:#0b0b0d; }
+  .plg-ctr-loading {
+    position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+    color:#cbd5e1; font-size:13px; pointer-events:none;
+  }
+  .plg-ctr-close {
+    position:absolute; left:calc(10px + env(safe-area-inset-left)); bottom:calc(12px + env(safe-area-inset-bottom));
+    width:36px; height:36px; border-radius:999px; border:1px solid rgba(255,255,255,0.18);
+    background:rgba(15,15,18,0.72); color:#f1f5f9; font-size:15px; line-height:1; cursor:pointer;
+    -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px); opacity:0.78;
+  }
+  .plg-ctr-close:hover, .plg-ctr-close:focus-visible { opacity:1; }
 
   /* ===== Dedicated Bubble Plugin Controls & Scene Drawer ===== */
   .rs-plugin-bubble-bar {
@@ -9949,12 +9978,16 @@ function renderWebApp() {
     pointer-events:auto; cursor:pointer;
   }
   .rs-bot-html :where(.am-illustration-history-sources, .x-risu-am-illustration-history-sources, .am-illustration-history-bank, .am-native-asset-suppression, .x-risu-am-native-asset-suppression) { display:none !important; }
-  .rs-bot-html :where(.am-chat-history-edge-controls, .x-risu-am-chat-history-edge-controls) {
-    display:inline-flex; align-items:center; gap:4px; margin-top:4px;
-    background:rgba(33,29,32,.78); color:#f1e5cf; padding:3px 6px; border-radius:999px; font-size:11px;
+  /* Asset Maid image history controls (❮ ❯ n/N ↻) are laid out by the plugin's own chat
+     stylesheet (pluginSurfaceStyles): absolutely positioned over the image and revealed on
+     :hover. Touch screens never hover, so keep them visible there and pull the arrows inside
+     the image edge so they do not overflow a narrow chat column. */
+  @media (hover: none) {
+    .rs-bot-html :where(.am-chat-history-edge-controls, .x-risu-am-chat-history-edge-controls) { opacity:1 !important; }
   }
-  .rs-bot-html :where(.am-chat-history-edge-controls button, .x-risu-am-chat-history-edge-controls button) {
-    border:0; background:rgba(13,10,12,.5); color:#f1e5cf; border-radius:999px; width:22px; height:22px; cursor:pointer;
+  @media (max-width: 640px) {
+    .rs-bot-html :where(.am-chat-history-edge-controls, .x-risu-am-chat-history-edge-controls) { inset:0 !important; }
+    .rs-bot-html :where(.am-chat-history-edge-action, .x-risu-am-chat-history-edge-action) { width:52px !important; }
   }
   body.asset-hide .rs-bot-html .am-illustration-projection,
   body.asset-hide .rs-bot-html .x-risu-am-illustration-projection,
@@ -10111,6 +10144,8 @@ function renderWebApp() {
   body.tab-home-active #assetCycleBtn,
   body.tab-home-active #autoTrBtn,
   body.tab-home-active #zenModeBtn { display:none !important; }
+  /* The OOC drawer belongs to a chat room: only offer it in 독서/채팅. */
+  body:not(.tab-chat-active) #oocDrawerQuickBtn { display:none !important; }
   .home-status-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; }
   .home-stat-pill { background:var(--bg); border:1px solid var(--border); border-radius:12px; padding:9px 11px; min-width:0; }
   .home-stat-pill .k { font-size:11px; font-weight:700; color:var(--sub); margin-bottom:3px; }
@@ -10426,6 +10461,7 @@ function renderWebApp() {
 <div id="msgEditModal" style="display:none;" role="dialog" aria-modal="true" aria-label="메시지 수정"></div>
 <div id="ttsScriptModal" style="display:none;" role="dialog" aria-modal="true" aria-label="TTS 대본 검토 및 수동 편집기"></div>
 <div id="pluginGuiModal" style="display:none;" role="dialog" aria-modal="true" aria-label="플러그인 GUI"></div>
+<div id="pluginContainerModal" style="display:none;" role="dialog" aria-modal="true" aria-label="플러그인 화면"></div>
 <div id="pluginFloatingModal" style="display:none;" role="dialog" aria-modal="true" aria-label="플러그인 플로팅 컨트롤"></div>
 <div id="chatPinnedPluginCtrl" class="rs-chat-pinned-float" style="display:none;" aria-label="플러그인 플로팅 컨트롤"></div>
 <div id="sceneCtrlModal" style="display:none;" role="dialog" aria-modal="true" aria-label="장면·삽화 제어함"></div>
@@ -13543,6 +13579,7 @@ function renderWebApp() {
         renderPluginFloatingModal(false);
       }
       if (typeof renderChatFloatingControls === 'function') renderChatFloatingControls(false);
+      if (typeof syncPluginContainers === 'function') syncPluginContainers(nextFloating.containers);
     }
     const snap = st.snapshot || {};
     if (pendingTargetSwitch) {
@@ -15631,7 +15668,9 @@ function renderWebApp() {
         });
       }
       if (res && res.openPluginGui && res.openPluginGui.pluginName) {
-        await openPluginGuiModal(res.openPluginGui.pluginName);
+        // The plugin opened its own container (showContainer) in response to this chat
+        // action: show that live container, not the plugin's settings entry.
+        await openPluginContainerView(res.openPluginGui.pluginName);
       } else if (res && res.openedOverlay && res.openedOverlay.html && shouldOpenPluginOverlay(res.openedOverlay, '')) {
         openPluginActionOverlayModal(res.openedOverlay);
       }
@@ -17482,7 +17521,6 @@ function renderWebApp() {
     // 4) Shortcuts
     html += '<div class="card"><h3><span>⚡ 바로가기</span></h3><div class="home-shortcuts">' +
       '<button type="button" class="pill" data-home-action="logs">📜 리퀘스트 로그</button>' +
-      '<button type="button" class="pill" data-home-action="ooc">🍃 OOC 보관함</button>' +
       '<button type="button" class="pill" data-home-action="scene">🎨 장면 제어</button>' +
       '<button type="button" class="pill" data-home-action="display">Aa 화면 설정</button>' +
     '</div></div>';
@@ -21593,6 +21631,292 @@ function renderWebApp() {
     } catch (_) {}
   }
 
+  // The live GUI viewer frames are opaque and credential-less; they ask this page to fetch
+  // relay-hosted images (only same-origin asset/vm-blob paths, only media types).
+  async function serveLiveGuiAsset(frame, ld) {
+    const reply = { __rsLiveGuiAssetRes: 1, reqId: ld.reqId, url: String(ld.url || ''), ok: false };
+    try {
+      const u = new URL(reply.url, location.origin);
+      const allowed = u.origin === location.origin
+        && reply.url.indexOf('..') < 0
+        && (u.pathname.indexOf('/api/asset/') === 0 || u.pathname.indexOf('/api/plugins/vm-blob/') === 0);
+      if (allowed) {
+        const res = await fetch(u.pathname + u.search, { headers: { 'X-RisuStand-Token': token } });
+        const type = String(res.headers.get('Content-Type') || '').toLowerCase();
+        if (res.ok && /^(?:image|audio|video)[/]/.test(type)) {
+          reply.buffer = await res.arrayBuffer();
+          reply.type = type;
+          reply.ok = true;
+        }
+      }
+    } catch (_) {}
+    if (frame && frame.contentWindow) {
+      frame.contentWindow.postMessage(reply, '*', reply.buffer ? [reply.buffer] : []);
+    }
+  }
+
+  function buildLiveGuiEventBody(pluginName, ld) {
+    return {
+      pluginName,
+      nodeId: ld.nodeId || 0,
+      eventType: ld.eventType || 'click',
+      value: ld.value,
+      checked: ld.checked,
+      fireClick: Boolean(ld.fireClick),
+      x: ld.x,
+      y: ld.y,
+      key: ld.key || '',
+      code: ld.code || '',
+      altKey: Boolean(ld.altKey),
+      ctrlKey: Boolean(ld.ctrlKey),
+      metaKey: Boolean(ld.metaKey),
+      shiftKey: Boolean(ld.shiftKey),
+    };
+  }
+
+  // ===== Plugin container view =====
+  // RisuAI shows a plugin's own iframe when the plugin calls showContainer(): for example
+  // Asset Maid's full-screen image viewer after a chat illustration is clicked. Here the
+  // backend VM keeps running that plugin (single instance, same state as the chat surface);
+  // this view mirrors its container DOM full screen and forwards clicks, inputs and keys.
+  const pluginContainerState = {
+    open: false,
+    pluginName: '',
+    loading: false,
+    pollTimer: null,
+    pollBusy: false,
+    eventChain: Promise.resolve(),
+    eventsInFlight: 0,
+    lastSeenSeq: Object.create(null),
+    seqInit: false,
+  };
+  const pluginContainerViewerCache = new Map(); // 'plugin|theme' -> { srcdoc }
+
+  function postToPluginContainerFrame(res, emptyMessage) {
+    const frame = document.getElementById('pluginContainerFrame');
+    if (!frame || !frame.contentWindow || !res) return;
+    frame.contentWindow.postMessage({
+      __rsLiveGuiRender: 1,
+      styles: res.styles || [],
+      stylesUnchanged: Boolean(res.stylesUnchanged),
+      html: res.html || '',
+      rootAttrs: res.rootAttrs || null,
+      emptyMessage: emptyMessage || '',
+    }, '*');
+    const loadingEl = document.getElementById('pluginContainerLoading');
+    if (loadingEl && (res.html || emptyMessage)) loadingEl.style.display = 'none';
+  }
+
+  function applyPluginContainerResponse(pluginName, res) {
+    if (!pluginContainerState.open || pluginContainerState.pluginName !== pluginName || !res) return;
+    if (res.closed) {
+      // The plugin hid its own container (e.g. its close button called hideContainer()).
+      closePluginContainerView();
+      return;
+    }
+    if (res.unchanged) return;
+    postToPluginContainerFrame(res, '');
+  }
+
+  function stopPluginContainerPoll() {
+    if (pluginContainerState.pollTimer) clearInterval(pluginContainerState.pollTimer);
+    pluginContainerState.pollTimer = null;
+  }
+
+  function startPluginContainerPoll() {
+    stopPluginContainerPoll();
+    pluginContainerState.pollTimer = setInterval(async () => {
+      if (!pluginContainerState.open || pluginContainerState.pollBusy || pluginContainerState.eventsInFlight > 0) return;
+      if (document.visibilityState === 'hidden') return;
+      const pluginName = pluginContainerState.pluginName;
+      pluginContainerState.pollBusy = true;
+      try {
+        const res = await api('/api/plugins/live-gui-poll', {
+          method: 'POST',
+          body: JSON.stringify({ pluginName }),
+        });
+        if (pluginContainerState.eventsInFlight === 0) applyPluginContainerResponse(pluginName, res);
+      } catch (_) {
+      } finally {
+        pluginContainerState.pollBusy = false;
+      }
+    }, 700);
+  }
+
+  async function openPluginContainerView(pluginName) {
+    if (!pluginName) return;
+    if (pluginGuiState.open && pluginGuiState.pluginName === pluginName) closePluginGuiModal();
+    const modal = document.getElementById('pluginContainerModal');
+    if (!modal) return;
+    const reuseFrame = pluginContainerState.open && pluginContainerState.pluginName === pluginName && document.getElementById('pluginContainerFrame');
+    pluginContainerState.open = true;
+    pluginContainerState.pluginName = pluginName;
+    pluginContainerState.lastSeenSeq[pluginName] = Math.max(pluginContainerState.lastSeenSeq[pluginName] || 0, 0);
+    if (!reuseFrame) {
+      const plg = backendPluginsCache.find((p) => p && p.name === pluginName);
+      const label = (plg && plg.displayName) || pluginName;
+      modal.innerHTML =
+        '<div class="plg-ctr-shell">' +
+          '<iframe id="pluginContainerFrame" title="' + esc(label) + '" sandbox="allow-scripts allow-forms allow-modals allow-popups"></iframe>' +
+          '<div id="pluginContainerLoading" class="plg-ctr-loading">' + esc(label) + ' 화면을 여는 중...</div>' +
+          '<button type="button" class="plg-ctr-close" data-plg-ctr-close="1" aria-label="플러그인 화면 닫기" title="닫기">✕</button>' +
+        '</div>';
+      modal.style.display = 'block';
+      document.body.classList.add('plg-ctr-open');
+      const frame = document.getElementById('pluginContainerFrame');
+      try {
+        const isNight = /night|midnight|dark|claude/i.test(uiPref.theme || '');
+        const viewerKey = pluginName + '|' + (isNight ? 'dark' : 'light');
+        let viewerRes = pluginContainerViewerCache.get(viewerKey);
+        if (!viewerRes) {
+          viewerRes = await api('/api/plugins/live-gui-srcdoc?name=' + encodeURIComponent(pluginName) + '&theme=' + (isNight ? 'dark' : 'light'));
+          if (viewerRes && viewerRes.srcdoc) pluginContainerViewerCache.set(viewerKey, viewerRes);
+        }
+        if (!pluginContainerState.open || pluginContainerState.pluginName !== pluginName) return;
+        if (frame && viewerRes && viewerRes.srcdoc) {
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => { if (!done) { done = true; resolve(); } };
+            frame.addEventListener('load', () => setTimeout(finish, 40), { once: true });
+            setTimeout(finish, 1500);
+            frame.srcdoc = viewerRes.srcdoc;
+          });
+        }
+      } catch (e) {
+        toast('플러그인 화면 열기 실패: ' + (e && e.message ? e.message : '오류'));
+        closePluginContainerView();
+        return;
+      }
+    }
+    if (!pluginContainerState.open || pluginContainerState.pluginName !== pluginName) return;
+    try {
+      const openRes = await api('/api/plugins/live-gui-open', {
+        method: 'POST',
+        body: JSON.stringify({ pluginName, attach: true }),
+      });
+      if (!pluginContainerState.open || pluginContainerState.pluginName !== pluginName) return;
+      if (openRes && typeof openRes.openSeq === 'number') {
+        pluginContainerState.lastSeenSeq[pluginName] = Math.max(pluginContainerState.lastSeenSeq[pluginName] || 0, openRes.openSeq);
+      }
+      if (openRes && openRes.closed) {
+        closePluginContainerView();
+        return;
+      }
+      if (openRes && Array.isArray(openRes.diagnostics) && openRes.diagnostics.length) {
+        console.warn('[PluginContainer:' + pluginName + ']', openRes.diagnostics);
+      }
+      postToPluginContainerFrame(openRes, openRes && openRes.hasContent ? '' : '플러그인 화면을 준비하는 중입니다...');
+      startPluginContainerPoll();
+    } catch (e) {
+      toast('플러그인 화면 열기 실패: ' + (e && e.message ? e.message : '오류'));
+      closePluginContainerView();
+    }
+  }
+
+  function closePluginContainerView() {
+    const pluginName = pluginContainerState.pluginName;
+    const wasOpen = pluginContainerState.open;
+    pluginContainerState.open = false;
+    pluginContainerState.pluginName = '';
+    stopPluginContainerPoll();
+    const modal = document.getElementById('pluginContainerModal');
+    if (modal) {
+      modal.style.display = 'none';
+      modal.innerHTML = '';
+    }
+    document.body.classList.remove('plg-ctr-open');
+    if (!wasOpen || !pluginName) return;
+    void api('/api/plugins/live-gui-close', {
+      method: 'POST',
+      // Lets the backend ask the plugin to close itself (Escape, then its own close control)
+      // if it is still open; a no-op when the plugin already called hideContainer().
+      body: JSON.stringify({ pluginName }),
+    }).then((res) => {
+      if (res && res.pluginFloatingUi) {
+        latestPluginFloatingUi = res.pluginFloatingUi;
+        if (typeof renderRsMiniBar === 'function') renderRsMiniBar(false);
+        if (typeof renderChatFloatingControls === 'function') renderChatFloatingControls(true);
+      }
+    }).catch(() => {}).finally(() => {
+      setTimeout(pollState, 150);
+    });
+  }
+
+  function syncPluginContainers(list) {
+    const arr = Array.isArray(list) ? list : [];
+    if (!pluginContainerState.seqInit) {
+      pluginContainerState.seqInit = true;
+      for (const c of arr) {
+        if (c && c.pluginName) pluginContainerState.lastSeenSeq[c.pluginName] = Number(c.openSeq) || 0;
+      }
+      return;
+    }
+    for (const c of arr) {
+      if (!c || !c.pluginName) continue;
+      const seq = Number(c.openSeq) || 0;
+      const prev = pluginContainerState.lastSeenSeq[c.pluginName] || 0;
+      pluginContainerState.lastSeenSeq[c.pluginName] = Math.max(prev, seq);
+      if (seq <= prev) continue;
+      if (!c.attached && c.entryId) continue;
+      if (pluginContainerState.open) continue;
+      if (pluginGuiState.open && pluginGuiState.pluginName === c.pluginName) continue;
+      void openPluginContainerView(c.pluginName);
+    }
+  }
+
+  window.addEventListener('message', (ev) => {
+    const frame = document.getElementById('pluginContainerFrame');
+    if (!frame || !frame.contentWindow || ev.source !== frame.contentWindow) return;
+    const ld = ev.data;
+    if (ld && typeof ld === 'object' && ld.__rsLiveGuiAsset === 1) {
+      void serveLiveGuiAsset(frame, ld);
+      return;
+    }
+    if (!ld || typeof ld !== 'object' || ld.__rsLiveGuiEvent !== 1) return;
+    if (!(ld.nodeId || ld.eventType === 'keydown')) return;
+    const pluginName = pluginContainerState.pluginName;
+    if (!pluginName) return;
+    pluginContainerState.eventsInFlight += 1;
+    pluginContainerState.eventChain = pluginContainerState.eventChain.then(async () => {
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const reqTimer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 12000) : null;
+      try {
+        const res = await api('/api/plugins/live-gui-event', {
+          method: 'POST',
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+          body: JSON.stringify(buildLiveGuiEventBody(pluginName, ld)),
+        });
+        if (res && Array.isArray(res.diagnostics) && res.diagnostics.length) {
+          console.warn('[PluginContainer:' + pluginName + ']', res.diagnostics);
+        }
+        applyPluginContainerResponse(pluginName, res);
+      } catch (err) {
+        const msg = (err && err.name === 'AbortError') ? '요청 시간 초과(12s)' : (err && err.message ? err.message : '오류');
+        toast('플러그인 화면 이벤트 오류: ' + msg);
+      } finally {
+        if (reqTimer) clearTimeout(reqTimer);
+        pluginContainerState.eventsInFlight = Math.max(0, pluginContainerState.eventsInFlight - 1);
+      }
+    });
+  });
+
+  {
+    const ctrModalEl = document.getElementById('pluginContainerModal');
+    if (ctrModalEl) {
+      ctrModalEl.addEventListener('click', (e) => {
+        if (e.target && e.target.closest && e.target.closest('[data-plg-ctr-close]')) {
+          closePluginContainerView();
+        }
+      });
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && pluginContainerState.open) {
+        e.preventDefault();
+        closePluginContainerView();
+      }
+    });
+  }
+
   let liveGuiReadyResolver = null;
   let liveGuiEventChain = Promise.resolve();
 
@@ -21792,6 +22116,10 @@ function renderWebApp() {
     if (liveFrame && liveFrame.contentWindow && ev.source === liveFrame.contentWindow) {
       const ld = ev.data;
       if (!ld || typeof ld !== 'object') return;
+      if (ld.__rsLiveGuiAsset === 1) {
+        void serveLiveGuiAsset(liveFrame, ld);
+        return;
+      }
       if (ld.__rsLiveGuiReady === 1) {
         if (typeof liveGuiReadyResolver === 'function') {
           const resolveFn = liveGuiReadyResolver;
@@ -21800,7 +22128,7 @@ function renderWebApp() {
         }
         return;
       }
-      if (ld.__rsLiveGuiEvent === 1 && ld.nodeId) {
+      if (ld.__rsLiveGuiEvent === 1 && (ld.nodeId || ld.eventType === 'keydown')) {
         const targetPlugin = ld.pluginName || pluginGuiState.pluginName;
         if (!targetPlugin) return;
         liveGuiEventChain = liveGuiEventChain.then(async () => {
@@ -21810,16 +22138,7 @@ function renderWebApp() {
             const res = await api('/api/plugins/live-gui-event', {
               method: 'POST',
               ...(ctrl ? { signal: ctrl.signal } : {}),
-              body: JSON.stringify({
-                pluginName: targetPlugin,
-                nodeId: ld.nodeId,
-                eventType: ld.eventType || 'click',
-                value: ld.value,
-                checked: ld.checked,
-                fireClick: Boolean(ld.fireClick),
-                x: ld.x,
-                y: ld.y,
-              }),
+              body: JSON.stringify(buildLiveGuiEventBody(targetPlugin, ld)),
             });
             if (res && Array.isArray(res.diagnostics) && res.diagnostics.length) {
               console.warn('[LiveGUI:' + targetPlugin + ']', res.diagnostics);
@@ -22507,11 +22826,8 @@ function renderWebApp() {
         return;
       }
       lastChatFloatingSig = sig;
-      const innerHtml = widgets.map((w, idx) => (
-        '<div class="rs-chat-float-row">' +
-          buildPluginRootStageHtml(w, snap) +
-          (idx === 0 ? '<button type="button" class="pill rs-chat-float-cfg-btn" data-chat-float-cfg="1" title="플로팅 컨트롤 노출 · 위치 설정">🎛️</button>' : '') +
-        '</div>'
+      const innerHtml = widgets.map((w) => (
+        '<div class="rs-chat-float-row">' + buildPluginRootStageHtml(w, snap) + '</div>'
       )).join('');
       const el = oldInline || document.createElement('div');
       el.id = 'chatEndPluginCtrl';
@@ -22532,11 +22848,8 @@ function renderWebApp() {
     const sig = JSON.stringify([latestPluginFloatingUi.rev || '', widgets.length, uiPref.assetMode, place, align, ox, oy]);
     if (!force && sig === lastChatFloatingSig && pinnedEl.style.display === 'flex') return;
     lastChatFloatingSig = sig;
-    const innerHtml = widgets.map((w, idx) => (
-      '<div class="rs-chat-float-row">' +
-        buildPluginRootStageHtml(w, snap) +
-        (idx === 0 ? '<button type="button" class="pill rs-chat-float-cfg-btn" data-chat-float-cfg="1" title="플로팅 컨트롤 노출 · 위치 설정">🎛️</button>' : '') +
-      '</div>'
+    const innerHtml = widgets.map((w) => (
+      '<div class="rs-chat-float-row">' + buildPluginRootStageHtml(w, snap) + '</div>'
     )).join('');
     pinnedEl.className = 'rs-chat-pinned-float place-' + place;
     pinnedEl.style.transform = tf;
@@ -22649,6 +22962,107 @@ function renderWebApp() {
     renderPluginFloatingModal(true);
   }
 
+  // ===== Draggable plugin floating widgets =====
+  // Plugins such as 캐시 감시관 안쨩 drag their own floating widget: pointerdown on the widget,
+  // pointermove / pointerup on the root document, then they store the new position. The
+  // mirrored widget follows the pointer locally; on release the finished gesture is replayed
+  // in the backend VM so the plugin moves and saves its widget exactly as in RisuAI.
+  const PLUGIN_WIDGET_STAGE_SEL = '#chatEndPluginCtrl [data-rs-rw-plugin], #chatPinnedPluginCtrl [data-rs-rw-plugin]';
+  const pluginWidgetDrag = { active: null, suppressClickUntil: 0 };
+
+  function findFixedPluginWidget(target, stage) {
+    let el = target;
+    while (el && el !== stage && el.nodeType === 1) {
+      if (getComputedStyle(el).position === 'fixed') return el;
+      el = el.parentElement;
+    }
+    return null;
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const t = e.target;
+    const stage = t && t.closest ? t.closest(PLUGIN_WIDGET_STAGE_SEL) : null;
+    if (!stage || t.closest('input, textarea, select, button, a, [role="button"]')) return;
+    const widget = findFixedPluginWidget(t, stage);
+    if (!widget) return;
+    pluginWidgetDrag.active = {
+      stage, widget, target: t, pointerId: e.pointerId,
+      startX: e.clientX, startY: e.clientY, endX: e.clientX, endY: e.clientY, moved: false,
+    };
+  }, true);
+
+  document.addEventListener('pointermove', (e) => {
+    const d = pluginWidgetDrag.active;
+    if (!d || e.pointerId !== d.pointerId) return;
+    d.endX = e.clientX;
+    d.endY = e.clientY;
+    const dx = d.endX - d.startX;
+    const dy = d.endY - d.startY;
+    if (!d.moved && Math.abs(dx) <= 5 && Math.abs(dy) <= 5) return;
+    if (!d.moved) {
+      d.moved = true;
+      try { d.target.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+    d.widget.style.translate = dx + 'px ' + dy + 'px';
+    e.preventDefault();
+  }, { capture: true, passive: false });
+
+  async function finishPluginWidgetDrag(e, cancelled) {
+    const d = pluginWidgetDrag.active;
+    if (!d || (e && e.pointerId !== d.pointerId)) return;
+    pluginWidgetDrag.active = null;
+    if (!d.moved) return;
+    pluginWidgetDrag.suppressClickUntil = Date.now() + 600;
+    if (cancelled) {
+      d.widget.style.translate = '';
+      return;
+    }
+    const pName = d.stage.getAttribute('data-rs-plugin-raw') || d.stage.getAttribute('data-rs-rw-plugin');
+    const meta = collectAmElementMeta(d.target);
+    try {
+      const res = await api('/api/plugins/root-drag', {
+        method: 'POST',
+        body: JSON.stringify({
+          pluginName: pName,
+          selector: d.target.id ? '#' + d.target.id.replace(/[^a-zA-Z0-9_-]/g, '') : '',
+          countNode: d.target.getAttribute('data-am-count-node') || '',
+          actionHtml: meta.actionHtml,
+          dataset: meta.dataset,
+          textContent: meta.textContent,
+          ariaLabel: meta.ariaLabel,
+          title: meta.title,
+          className: meta.className,
+          siblingIndex: meta.siblingIndex,
+          startX: d.startX,
+          startY: d.startY,
+          endX: d.endX,
+          endY: d.endY,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        }),
+      });
+      if (res && res.pluginFloatingUi) {
+        latestPluginFloatingUi = res.pluginFloatingUi;
+        renderChatFloatingControls(true);
+      }
+      if (!res || !res.matchedLive) d.widget.style.translate = '';
+    } catch (err) {
+      d.widget.style.translate = '';
+      toast('위젯 이동 실패: ' + (err && err.message ? err.message : '오류'));
+    }
+  }
+
+  document.addEventListener('pointerup', (e) => { void finishPluginWidgetDrag(e, false); }, true);
+  document.addEventListener('pointercancel', (e) => { void finishPluginWidgetDrag(e, true); }, true);
+  document.addEventListener('click', (e) => {
+    if (Date.now() > pluginWidgetDrag.suppressClickUntil) return;
+    if (e.target && e.target.closest && e.target.closest(PLUGIN_WIDGET_STAGE_SEL)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
   async function sendPluginRootInteraction(target, stage, eventType = 'click') {
     const pName = stage.getAttribute('data-rs-plugin-raw') || stage.getAttribute('data-rs-rw-plugin');
     if (!pName || !target || target === stage) return;
@@ -22718,6 +23132,10 @@ function renderWebApp() {
     if (res && res.snapshot && lastState) {
       if (typeof res.snapshotVersion === 'number') knownSnapshotVer = res.snapshotVersion;
       applyState({ ...lastState, snapshot: res.snapshot, snapshotVersion: res.snapshotVersion ?? lastState.snapshotVersion });
+    }
+    if (res && res.openPluginGui && res.openPluginGui.pluginName && eventType === 'click') {
+      await openPluginContainerView(res.openPluginGui.pluginName);
+      return;
     }
     if (activeActionOverlayPlugin) {
       if (res && res.activeOverlay && res.activeOverlay.html) {
@@ -27700,7 +28118,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             if (!requireAuth(req, res)) return;
             try {
                 const body = JSON.parse((await readBody(req)) || '{}');
-                const out = await pluginAdapter.openLiveBackendGui(body.pluginName, body.entryId || '');
+                const out = await pluginAdapter.openLiveBackendGui(body.pluginName, body.entryId || '', { attach: Boolean(body.attach) });
                 return sendJson(res, 200, out, req);
             } catch (e) {
                 return sendJson(res, 400, { error: e && e.message ? e.message : String(e) }, req);
@@ -27720,6 +28138,12 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     fireClick: Boolean(body.fireClick),
                     x: body.x,
                     y: body.y,
+                    key: typeof body.key === 'string' ? body.key.slice(0, 32) : '',
+                    code: typeof body.code === 'string' ? body.code.slice(0, 32) : '',
+                    altKey: Boolean(body.altKey),
+                    ctrlKey: Boolean(body.ctrlKey),
+                    metaKey: Boolean(body.metaKey),
+                    shiftKey: Boolean(body.shiftKey),
                 });
                 return sendJson(res, 200, out, req);
             } catch (e) {
@@ -27731,13 +28155,52 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             if (!requireAuth(req, res)) return;
             try {
                 const body = JSON.parse((await readBody(req)) || '{}');
-                const out = pluginAdapter.closeLiveBackendGui(body.pluginName);
+                const out = await pluginAdapter.closeLiveBackendGui(body.pluginName);
                 const rawUi = typeof pluginAdapter.getFloatingUiState === 'function' ? pluginAdapter.getFloatingUiState() : null;
                 const pluginFloatingUi = rawUi ? await resolvePluginUiAssets(rawUi, pluginAdapter, state.baseSnapshot) : null;
                 return sendJson(res, 200, { ...out, ...(pluginFloatingUi ? { pluginFloatingUi } : {}) }, req);
             } catch (e) {
                 return sendJson(res, 400, { error: e && e.message ? e.message : String(e) }, req);
             }
+        }
+
+        if (pathname === '/api/plugins/live-gui-poll' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const out = typeof pluginAdapter.pollLiveBackendGui === 'function'
+                    ? await pluginAdapter.pollLiveBackendGui(body.pluginName)
+                    : { ok: false, closed: true };
+                return sendJson(res, 200, out, req);
+            } catch (e) {
+                return sendJson(res, 400, { error: e && e.message ? e.message : String(e) }, req);
+            }
+        }
+
+        // Plugin VM object URLs (URL.createObjectURL inside the backend sandbox), rewritten
+        // by the adapter to /api/plugins/vm-blob/<128-bit random id>. The sandboxed live GUI
+        // viewer never loads these itself; the authenticated parent page fetches them for it.
+        const vmBlobMatch = req.method === 'GET' && pathname.match(/^\/api\/plugins\/vm-blob\/([a-f0-9]{32})$/);
+        if (vmBlobMatch) {
+            if (!requireAssetAuth(req, res)) return;
+            const blob = typeof pluginAdapter.readVmObjectUrl === 'function'
+                ? await pluginAdapter.readVmObjectUrl(vmBlobMatch[1]).catch(() => null)
+                : null;
+            if (!blob || !blob.buffer || !blob.buffer.length) {
+                res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ error: 'Not found' }));
+                return;
+            }
+            const safeMime = /^(?:image\/(?:png|jpeg|gif|webp|avif|bmp)|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+)$/i.test(blob.mime) ? blob.mime : 'application/octet-stream';
+            res.writeHead(200, {
+                'Content-Type': safeMime,
+                'Content-Length': String(blob.buffer.length),
+                'Cache-Control': 'private, max-age=3600',
+                'X-Content-Type-Options': 'nosniff',
+                'Content-Security-Policy': "default-src 'none'; sandbox",
+            });
+            res.end(blob.buffer);
+            return;
         }
 
         if (pathname === '/api/plugins/runtime-recall' && req.method === 'GET') {
@@ -27842,6 +28305,40 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             }
         }
 
+        if (pathname === '/api/plugins/root-drag' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+                const out = await pluginAdapter.dispatchRootWidgetDrag({
+                    pluginName: String(body.pluginName || ''),
+                    selector: String(body.selector || ''),
+                    countNode: String(body.countNode || ''),
+                    actionHtml: String(body.actionHtml || ''),
+                    dataset: (body.dataset && typeof body.dataset === 'object') ? body.dataset : {},
+                    textContent: String(body.textContent || ''),
+                    ariaLabel: String(body.ariaLabel || ''),
+                    title: String(body.title || ''),
+                    className: String(body.className || ''),
+                    siblingIndex: Number.isInteger(Number(body.siblingIndex)) ? Number(body.siblingIndex) : -1,
+                    startX: num(body.startX),
+                    startY: num(body.startY),
+                    endX: num(body.endX),
+                    endY: num(body.endY),
+                    viewportWidth: num(body.viewportWidth),
+                    viewportHeight: num(body.viewportHeight),
+                });
+                const resolvedFloatingUi = await resolvePluginUiAssets(
+                    pluginAdapter.getFloatingUiState(),
+                    pluginAdapter,
+                    state.baseSnapshot
+                );
+                return sendJson(res, 200, { ok: true, ...out, pluginFloatingUi: resolvedFloatingUi }, req);
+            } catch (e) {
+                return sendJson(res, 400, { error: e && e.message ? e.message : String(e) }, req);
+            }
+        }
+
         if (pathname === '/api/plugins/root-click' && req.method === 'POST') {
             if (!requireAuth(req, res)) return;
             try {
@@ -27872,8 +28369,12 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 if (out.dbMutated && hostRpc.isConnected()) {
                     await waitForSnapshotBump(prevVer, 260);
                 }
-                if (out.dbMutated || out.surfaceMutated || pluginAdapter.hasEditDisplayHandlers()) {
+                if (out.dbMutated || out.surfaceMutated) {
                     await refreshDisplaySnapshot();
+                } else if (pluginAdapter.hasEditDisplayHandlers()) {
+                    // Display handlers may depend on plugin state the click changed, but a
+                    // full rebuild must not delay the reply (e.g. opening a plugin window).
+                    scheduleSurfaceSnapshotRefresh(60);
                 }
                 const resolvedActiveOverlay = out.activeOverlay
                     ? await resolvePluginUiAssets(out.activeOverlay, pluginAdapter, state.baseSnapshot)
@@ -27919,6 +28420,8 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                             chatObj: tCtx.chatObj,
                             triggerName: trigger,
                             promptAnswers,
+                            personaName: resolveActivePersonaName(state.baseSnapshot, state.catalog),
+                            personaPrompt: modulePersonaFromSnap(state.snapshot).personaPrompt,
                         });
                         if (trigRes && trigRes.handled) {
                             if (trigRes.pause) {
@@ -27997,6 +28500,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                         charObj: tCtx.charObj,
                         chatObj: tCtx.chatObj,
                         personaName: resolveActivePersonaName(state.baseSnapshot, state.catalog),
+                        personaPrompt: modulePersonaFromSnap(state.snapshot).personaPrompt,
                         kind: body.kind === 'form' ? 'form' : 'button',
                         code: String(body.code || ''),
                         key: String(body.key || ''),

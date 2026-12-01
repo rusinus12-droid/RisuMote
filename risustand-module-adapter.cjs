@@ -406,6 +406,17 @@ function normalizePromptMessagesFromLua(promptJson) {
     return out;
 }
 
+function estimateTokenCount(value) {
+    const s = String(value ?? '');
+    let ascii = 0;
+    let other = 0;
+    for (let i = 0; i < s.length; i += 1) {
+        if (s.charCodeAt(i) < 128) ascii += 1;
+        else other += 1;
+    }
+    return Math.ceil(ascii / 4 + other);
+}
+
 function luaOptionsObjToArray(val) {
     if (Array.isArray(val)) return val.map((x) => String(x ?? ''));
     if (val && typeof val === 'object') {
@@ -660,6 +671,17 @@ function createModuleAdapter({
         // Character & chat metadata
         engine.global.set('getName', () => String((activeCtx.charObj && activeCtx.charObj.name) || 'Character'));
         engine.global.set('getPersonaName', () => String((activeCtx.personaName) || 'User'));
+        engine.global.set('getPersonaDescription', () => runCbs(String(activeCtx.personaPrompt || '')));
+        engine.global.set('getCharacterName', () => String((activeCtx.charObj && activeCtx.charObj.name) || 'Character'));
+        engine.global.set('getCharacterDescription', () => String((activeCtx.charObj && activeCtx.charObj.desc) || ''));
+        engine.global.set('getBackgroundEmbedding', () => String((activeCtx.charObj && activeCtx.charObj.backgroundHTML) || ''));
+        // RisuAI counts with the active model's tokenizer; modules use it to budget context
+        // (e.g. Lightboard trims its log window by it). Use a conservative estimate:
+        // ~4 ASCII chars per token, ~1 token per non-ASCII (Hangul/CJK) character.
+        engine.global.set('getTokens', async (_id, value) => estimateTokenCount(value));
+        engine.global.set('logMain', (value) => {
+            console.log(`[Module:${entry.sourceName}]`, String(value ?? ''));
+        });
         engine.global.set('setName', (_id, val) => {
             if (activeCtx.charObj) activeCtx.charObj.name = String(val ?? '');
         });
@@ -1023,12 +1045,20 @@ function createModuleAdapter({
             });
         });
 
+        // RisuAI parity: without low-level access generateImage returns nothing (modules such as
+        // Lightboard check for that), and a failed generation raises alertError with the real
+        // cause before returning an error string.
+        const reportImageFailure = (message) => {
+            const text = String(message || 'Image generation failed');
+            onTriggerNotice({ kind: 'alert_error', title: entry.sourceName, message: `이미지 생성 실패: ${text}` });
+            return `Error: ${text}`;
+        };
         engine.global.set('generateImage', async (_id, positive, negative, optionsArg) => {
             if (!stateHolder.allowLowLevel) {
-                return 'Error: Low level access is required';
+                return undefined;
             }
             if (!imageProvider || typeof imageProvider.generateInlay !== 'function') {
-                return 'Error: Image generation provider is not configured';
+                return reportImageFailure('이미지 생성 제공자가 설정되지 않았습니다.');
             }
             let opts = {};
             if (typeof optionsArg === 'string') {
@@ -1044,9 +1074,10 @@ function createModuleAdapter({
                         options: opts,
                         charObj: activeCtx.charObj,
                     });
+                    if (!res || !res.inlayToken) return reportImageFailure('');
                     return res.inlayToken;
                 } catch (e) {
-                    return `Error: ${e && e.message ? e.message : String(e)}`;
+                    return reportImageFailure(e && e.message ? e.message : String(e));
                 }
             });
         });
@@ -1069,13 +1100,34 @@ function createModuleAdapter({
         }
     }
 
-    async function prepareTurn({ charIndex, chatIndex, charObj, chatObj, modulesOverride = null, globalVarsOverride = null, onSyncBack = null, personaName = 'User' } = {}) {
+    // A display pass (runDisplayLuaForSnapshot) temporarily installs its own context and
+    // restores the previous one afterwards. Turns must never start while one is running,
+    // or the restore would clobber the turn's context and every trigger of that turn
+    // (onOutput etc.) would silently see "no active turn".
+    let displayPassPromise = null;
+    let turnsStarting = 0;
+
+    async function prepareTurn(opts = {}) {
+        turnsStarting += 1;
+        try {
+            return await buildTurnContext(opts, { waitForDisplayPass: true });
+        } finally {
+            turnsStarting -= 1;
+        }
+    }
+
+    async function buildTurnContext({ charIndex, chatIndex, charObj, chatObj, modulesOverride = null, globalVarsOverride = null, onSyncBack = null, personaName = 'User', personaPrompt = '' } = {}, { waitForDisplayPass = false } = {}) {
         const modPayload = Array.isArray(modulesOverride)
             ? { modules: modulesOverride, globalChatVariables: globalVarsOverride || {} }
             : await loadActiveModulesForTurn(charIndex, chatIndex);
 
         if (charObj && modPayload && modPayload.charLowLevelAccess && charObj.lowLevelAccess === undefined) {
             charObj.lowLevelAccess = true;
+        }
+        if (waitForDisplayPass) {
+            while (displayPassPromise) {
+                try { await displayPassPromise; } catch (_) {}
+            }
         }
         activeCtx = {
             active: true,
@@ -1086,6 +1138,7 @@ function createModuleAdapter({
             modules: Array.isArray(modPayload.modules) ? modPayload.modules : [],
             globalVars: {},
             personaName: String((charObj && charObj.personaName) || personaName || 'User'),
+            personaPrompt: String(personaPrompt || ''),
             stopSending: false,
             needsDisplayRefresh: false,
             syncToSharedTurn: onSyncBack,
@@ -1290,11 +1343,13 @@ function createModuleAdapter({
         modulesOverride = null,
         triggerName = '',
         promptAnswers = [],
+        personaName = undefined,
+        personaPrompt = '',
     } = {}) {
         const target = String(triggerName || '').trim();
         if (!target) return { handled: false, pause: null, chatObj, charObj };
         const wasActive = activeCtx.active;
-        await prepareTurn({ charIndex, chatIndex, charObj, chatObj, modulesOverride });
+        await prepareTurn({ charIndex, chatIndex, charObj, chatObj, modulesOverride, ...(personaName ? { personaName } : {}), personaPrompt });
         activeCtx.promptState = {
             active: true,
             cursor: 0,
@@ -1410,9 +1465,9 @@ function createModuleAdapter({
         }
     }
 
-    async function runInteraction({ charIndex, chatIndex, charObj, chatObj, modulesOverride = null, personaName = undefined, kind = 'button', code = '', key = '', formValues = {} } = {}) {
+    async function runInteraction({ charIndex, chatIndex, charObj, chatObj, modulesOverride = null, personaName = undefined, personaPrompt = '', kind = 'button', code = '', key = '', formValues = {} } = {}) {
         const wasActive = activeCtx.active;
-        await prepareTurn({ charIndex, chatIndex, charObj, chatObj, modulesOverride, ...(personaName ? { personaName } : {}) });
+        await prepareTurn({ charIndex, chatIndex, charObj, chatObj, modulesOverride, ...(personaName ? { personaName } : {}), personaPrompt });
         try {
             const res = kind === 'form'
                 ? await runTriggerMode('onFormSubmit', { meta: { key, formValues } })
@@ -1469,7 +1524,10 @@ function createModuleAdapter({
     }
 
     async function runDisplayLuaForSnapshot(baseSnap, messages = null, opts = {}) {
-        if (!isRpcConnected() || activeCtx.active || !baseSnap || typeof baseSnap !== 'object') return null;
+        while (displayPassPromise) {
+            try { await displayPassPromise; } catch (_) {}
+        }
+        if (!isRpcConnected() || activeCtx.active || turnsStarting > 0 || !baseSnap || typeof baseSnap !== 'object') return null;
         const msgList = Array.isArray(messages) ? messages : baseSnap.messages;
         if (!Array.isArray(msgList) || !msgList.length) return null;
         const cIdx = Number(baseSnap.charIndex ?? -1);
@@ -1499,6 +1557,7 @@ function createModuleAdapter({
                 let charObj = null;
                 let mods = [];
                 let globalChatVariables = {};
+                let globalDisplayScripts = [];
                 let bundle = null;
                 try {
                     bundle = await hostRpc.invoke('db.getDisplayLuaBundle', [cIdx, chIdx], 10000);
@@ -1508,6 +1567,7 @@ function createModuleAdapter({
                     mods = Array.isArray(bundle.modules) ? bundle.modules : [];
                     globalChatVariables = (bundle.globalChatVariables && typeof bundle.globalChatVariables === 'object') ? bundle.globalChatVariables : {};
                     bundledChat = bundle.chatObj || null;
+                    globalDisplayScripts = Array.isArray(bundle.globalDisplayScripts) ? bundle.globalDisplayScripts : [];
                 } else {
                     const [modPayload, fetchedChar] = await Promise.all([
                         hostRpc.invoke('db.getActiveModules', [cIdx, chIdx], 10000),
@@ -1519,12 +1579,31 @@ function createModuleAdapter({
                 }
                 const entries = collectTriggerLuaEntries(charObj, mods);
                 const hasLuaEditDisplay = entries.some((e) => /listenEdit/i.test(String((e && e.code) || '')));
+                // The display bundle omits module lorebooks to stay light, but display handlers
+                // that read lorebooks (e.g. Lightboard loading `lightboard-prelude` via
+                // getLoreBooks) need them, so merge them in from the full module list.
+                const needsLore = hasLuaEditDisplay
+                    && entries.some((e) => /getLoreBooks|loadLoreBooks|getPriorityLoreBook/.test(String((e && e.code) || '')))
+                    && mods.some((m) => m && !Array.isArray(m.lorebook));
+                if (needsLore) {
+                    try {
+                        const full = await hostRpc.invoke('db.getActiveModules', [cIdx, chIdx], 10000);
+                        const byId = new Map(((full && Array.isArray(full.modules)) ? full.modules : []).map((m) => [String(m && m.id), m]));
+                        mods = mods.map((m) => {
+                            const f = m ? byId.get(String(m.id)) : null;
+                            return (f && Array.isArray(f.lorebook)) ? { ...m, lorebook: f.lorebook } : m;
+                        });
+                    } catch (err) {
+                        console.warn('[ModuleAdapter] display lorebook fetch error:', err && err.message ? err.message : err);
+                    }
+                }
                 cached = {
                     key: cacheKey,
                     at: now,
                     charObj,
                     modules: mods,
                     globalChatVariables,
+                    globalDisplayScripts,
                     assetPathsByName: buildAssetPathIndex(charObj, mods),
                     hasLuaEditDisplay,
                 };
@@ -1580,9 +1659,20 @@ function createModuleAdapter({
             }
         }
 
+        // Metadata fetching above awaited RPCs: a turn may have begun meanwhile.
+        if (activeCtx.active || turnsStarting > 0 || displayPassPromise) return null;
+        const displayRun = runDisplayPassSegment();
+        displayPassPromise = displayRun;
+        try {
+            return await displayRun;
+        } finally {
+            if (displayPassPromise === displayRun) displayPassPromise = null;
+        }
+
+        async function runDisplayPassSegment() {
         const prevCtx = activeCtx;
         try {
-            await prepareTurn({
+            await buildTurnContext({
                 charIndex: cIdx,
                 chatIndex: chIdx,
                 charObj: cached.charObj,
@@ -1590,6 +1680,7 @@ function createModuleAdapter({
                 modulesOverride: cached.modules,
                 globalVarsOverride: cached.globalChatVariables,
                 personaName: (opts && opts.personaName) || (baseSnap.charContext && baseSnap.charContext.personaName) || baseSnap.personaName || 'User',
+                personaPrompt: (baseSnap.charContext && baseSnap.charContext.personaPrompt) || '',
             });
             let anyHandler = false;
             for (const entry of entries) {
@@ -1612,25 +1703,38 @@ function createModuleAdapter({
                 return null;
             }
 
+            // RisuAI order (processScriptFull): Lua editDisplay sees the stored message first and
+            // the display regex runs on its output. The bridge's html already went through the
+            // regex, so Lua runs on `raw` and the regex is re-applied here; messages the Lua
+            // leaves untouched keep the bridge html.
+            const displayScripts = [...(cached.globalDisplayScripts || []), ...getAllMergedScripts()];
+            const lastMsgId = Math.max(0, (Array.isArray(chatClone.message) ? chatClone.message.length : 0) - 1);
             const htmlByIndex = Object.create(null);
             let changedCount = 0;
             for (const m of msgList) {
                 if (!m || typeof m !== 'object') continue;
-                const baseHtml = String(m.html || m.raw || m.text || '');
-                if (!baseHtml) continue;
-                const transformed = await runEditPhase('editDisplay', baseHtml, {
-                    index: Number(m.index ?? 0),
+                const raw = typeof m.raw === 'string' ? m.raw : '';
+                const source = raw || String(m.html || m.text || '');
+                if (!source) continue;
+                const msgIndex = Number(m.index ?? 0);
+                const transformed = await runEditPhase('editDisplay', source, {
+                    index: msgIndex,
                     role: m.role || 'char',
                     chatId: m.chatId || '',
                 }, { skipRegex: true });
-                if (typeof transformed === 'string' && transformed !== baseHtml) {
-                    htmlByIndex[m.index] = transformed;
+                if (typeof transformed !== 'string' || transformed === source) continue;
+                const finalHtml = raw
+                    ? runRegexScripts('editdisplay', transformed, displayScripts, (t) => runCbs(t, msgIndex, lastMsgId))
+                    : transformed;
+                if (finalHtml !== String(m.html || '')) {
+                    htmlByIndex[m.index] = finalHtml;
                     changedCount += 1;
                 }
             }
             return changedCount > 0 ? { htmlByIndex, assetPathsByName: cached.assetPathsByName || {} } : null;
         } finally {
             activeCtx = prevCtx;
+        }
         }
     }
 

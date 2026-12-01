@@ -1426,7 +1426,7 @@ test('sandbox DOM globals support Element/HTMLElement/HTMLButtonElement instance
             script: `
 //@name sync_dom_plugin
 //@display-name Sync DOM Plugin
-//@api 3.0
+//@api 2.1
 (() => {
   const parsed = new DOMParser().parseFromString('<div class="wrap"><span id="hi">ok</span></div>', 'text/html');
   const ce = new CustomEvent('ping', { detail: { ok: true } });
@@ -1481,7 +1481,7 @@ test('sandbox DOM globals support Element/HTMLElement/HTMLButtonElement instance
             script: `
 //@name throwing_plugin
 //@display-name Throwing Plugin
-//@api 3.0
+//@api 2.1
 (() => {
   document.addEventListener('click', () => {
     throw new Error('simulated listener boom');
@@ -3062,7 +3062,7 @@ test('Live GUI supports nested e.currentTarget sidebar nav, capture/stopPropagat
         assert.equal(selChecks.exactId, true);
 
         // Also verify async wrapSafeElement child/sibling traversal + replaceChildren on mockDom
-        const mockDom = adapter._debug.pluginDoms.get('live_gui_parity_fast_test');
+        const mockDom = adapter._debug.pluginFrameDoms.get('live_gui_parity_fast_test');
         const asyncFlow = await mockDom.asyncDoc.getElementById('pipeline-flow');
         assert.ok(asyncFlow && asyncFlow.firstChild && asyncFlow.children.length >= 5);
         const asyncTmp = await mockDom.asyncDoc.createElement('div');
@@ -3220,11 +3220,13 @@ risuai.registerSetting('Scale Perf', () => {
         const openRes = await adapter.openLiveBackendGui('live_gui_scale_perf_test');
         assert.equal(openRes.ok, true);
 
-        const mockDom = adapter._debug.pluginDoms.get('live_gui_scale_perf_test');
+        const rootDom = adapter._debug.pluginDoms.get('live_gui_scale_perf_test');
+        const mockDom = adapter._debug.pluginFrameDoms.get('live_gui_scale_perf_test');
+        assert.notEqual(rootDom, mockDom, 'API v3 plugin document must be separate from the RisuAI root document');
         // Non-observer plugin must NOT get 200 chat messages synced into its chatScreen
-        assert.equal(mockDom.chatScreen.childNodes.length, 0, 'syncAndProjectChatSurface must skip non-observer plugins');
+        assert.equal(rootDom.chatScreen.childNodes.length, 0, 'syncAndProjectChatSurface must skip non-observer plugins');
         // Now explicitly populate chatScreen with 200 messages anyway to verify O(1)/early-exit DOM perf under load
-        mockDom.syncChatMessages(msgs);
+        rootDom.syncChatMessages(msgs);
 
         // Verify lazy .style sync after setAttribute('style', ...) before .style access
         const lazyStyleEl = mockDom.syncDoc.createElement('div');
@@ -3304,9 +3306,11 @@ document.body.appendChild(modal);
 `,
         });
 
-        const mockDom = adapter._debug.pluginDoms.get('live_gui_index_test');
+        const mockDom = adapter._debug.pluginFrameDoms.get('live_gui_index_test');
         assert.ok(mockDom, 'mockDom must exist');
-        const { syncDoc, chatScreen } = mockDom;
+        const { syncDoc } = mockDom;
+        const rootDom = adapter._debug.pluginDoms.get('live_gui_index_test');
+        const { chatScreen } = rootDom;
         const modal = syncDoc.getElementById('index-modal');
         assert.ok(modal, 'index-modal must exist');
 
@@ -3374,11 +3378,11 @@ document.body.appendChild(modal);
         assert.equal(syncDoc.querySelector('[data-mode="mixed" i]'), ciEl);
 
         // 6) Asset Maid x-risu- prefix compatibility inside chatScreen
-        const rowEl = syncDoc.createElement('div');
+        const rowEl = rootDom.syncDoc.createElement('div');
         rowEl.className = 'am-chip';
         rowEl._rsAllowRisuPrefixMatch = true;
         chatScreen.appendChild(rowEl);
-        assert.equal(syncDoc.querySelector('.x-risu-am-chip'), rowEl);
+        assert.equal(rootDom.syncDoc.querySelector('.x-risu-am-chip'), rowEl);
         assert.equal(chatScreen.querySelector('.x-risu-am-chip'), rowEl);
     } finally {
         await adapter.dispose();
@@ -3586,3 +3590,311 @@ test('Plugin adapter parseRisuChat, CBS-safe editprocess, and real ARAYA v0.3.0 
     }
 });
 
+
+test('API v3 plugin document is separate from the RisuAI root document: React-style body.replaceChildren in the container keeps the chat surface alive', async () => {
+    const adapter = adapterMod.createPluginAdapter({
+        persistDisabled: true,
+        getBackendConfig: () => ({ backendPlugins: {} }),
+        saveBackendConfig: () => {},
+        hostRpc: { isConnected: () => true, invoke: async () => null },
+    });
+    try {
+        await adapter.addCustomPlugin({
+            filename: 'frame_split_test.js',
+            enabled: true,
+            script: `//@name frame_split_test
+//@display-name Frame Split Test
+//@api 3.0
+(async () => {
+  const root = await risuai.getRootDocument();
+  let clicks = 0;
+  const obs = await risuai.createMutationObserver(async () => {
+    const imgs = await root.querySelectorAll('.chattext img.zoomable:not([data-seen])');
+    for (let i = 0; i < await imgs.length(); i += 1) {
+      const img = await imgs.at(i);
+      await img.setAttribute('data-seen', '1');
+      await img.setAttribute('src', new URL('/api/asset/abc', location.href).href);
+    }
+  });
+  const body = await root.querySelector('body');
+  await obs.observe(body, { childList: true, subtree: true });
+  await root.addEventListener('click', async (ev) => {
+    const t = ev.target;
+    const hit = t && t.closest ? await t.closest('img.zoomable') : null;
+    if (!hit) return;
+    clicks += 1;
+    // Like React's createRoot host: the plugin owns its *own* document body.
+    const host = document.createElement('div');
+    host.id = 'viewer-root';
+    host.innerHTML = '<div role="dialog" aria-label="viewer"><span id="click-count">' + clicks + '</span><button type="button" aria-label="닫기" id="viewer-close">x</button></div>';
+    document.body.replaceChildren(host);
+    host.querySelector('#viewer-close').addEventListener('click', () => {
+      document.body.replaceChildren();
+      risuai.hideContainer();
+    });
+    await risuai.showContainer('fullscreen');
+  });
+})();
+`,
+        });
+
+        const snap = {
+            charIndex: 0,
+            chatIndex: 0,
+            chatUuid: 'chat-split',
+            messages: [{ index: 0, role: 'char', chatId: 'm-split', html: '<p>hi</p><img class="zoomable" src="x.png">' }],
+        };
+        let proj = await adapter.syncAndProjectChatSurface(snap);
+        await waitUntil(async () => {
+            proj = await adapter.syncAndProjectChatSurface(snap);
+            return (proj.bodyHtmlByChatId['m-split'] || '').includes('data-seen');
+        });
+        assert.ok(proj.bodyHtmlByChatId['m-split'].includes('src="/api/asset/abc"'), 'URLs absolutized against the VM mock origin must be made relative again');
+        assert.ok(!proj.bodyHtmlByChatId['m-split'].includes('risuai.local'));
+
+        const rootDom = adapter._debug.pluginDoms.get('frame_split_test');
+        const frameDom = adapter._debug.pluginFrameDoms.get('frame_split_test');
+        assert.notEqual(rootDom, frameDom);
+        assert.equal(frameDom.syncDoc.querySelector('.default-chat-screen'), null, 'plugin iframe document has no chat screen');
+
+        const clickRes = await adapter.dispatchSurfaceAction({
+            charIndex: 0, chatIndex: 0, msgIndex: 0, chatId: 'm-split',
+            actionHtml: '<img class="zoomable" data-seen="1">', dataset: { 'data-seen': '1' }, className: 'zoomable',
+        });
+        assert.equal(clickRes.openPluginGui && clickRes.openPluginGui.pluginName, 'frame_split_test', 'showContainer during a surface action must ask the client to show the container');
+        assert.ok(rootDom.chatScreen.parentNode, 'chat screen must stay attached to the root document');
+        assert.ok(frameDom.syncDoc.getElementById('viewer-root'));
+
+        // Attached view: shows the plugin-opened container as-is, without running any setting entry.
+        const open = await adapter.openLiveBackendGui('frame_split_test', '', { attach: true });
+        assert.equal(open.attached, true);
+        assert.equal(open.closed, false);
+        assert.ok(open.html.includes('id="click-count"'));
+        assert.ok(open.html.includes('>1<'));
+        assert.equal(adapter.getFloatingUiState().containers.length, 1);
+        const poll = await adapter.pollLiveBackendGui('frame_split_test');
+        assert.equal(poll.unchanged, true);
+
+        // A second click still reaches the live chat surface (it was not wiped by the viewer).
+        await adapter.dispatchSurfaceAction({
+            charIndex: 0, chatIndex: 0, msgIndex: 0, chatId: 'm-split',
+            actionHtml: '<img class="zoomable" data-seen="1">', dataset: { 'data-seen': '1' }, className: 'zoomable',
+        });
+        const poll2 = await adapter.pollLiveBackendGui('frame_split_test');
+        assert.equal(poll2.unchanged, false);
+        assert.ok(poll2.html.includes('>2<'));
+
+        // Closing an attached container presses the plugin's own close control.
+        const closed = await adapter.closeLiveBackendGui('frame_split_test');
+        assert.equal(closed.attached, true);
+        assert.equal(frameDom.syncDoc.getElementById('viewer-root'), null, 'plugin close handler must have run');
+        assert.equal(adapter.getFloatingUiState().containers.length, 0);
+    } finally {
+        await adapter.dispose();
+    }
+});
+
+test('Root widget drag replays the pointer gesture on the live widget: a moved drag repositions it (clamped to the client viewport) without opening the container, a tap still opens it', async () => {
+    const adapter = adapterMod.createPluginAdapter({
+        persistDisabled: true,
+        getBackendConfig: () => ({ backendPlugins: {} }),
+        saveBackendConfig: () => {},
+        hostRpc: { isConnected: () => true, invoke: async () => null },
+    });
+    try {
+        // Same shape as Anchan Cache Guard's floating avatar: pointerdown on the avatar,
+        // pointermove/pointerup on the root document, tap (no movement) opens the dashboard.
+        await adapter.addCustomPlugin({
+            filename: 'drag_widget_test.js',
+            enabled: true,
+            script: `//@name drag_widget_test
+//@display-name Drag Widget Test
+//@api 3.0
+(async () => {
+  const root = await risuai.getRootDocument();
+  const body = await root.querySelector('body');
+  const widget = await root.createElement('div');
+  await widget.setAttribute('x-drag-root', '1');
+  let right = 20;
+  let bottom = 20;
+  const place = async () => {
+    await widget.setStyleAttribute('position:fixed;right:' + right + 'px;bottom:' + bottom + 'px;');
+  };
+  await place();
+  const avatar = await root.createElement('div');
+  await avatar.setAttribute('x-drag-avatar', '1');
+  await avatar.setTextContent('A');
+  await widget.appendChild(avatar);
+  await body.appendChild(widget);
+  let dragging = false;
+  let moved = false;
+  let sx = 0; let sy = 0; let sr = 0; let sb = 0;
+  let vp = { width: 1024, height: 768 };
+  await avatar.addEventListener('pointerdown', async (ev) => {
+    dragging = true;
+    moved = false;
+    sx = Number(ev.clientX) || 0;
+    sy = Number(ev.clientY) || 0;
+    sr = right;
+    sb = bottom;
+    const r = await body.getBoundingClientRect();
+    if (r && r.width > 100 && r.height > 100) vp = { width: r.width, height: r.height };
+  });
+  await root.addEventListener('pointermove', async (ev) => {
+    if (!dragging) return;
+    const dx = (Number(ev.clientX) || 0) - sx;
+    const dy = (Number(ev.clientY) || 0) - sy;
+    if (Math.abs(dx) > 5 || Math.abs(dy) > 5) moved = true;
+    if (!moved) return;
+    right = Math.max(8, Math.min(vp.width - 66, sr - dx));
+    bottom = Math.max(8, Math.min(vp.height - 66, sb - dy));
+    await place();
+  });
+  await root.addEventListener('pointerup', async () => {
+    if (!dragging) return;
+    dragging = false;
+    if (!moved) {
+      document.body.innerHTML = '<div role="dialog" aria-label="dashboard">dash</div>';
+      await risuai.showContainer('fullscreen');
+    }
+  });
+})();
+`,
+        });
+
+        const rootDom = adapter._debug.pluginDoms.get('drag_widget_test');
+        await waitUntil(async () => Boolean(rootDom.syncDoc.querySelector('[x-drag-avatar]')));
+        const widgetStyle = () => String(rootDom.syncDoc.querySelector('[x-drag-root]').getAttribute('style') || '');
+        assert.ok(widgetStyle().includes('right:20px;bottom:20px'));
+
+        const drag = await adapter.dispatchRootWidgetDrag({
+            pluginName: 'drag_widget_test',
+            dataset: { 'x-drag-avatar': '1' },
+            startX: 300, startY: 500, endX: 150, endY: 300,
+            viewportWidth: 390, viewportHeight: 844,
+        });
+        assert.equal(drag.ok, true);
+        assert.equal(drag.matchedLive, true);
+        // dx=-150 -> right 170; dy=-200 -> bottom 220 (inside the 390x844 viewport clamp).
+        assert.ok(widgetStyle().includes('right:170px;bottom:220px'), widgetStyle());
+        assert.equal(adapter.getFloatingUiState().containers.length, 0, 'a moved drag must not open the container');
+
+        // Dragging far past the edge clamps against the client viewport passed with the drag.
+        await adapter.dispatchRootWidgetDrag({
+            pluginName: 'drag_widget_test',
+            dataset: { 'x-drag-avatar': '1' },
+            startX: 300, startY: 500, endX: -2000, endY: 600,
+            viewportWidth: 390, viewportHeight: 844,
+        });
+        assert.ok(widgetStyle().includes('right:324px'), widgetStyle());
+
+        // A tap without movement still reaches the plugin's open path.
+        const tap = await adapter.dispatchRootWidgetDrag({
+            pluginName: 'drag_widget_test',
+            dataset: { 'x-drag-avatar': '1' },
+            startX: 100, startY: 100, endX: 101, endY: 101,
+            viewportWidth: 390, viewportHeight: 844,
+        });
+        assert.equal(tap.matchedLive, true);
+        await waitUntil(async () => adapter.getFloatingUiState().containers.length === 1);
+
+        const missing = await adapter.dispatchRootWidgetDrag({ pluginName: 'no_such_plugin', dataset: { 'x-drag-avatar': '1' } });
+        assert.equal(missing.ok, false);
+    } finally {
+        await adapter.dispose();
+    }
+});
+
+test('Sandbox DOM interfaces expose native-like prototype members (Radix Select/Checkbox), DocumentFragment/Text constructors, keyboard events and VM blob URLs', async () => {
+    const adapter = adapterMod.createPluginAdapter({
+        persistDisabled: true,
+        getBackendConfig: () => ({ backendPlugins: {} }),
+        saveBackendConfig: () => {},
+        hostRpc: { isConnected: () => true, invoke: async () => null },
+    });
+    try {
+        await adapter.addCustomPlugin({
+            filename: 'dom_proto_test.js',
+            enabled: true,
+            script: `//@name dom_proto_test
+//@display-name DOM Proto Test
+//@api 3.0
+risuai.registerSetting('Open', async () => {
+  const wrap = document.createElement('div');
+  wrap.id = 'proto-root';
+  wrap.innerHTML = '<select id="sel"><option value="a">A</option><option value="b">B</option></select><input id="chk" type="checkbox"><div id="out"></div><div id="keys"></div>';
+  document.body.appendChild(wrap);
+  const sel = document.getElementById('sel');
+  const chk = document.getElementById('chk');
+  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, 'b');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').set.call(chk, true);
+  const frag = new DocumentFragment();
+  const txt = new Text('hello');
+  frag.appendChild(txt);
+  const blob = new Blob([new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0])], { type: 'image/png' });
+  const url = URL.createObjectURL(blob);
+  const checks = {
+    selValue: sel.value,
+    selGetter: Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').get.call(sel),
+    checked: chk.checked,
+    fragType: frag.nodeType,
+    textType: txt.nodeType,
+    fragText: frag.textContent,
+  };
+  document.getElementById('out').innerHTML = '<img id="blob-img" src="' + url + '">';
+  const checksEl = document.createElement('span');
+  checksEl.id = 'checks';
+  checksEl.setAttribute('data-json', encodeURIComponent(JSON.stringify(checks)));
+  document.getElementById('out').appendChild(checksEl);
+  document.addEventListener('keydown', (e) => {
+    document.getElementById('keys').textContent += e.key + ';';
+    if (e.key === 'ArrowLeft') e.preventDefault();
+  });
+  const root = await risuai.getRootDocument();
+  await root.addEventListener('keydown', (e) => {
+    document.getElementById('keys').textContent += 'root:' + e.key + ';';
+  });
+  await risuai.showContainer();
+});
+`,
+        });
+        await waitUntil(() => adapter.listPlugins().some((p) => p.name === 'dom_proto_test' && p.uiItems.length >= 1));
+        const open = await adapter.openLiveBackendGui('dom_proto_test');
+        const checksJson = (open.html.match(/data-json="([^"]*)"/) || [])[1] || '';
+        const checks = JSON.parse(decodeURIComponent(checksJson));
+        assert.deepEqual(checks, { selValue: 'b', selGetter: 'b', checked: true, fragType: 11, textType: 3, fragText: 'hello' });
+
+        const blobPath = (open.html.match(/src="(\/api\/plugins\/vm-blob\/[a-f0-9]{32})"/) || [])[1];
+        assert.ok(blobPath, 'blob: object URLs must be rewritten to relay vm-blob URLs');
+        assert.ok(!open.html.includes('blob:nodedata'));
+        const blob = await adapter.readVmObjectUrl(blobPath.split('/').pop());
+        assert.equal(blob.mime, 'image/png');
+        assert.equal(blob.buffer.length, 12);
+
+        // Keys reach the plugin document first; unconsumed keys continue to the root document.
+        await adapter.dispatchLiveBackendGuiEvent({ pluginName: 'dom_proto_test', eventType: 'keydown', key: 'ArrowRight', code: 'ArrowRight' });
+        const res = await adapter.dispatchLiveBackendGuiEvent({ pluginName: 'dom_proto_test', eventType: 'keydown', key: 'ArrowLeft', code: 'ArrowLeft' });
+        const keysTxt = (res.html.match(/id="keys"[^>]*>([^<]*)</) || [])[1] || '';
+        assert.equal(keysTxt, 'ArrowRight;root:ArrowRight;ArrowLeft;');
+    } finally {
+        await adapter.dispose();
+    }
+});
+
+test('Relay serves plugin VM blob URLs only to authenticated clients (live GUI viewers proxy them through the parent page)', async () => {
+    const server = relay.createRelayServer({
+        token: 'vmblob-test-tok',
+        configOverride: { persistDisabled: true, backendPlugins: {} },
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    try {
+        const p = '/api/plugins/vm-blob/' + 'a'.repeat(32);
+        const noAuth = await requestHttp(port, { path: p });
+        assert.equal(noAuth.status, 401);
+        const authed = await requestHttp(port, { path: p, headers: { 'X-RisuStand-Token': 'vmblob-test-tok' } });
+        assert.equal(authed.status, 404);
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
