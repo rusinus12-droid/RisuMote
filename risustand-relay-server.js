@@ -154,7 +154,14 @@ function extractArayaRecoverableChats(storagePathOrObj = PLUGIN_STORAGE_PATH) {
             continue;
         }
         if (!manifest || typeof manifest !== 'object') continue;
-        const activeSet = new Set(Array.isArray(manifest.activeChain) ? manifest.activeChain.map(String) : []);
+        // ARAYA's own active set is inheritedIds (memory inherited from a branch source) plus
+        // activeChain (the live chat's turns); everything else is dormant.
+        // The live chain alone sets how far the chat currently reaches.
+        const liveChainSet = new Set(Array.isArray(manifest.activeChain) ? manifest.activeChain.map(String) : []);
+        const activeSet = new Set([
+            ...(Array.isArray(manifest.inheritedIds) ? manifest.inheritedIds.map(String) : []),
+            ...liveChainSet,
+        ]);
         const chunkIds = Array.isArray(manifest.chunkIds) ? manifest.chunkIds : [];
         const allRecords = [];
         for (const cid of chunkIds) {
@@ -183,9 +190,9 @@ function extractArayaRecoverableChats(storagePathOrObj = PLUGIN_STORAGE_PATH) {
         let dormantCount = 0;
         for (const r of allRecords) {
             const tIdx = Number(r.turnIdx);
-            if (activeSet.has(String(r.id))) {
+            if (liveChainSet.has(String(r.id))) {
                 if (Number.isFinite(tIdx) && tIdx > maxActiveTurnIdx) maxActiveTurnIdx = tIdx;
-            } else {
+            } else if (!activeSet.has(String(r.id))) {
                 dormantCount += 1;
             }
         }
@@ -194,6 +201,7 @@ function extractArayaRecoverableChats(storagePathOrObj = PLUGIN_STORAGE_PATH) {
         for (let i = 0; i < allRecords.length; i += 1) {
             const r = allRecords[i];
             if (activeSet.has(String(r.id))) continue;
+            if (String(r.origin || '') === 'inherited') continue;
             const tIdx = Number(r.turnIdx);
             if (!Number.isFinite(tIdx) || tIdx <= maxActiveTurnIdx) continue;
             const rawU = String(r.rawU || '');
@@ -224,7 +232,7 @@ function extractArayaRecoverableChats(storagePathOrObj = PLUGIN_STORAGE_PATH) {
             arayaChatKey: chatKey,
             label,
             baseCharName: normalizeArayaLabelBase(label),
-            activeCount: activeSet.size,
+            activeCount: liveChainSet.size,
             dormantCount,
             maxActiveTurnIdx,
             firstRecoverableTurnIdx: turns[0].turnIdx,
@@ -24998,6 +25006,18 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             const chars = (state.catalog && Array.isArray(state.catalog.characters)) ? state.catalog.characters : [];
             const rawAraya = getCachedArayaRecoverable();
             const arayaRecoverable = [];
+            // Message ids of the chat currently open. ARAYA keeps the previous version of a turn
+            // that was rerolled, regenerated or continued as a dormant record; while (or after) that
+            // turn is written again, its user message is still in the chat, so it is not a lost
+            // turn. The restore endpoint already skips such turns; the banner must agree.
+            const openSnap = state.baseSnapshot || state.snapshot || null;
+            const openChatIds = new Set();
+            if (openSnap && Array.isArray(openSnap.messages)) {
+                for (const m of openSnap.messages) {
+                    const cid = String((m && m.chatId) || '').trim();
+                    if (cid) openChatIds.add(cid);
+                }
+            }
             for (const ar of rawAraya) {
                 const base = String(ar.baseCharName || '').toLowerCase();
                 const matchedChar = chars.find((c) => c && String(c.name || '').trim().toLowerCase() === base)
@@ -25015,12 +25035,22 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                         pcMsgCount = Number(chatHashMatch.msgCount || 0);
                     }
                 }
-                const targetTurnsTotal = Number(ar.lastRecoverableTurnIdx) + 1;
+                let turns = Array.isArray(ar.turns) ? ar.turns : [];
+                const openIsThisChar = Boolean(matchedChar && openSnap && Number(openSnap.charIndex) === Number(matchedChar.index));
+                if (openIsThisChar && openChatIds.size) {
+                    turns = turns.filter((t) => !(Array.isArray(t.msgChatIds) && t.msgChatIds.some((id) => id && openChatIds.has(String(id)))));
+                }
+                if (!turns.length) continue;
+                const firstRecoverableTurnIdx = Number(turns[0].turnIdx);
+                const lastRecoverableTurnIdx = Number(turns[turns.length - 1].turnIdx);
+                const targetTurnsTotal = lastRecoverableTurnIdx + 1;
                 if (pcTurnCount !== null && pcTurnCount >= targetTurnsTotal) {
                     continue;
                 }
                 const disAraya = (chatJournal.dismissedAraya && chatJournal.dismissedAraya[ar.arayaChatKey]) || null;
-                if (disAraya && Number(disAraya.updatedAt) === Number(ar.updatedAt || 0) && Number(disAraya.lastRecoverableTurnIdx) === Number(ar.lastRecoverableTurnIdx)) {
+                // The dismissal stores the scan's full range; a dismissed banner stays hidden until
+                // ARAYA changes or a lost turn beyond that range appears.
+                if (disAraya && Number(disAraya.updatedAt) === Number(ar.updatedAt || 0) && Number(disAraya.lastRecoverableTurnIdx) >= lastRecoverableTurnIdx) {
                     continue;
                 }
                 arayaRecoverable.push({
@@ -25032,9 +25062,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     pcTurnCount,
                     pcMsgCount,
                     activeCount: ar.activeCount,
-                    firstRecoverableTurnIdx: ar.firstRecoverableTurnIdx,
-                    lastRecoverableTurnIdx: ar.lastRecoverableTurnIdx,
-                    recoverableTurnCount: ar.recoverableTurnCount,
+                    firstRecoverableTurnIdx,
+                    lastRecoverableTurnIdx,
+                    recoverableTurnCount: turns.length,
                     updatedAt: ar.updatedAt,
                 });
             }

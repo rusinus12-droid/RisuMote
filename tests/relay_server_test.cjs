@@ -6299,6 +6299,93 @@ test('ARAYA dormant tail extraction, dryRun/apply idempotent recovery, dismiss, 
     }
 });
 
+test('ARAYA lost-turn banner ignores a turn being rerolled/regenerated in the open chat and inherited branch memory, but still offers real losses', async () => {
+    const os = require('node:os');
+    const tmpDirPath = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-araya-reroll-'));
+    const storagePath = path.join(tmpDirPath, 'plugin-storage.json');
+    const journalPath = path.join(tmpDirPath, 'chat-journal.json');
+    const records = [
+        { id: 'r0', turnIdx: 0, createdAt: 100, msgChatIds: ['u0', 'a0'], rawU: 'U0', rawA: 'A0' },
+        { id: 'r1', turnIdx: 1, createdAt: 200, msgChatIds: ['u1', 'a1'], rawU: 'U1', rawA: 'A1' },
+        // Turn 3 is being written again: ARAYA keeps the previous reply as a dormant record,
+        // and drops it from activeChain while the chat has only 2 complete turns.
+        { id: 'r2_old', turnIdx: 2, createdAt: 300, msgChatIds: ['u2', 'a2_old'], rawU: 'U2', rawA: 'A2_OLD' },
+        // Memory inherited from the branch source (ARAYA's inheritedIds) is active, not lost.
+        { id: 'inh', turnIdx: 9, createdAt: 50, origin: 'inherited', msgChatIds: ['src-u', 'src-a'], rawU: 'IU', rawA: 'IA' },
+    ];
+    fs.writeFileSync(storagePath, JSON.stringify({
+        version: 1,
+        fallbackPluginStore: {
+            'araya:v1:chats': JSON.stringify({ seyeon9: { label: '세연세아 #9', updatedAt: 3000 } }),
+            'araya:v1:c:seyeon9:manifest': JSON.stringify({
+                schema: 'araya.manifest.v1', chatKey: 'seyeon9', updatedAt: 3000,
+                activeChain: ['r0', 'r1'], inheritedIds: ['inh'], chunkIds: [0],
+            }),
+            'araya:v1:c:seyeon9:chunk:0': JSON.stringify({ records }),
+        },
+    }), 'utf8');
+
+    const scanned = relay.extractArayaRecoverableChats(storagePath);
+    assert.equal(scanned.length, 1);
+    assert.deepEqual(scanned[0].turns.map((t) => t.id), ['r2_old'], 'inherited branch memory is never offered as a lost turn');
+    assert.equal(scanned[0].maxActiveTurnIdx, 1, 'only the live chain sets how far the chat reaches');
+    assert.equal(scanned[0].activeCount, 2);
+
+    const token = 'tok-araya-reroll';
+    const server = relay.createRelayServer({
+        token,
+        chatJournalPath: journalPath,
+        pluginStoragePath: storagePath,
+        configOverride: { activeProfileId: '' },
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const relayPort = server.address().port;
+    const authHeaders = { 'Content-Type': 'application/json', 'X-RisuStand-Token': token };
+    const msg = (role, chatId) => ({ role, chatId, data: chatId.toUpperCase() });
+    const poll = (messages) => requestHttp(relayPort, {
+        method: 'POST',
+        path: '/api/pc/poll',
+        headers: authHeaders,
+        body: JSON.stringify({
+            bridgeVersion: '2.0.0',
+            pluginVersion: '1.2.2',
+            catalog: {
+                pcActiveCharIndex: -1,
+                pcActiveChatIndex: -1,
+                characters: [{ index: 0, chaId: 'cha-seyeon', name: '세연세아', isPcActive: false, chats: [{ index: 0, id: 'chat-9', name: 'Chat 9', msgCount: messages.length, turnCount: 2 }] }],
+                modules: [],
+                personas: [],
+            },
+            snapshot: {
+                charIndex: 0,
+                chatIndex: 0,
+                charName: '세연세아',
+                chatName: 'Chat 9',
+                totalMessages: messages.length,
+                messages: messages.map((m, i) => ({ index: i, role: m.role, chatId: m.chatId, raw: m.data, html: m.data, text: m.data, images: [] })),
+            },
+        }),
+    });
+    const arayaRecoverable = async () => JSON.parse((await requestHttp(relayPort, { path: '/api/state', headers: authHeaders })).body).chatPersistence.arayaRecoverable;
+    try {
+        // 1) Regenerating turn 3: its user message is still in the open chat -> no banner.
+        await poll([msg('user', 'u0'), msg('char', 'a0'), msg('user', 'u1'), msg('char', 'a1'), msg('user', 'u2')]);
+        assert.deepEqual(await arayaRecoverable(), [], 'a turn being regenerated is not a lost turn');
+
+        // 2) The chat really lost turn 3 (e.g. PC RisuAI did not persist it) -> still offered.
+        await poll([msg('user', 'u0'), msg('char', 'a0'), msg('user', 'u1'), msg('char', 'a1')]);
+        const lost = await arayaRecoverable();
+        assert.equal(lost.length, 1);
+        assert.equal(lost[0].recoverableTurnCount, 1);
+        assert.equal(lost[0].firstRecoverableTurnIdx, 2);
+        assert.equal(lost[0].lastRecoverableTurnIdx, 2);
+    } finally {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+        try { fs.rmSync(tmpDirPath, { recursive: true, force: true }); } catch (_) {}
+    }
+});
+
 test('dismiss_pc_alert and TTL expiration prevent stale pc_alert modal replay on mobile refresh', async () => {
     const token = 'tok-stale-alert';
     const server = relay.createRelayServer({ token, configOverride: { activeProfileId: '' } });
