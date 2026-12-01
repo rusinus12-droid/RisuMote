@@ -1284,6 +1284,8 @@ const state = {
     nativeRequestPendingSince: 0,
     nativeRequestDispatched: false,
     directGenerating: false,
+    activeReroll: null,
+    lastCompletedReroll: null,
     directRun: null, // { id, kind, ctrl, startedAt } while a direct-router turn is in flight (cancellable)
     lastDirectRun: null, // { id, kind, outcome: 'done' | 'cancelled' | 'error', at }
     lastDirectError: null,
@@ -1316,6 +1318,34 @@ const state = {
     },
     commandQueue: [],
 };
+
+function isRerollSuppressingChat(charIndex, chatIndex = -1, { includePostSettle = false } = {}) {
+    const ci = Number(charIndex);
+    const chi = Number(chatIndex);
+    if (!Number.isInteger(ci) || ci < 0) return false;
+    const now = Date.now();
+    const ar = state.activeReroll;
+    if (ar && Number(ar.charIndex) === ci && (chi < 0 || Number(ar.chatIndex) === chi)) {
+        if (ar.mode === 'direct') {
+            if (state.directGenerating || (state.directRun && state.directRun.kind === 'reroll')) {
+                return true;
+            }
+        } else if (ar.mode === 'native') {
+            const withinBudget = (now - Number(ar.startedAt || 0)) < 120000;
+            const pendingOrGen = state.generating || (state.nativeRequestPendingSince > 0 && (now - state.nativeRequestPendingSince) < 120000);
+            if (withinBudget && pendingOrGen) {
+                return true;
+            }
+        }
+    }
+    if (includePostSettle) {
+        const lr = state.lastCompletedReroll;
+        if (lr && Number(lr.charIndex) === ci && (chi < 0 || Number(lr.chatIndex) === chi) && (now - Number(lr.at || 0)) < 30000) {
+            return true;
+        }
+    }
+    return false;
+}
 
 const translationCache = new Map();
 
@@ -1464,6 +1494,100 @@ function resolveSourceMediaUrl(rawPath) {
     return registerPcAssetRef(`pcpath:${p}`);
 }
 
+const MEDIA_EXT_RE = /\.(webp|png|jpe?g|gif|mp4|webm|avi|m4p|m4v|mp3|wav|ogg)$/i;
+
+/**
+ * Resolves an asset token with safe progressive fallbacks:
+ * 1) Exact / lowercase / media-extension-stripped key
+ * 2) Consecutive whitespace collapsed (e.g. "masturbation2  3.png" -> "masturbation2 3.png")
+ * 3) Hallucinated trailing stage digit 1-4 stripped (e.g. "masturbation2 3.png" -> "masturbation2.png")
+ */
+function lookupAssetTokenWithFallback(rawToken, lookupFn) {
+    if (typeof lookupFn !== 'function') return '';
+    const tok = String(rawToken || '').trim();
+    if (!tok) return '';
+    const lower = tok.toLowerCase();
+    const extMatch = MEDIA_EXT_RE.exec(lower);
+    const noExt = lower.replace(MEDIA_EXT_RE, '');
+
+    const tryKeys = (keys) => {
+        for (const k of keys) {
+            if (!k) continue;
+            const hit = lookupFn(k);
+            if (hit) return hit;
+        }
+        return '';
+    };
+
+    const exactHit = tryKeys([tok, lower, noExt]);
+    if (exactHit) return exactHit;
+
+    const collapsed = lower.replace(/\s+/g, ' ').trim();
+    const collapsedNoExt = collapsed.replace(MEDIA_EXT_RE, '');
+    if (collapsed !== lower) {
+        const collapsedHit = tryKeys([collapsed, collapsedNoExt]);
+        if (collapsedHit) return collapsedHit;
+    }
+
+    if (/\s+[1-4]$/.test(collapsedNoExt)) {
+        const strippedNoExt = collapsedNoExt.replace(/\s+[1-4]$/, '').trim();
+        if (strippedNoExt) {
+            const strippedWithExt = extMatch ? `${strippedNoExt}${extMatch[0]}` : strippedNoExt;
+            const strippedHit = tryKeys([strippedWithExt, strippedNoExt]);
+            if (strippedHit) return strippedHit;
+        }
+    }
+
+    return '';
+}
+
+function lookupAssetMapCaseInsensitive(assetMap, rawToken) {
+    if (!assetMap || typeof assetMap !== 'object') return '';
+    const tok = String(rawToken || '').trim();
+    if (!tok) return '';
+    if (typeof assetMap[tok] === 'string' && assetMap[tok]) return assetMap[tok];
+    const normMap = Object.create(null);
+    for (const [k, v] of Object.entries(assetMap)) {
+        if (typeof v !== 'string' || !v) continue;
+        const key = String(k || '').trim();
+        if (!key || /^\[\[RS/i.test(key) || /^(?:https?:|data:|blob:|\/)/i.test(key)) continue;
+        if (!normMap[key]) normMap[key] = v;
+        const lower = key.toLowerCase();
+        if (!normMap[lower]) normMap[lower] = v;
+        const noExt = lower.replace(MEDIA_EXT_RE, '');
+        if (noExt && !normMap[noExt]) normMap[noExt] = v;
+    }
+    return lookupAssetTokenWithFallback(tok, (k) => normMap[k]);
+}
+
+function collectRegisteredAssetNames(snap) {
+    if (!snap || typeof snap !== 'object') return [];
+    const out = [];
+    const seen = new Set();
+    const addName = (val) => {
+        const s = String(val || '').trim();
+        if (!s || /^\[\[RS/i.test(s) || /^(?:https?:|data:|blob:|\/)/i.test(s)) return;
+        if (!seen.has(s)) {
+            seen.add(s);
+            out.push(s);
+        }
+    };
+    const ctx = snap.charContext && typeof snap.charContext === 'object' ? snap.charContext : null;
+    if (ctx) {
+        if (Array.isArray(ctx.charAssetNames)) ctx.charAssetNames.forEach(addName);
+        if (Array.isArray(ctx.emotionNames)) ctx.emotionNames.forEach(addName);
+        if (ctx.moduleAssetMap && typeof ctx.moduleAssetMap === 'object') {
+            for (const list of Object.values(ctx.moduleAssetMap)) {
+                if (Array.isArray(list)) list.forEach(addName);
+            }
+        }
+    }
+    if (snap.assetMap && typeof snap.assetMap === 'object') {
+        for (const k of Object.keys(snap.assetMap)) addName(k);
+    }
+    return out;
+}
+
 async function rebuildDisplayedSnapshot(baseSnap = state.baseSnapshot, adapter = activePluginAdapter) {
     if (!baseSnap || typeof baseSnap !== 'object') {
         state.snapshot = baseSnap;
@@ -1536,11 +1660,9 @@ async function rebuildDisplayedSnapshot(baseSnap = state.baseSnapshot, adapter =
         if (!tok) return '';
         const rsVal = resolveRsPlaceholder(tok);
         if (rsVal !== null) return rsVal;
-        const lower = tok.toLowerCase();
-        const noExt = lower.replace(/\.(?:webp|png|jpe?g|gif|mp4|webm|avi|m4p|m4v|mp3|wav|ogg)$/i, '');
-        const mappedPath = mergedAssetPaths[tok] || mergedAssetPaths[lower] || mergedAssetPaths[noExt] || '';
+        const mappedPath = lookupAssetTokenWithFallback(tok, (k) => mergedAssetPaths[k]);
         const luaAssetPaths = luaDisplayRes && luaDisplayRes.assetPathsByName;
-        const fromLua = Boolean(luaAssetPaths && (luaAssetPaths[tok] || luaAssetPaths[lower] || luaAssetPaths[noExt]));
+        const fromLua = Boolean(luaAssetPaths && lookupAssetTokenWithFallback(tok, (k) => luaAssetPaths[k]));
         const tryPaths = /^assets\//i.test(tok)
             ? [tok]
             : (mappedPath ? [mappedPath, tok] : [tok]);
@@ -1564,8 +1686,9 @@ async function rebuildDisplayedSnapshot(baseSnap = state.baseSnapshot, adapter =
                 } catch (_) {}
             }
         }
-        if (baseSnap.assetMap && typeof baseSnap.assetMap[tok] === 'string') {
-            return baseSnap.assetMap[tok];
+        const mapHit = lookupAssetMapCaseInsensitive(baseSnap.assetMap, tok);
+        if (mapHit) {
+            return mapHit;
         }
         return '';
     };
@@ -1727,13 +1850,23 @@ async function resolvePluginHtmlAssets(rawHtml, adapter = activePluginAdapter, b
         });
     }
     const assetPathsByName = {};
+    const addPluginAssetEntry = (rawName, rawPath) => {
+        const name = String(rawName || '').trim();
+        const p = String(rawPath || '').trim();
+        if (!name || !p) return;
+        if (!assetPathsByName[name]) assetPathsByName[name] = p;
+        const lower = name.toLowerCase();
+        if (!assetPathsByName[lower]) assetPathsByName[lower] = p;
+        const noExt = lower.replace(MEDIA_EXT_RE, '');
+        if (noExt && !assetPathsByName[noExt]) assetPathsByName[noExt] = p;
+    };
     try {
         if (adapter && typeof adapter.getTurnContext === 'function') {
             const tCtx = adapter.getTurnContext();
             const cAssets = tCtx && tCtx.charObj && Array.isArray(tCtx.charObj.additionalAssets) ? tCtx.charObj.additionalAssets : [];
             for (const entry of cAssets) {
-                if (Array.isArray(entry) && entry[0] && entry[1]) assetPathsByName[String(entry[0])] = String(entry[1]);
-                else if (entry && typeof entry === 'object' && entry.name && (entry.key || entry.path)) assetPathsByName[String(entry.name)] = String(entry.key || entry.path);
+                if (Array.isArray(entry) && entry[0] && entry[1]) addPluginAssetEntry(entry[0], entry[1]);
+                else if (entry && typeof entry === 'object' && entry.name && (entry.key || entry.path)) addPluginAssetEntry(entry.name, entry.key || entry.path);
             }
         }
     } catch (_) {}
@@ -1749,7 +1882,7 @@ async function resolvePluginHtmlAssets(rawHtml, adapter = activePluginAdapter, b
                 : '';
         }
         if (/^\[\[RS/i.test(tok) || /^(?:none$|var\()/i.test(tok)) return '';
-        const mappedPath = assetPathsByName[tok] || '';
+        const mappedPath = lookupAssetTokenWithFallback(tok, (k) => assetPathsByName[k]);
         const tryPaths = /^assets\//i.test(tok) ? [tok] : (mappedPath ? [mappedPath, tok] : [tok]);
         if (adapter && typeof adapter.readImage === 'function') {
             for (const p of tryPaths) {
@@ -1762,8 +1895,9 @@ async function resolvePluginHtmlAssets(rawHtml, adapter = activePluginAdapter, b
                 } catch (_) {}
             }
         }
-        if (baseSnap && baseSnap.assetMap && typeof baseSnap.assetMap[tok] === 'string') {
-            return baseSnap.assetMap[tok];
+        const mapHit = lookupAssetMapCaseInsensitive(baseSnap && baseSnap.assetMap, tok);
+        if (mapHit) {
+            return mapHit;
         }
         return '';
     };
@@ -6032,9 +6166,14 @@ function evaluateLorebookEntries({
     const byPriority = Array.from(activeMap.values()).sort((a, b) => (b.priority - a.priority) || (a.idx - b.idx));
     const maxChars = Math.max(12000, Number(loreTokenBudget || 16000) * 3);
     const accepted = [];
+    const seenLoreContent = new Set();
     let usedChars = 0;
     for (const item of byPriority) {
+        const dedupBody = String(item.rawEvaluated || item.content || '').trim();
+        const dedupKey = `${item.pos || ''}|${Number(item.depth || 0)}|${item.role || 'system'}|${dedupBody}`;
+        if (dedupBody && seenLoreContent.has(dedupKey)) continue;
         if (usedChars + item.content.length > maxChars) continue;
+        if (dedupBody) seenLoreContent.add(dedupKey);
         accepted.push(item);
         usedChars += item.content.length;
     }
@@ -6978,7 +7117,113 @@ function extractTerminalSceneTail(historyMessages, maxChars = 2400) {
     return '';
 }
 
-function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', userText = '', personaName = '', isRpMode = true, intimateAssetMode = false } = {}) {
+const COMMON_KO_LOAN_ABBREVS = new Set([
+    'cm', 'mm', 'kg', 'km', 'ml', 'cc', 'px', 'ms', 'ok', 'vs', 'am', 'pm', 'no', 'ex', 'id',
+    'tv', 'pc', 'dm', 'sns', 'sms', 'ai', 'rp', 'cg', 'hp', 'mp', 'bg', 'bgm', 'ost', 'mv', 'cf',
+    'url', 'usb', 'led', 'atm', 'qr', 'pdf', 'gps', 'cctv', 'wifi', 'tmi', 'mbti', 'ptsd', 'adhd',
+    'asmr', 'ooc', 'hud', 'npc', 'vip', 'ceo', 'pd', 'mc', 'dj',
+]);
+const CAPITALIZED_EN_PROSE_LEAKS = new Set([
+    'Suddenly', 'Slowly', 'Quietly', 'Softly', 'Finally', 'Really', 'Never', 'Always', 'Still', 'Just',
+    'Then', 'When', 'Where', 'What', 'Why', 'How', 'Because', 'Although', 'However', 'Actually',
+    'Wait', 'Stop', 'Please', 'Sorry', 'Here', 'There', 'Inside', 'Outside', 'Before', 'After',
+    'Again', 'Almost', 'Already', 'Nothing', 'Something', 'Everything', 'Someone', 'Anyone', 'Everyone',
+    'He', 'She', 'His', 'Her', 'They', 'Their', 'The', 'This', 'That', 'With', 'From', 'Into', 'Onto',
+    'Through', 'Without',
+]);
+
+function detectForeignLanguageLeaksInKoreanProse(text, { userText = '', charName = '', personaName = '', allowedTerms = [] } = {}) {
+    const visible = stripAuxBlocksFromProse(String(text || ''));
+    const plain = visible
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/`[^`\n]+`/g, ' ')
+        .replace(/\[LBDATA START\][\s\S]*?\[LBDATA END\]/gi, ' ')
+        .replace(/^\s*\[\s*(?:\d{2}\/\d{2}|[☀️🌤️⛅🌥️🌦️🌧️⛈️🌩️❄️🌫️🌙✨])[^\n]*\]\s*$/gm, ' ')
+        .replace(/^\s*◈CG[^\n]*$/gm, ' ')
+        .replace(/^\s*⏱️[^\n]*$/gm, ' ')
+        .replace(/^\s*#{1,4}\s*(?:Chatindex|응답)[^\n]*$/gm, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\{\{[^}]+\}\}/g, ' ')
+        .replace(/https?:\/\/\S+/gi, ' ');
+
+    const hangulCount = (plain.match(/[가-힣]/g) || []).length;
+    const latinCount = (plain.match(/[A-Za-z]/g) || []).length;
+    if (hangulCount < 30 || hangulCount <= latinCount * 2) {
+        return { cjkLeaks: [], englishLeaks: [], allLeaks: [] };
+    }
+
+    const userTextStr = String(userText || '');
+    const pushUnique = (arr, seen, tok) => {
+        if (!tok || seen.has(tok)) return;
+        seen.add(tok);
+        arr.push(tok);
+    };
+
+    const plainForCjk = plain.replace(/\([^)\n]{1,40}\)/g, ' ');
+    const rawCjk = plainForCjk.match(
+        /[\u4E00-\u9FFF]{2,}|(?<=[가-힣])[\u4E00-\u9FFF]|[\u4E00-\u9FFF](?=[가-힣])|(?<=[가-힣\s])[他她它这那们着过为说让把被的了](?=[가-힣\s,.!?…—])|[\u3040-\u309F\u30A0-\u30FF]{1,}/g
+    ) || [];
+    const cjkLeaks = [];
+    const cjkSeen = new Set();
+    for (const tok of rawCjk) {
+        if (userTextStr.includes(tok)) continue;
+        pushUnique(cjkLeaks, cjkSeen, tok);
+    }
+
+    const allowedWords = new Set(COMMON_KO_LOAN_ABBREVS);
+    for (const src of [userTextStr, charName, personaName, ...(Array.isArray(allowedTerms) ? allowedTerms : [])]) {
+        const matches = String(src || '').match(/[A-Za-z]{2,}/g) || [];
+        for (const w of matches) allowedWords.add(w.toLowerCase());
+    }
+
+    const englishLeaks = [];
+    const enSeen = new Set();
+    const lowerMatches = plain.match(/(?<![A-Za-z0-9_]|(?:[A-Za-z0-9_]\.))[a-z]{2,}(?![A-Za-z0-9_]|(?:\.[A-Za-z0-9_]))/g) || [];
+    for (const w of lowerMatches) {
+        if (!allowedWords.has(w)) {
+            pushUnique(englishLeaks, enSeen, w);
+        }
+    }
+    for (const line of plain.split(/\r?\n/)) {
+        if (!/[가-힣]/.test(line)) continue;
+        const capMatches = line.match(/(?<![A-Za-z0-9_]|(?:[A-Za-z0-9_]\.))[A-Z][a-z]{1,}(?![A-Za-z0-9_]|(?:\.[A-Za-z0-9_]))/g) || [];
+        for (const w of capMatches) {
+            if (CAPITALIZED_EN_PROSE_LEAKS.has(w) && !allowedWords.has(w.toLowerCase())) {
+                pushUnique(englishLeaks, enSeen, w);
+            }
+        }
+    }
+
+    return {
+        cjkLeaks,
+        englishLeaks,
+        allLeaks: [...cjkLeaks, ...englishLeaks],
+    };
+}
+
+function buildTwoPassForeignLeakRepairMessages(draftText, leaks = []) {
+    const leakPreview = Array.isArray(leaks) ? leaks.slice(0, 12).join(', ') : '';
+    return [
+        {
+            role: 'system',
+            content: [
+                '[SURGICAL LANGUAGE-PURITY REPAIR — KOREAN PROSE ONLY]',
+                `The completed draft below accidentally leaked stray foreign words/characters into Korean prose (${leakPreview}).`,
+                'Replace ONLY those leaked foreign/Chinese/Japanese/English words or phrases in narration and spoken dialogue with natural, idiomatic Korean matching the surrounding sentence and speaker voice.',
+                'STRICT PRESERVATION RULES:',
+                '- Preserve EVERY `<img ...>` tag, `<statusdata>...</statusdata>` block, character-card status line (`[ ... ]` / `◈CG`), and `<!-- ARAYA_PKT ... -->` packet verbatim in its exact position.',
+                '- Preserve plot events, paragraph breaks, character voices, and valid parenthetical Hanja glosses like `대인(大人)`.',
+                '- Output ONLY the repaired full response with zero commentary.',
+            ].join('\n'),
+        },
+        {
+            role: 'user',
+            content: String(draftText || ''),
+        },
+    ];
+}
+
+function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', userText = '', personaName = '', isRpMode = true, intimateAssetMode = false, registeredAssets = null } = {}) {
     const issues = [];
     const rawDraft = String(draftText || '');
     const visibleDraft = stripAuxBlocksFromProse(rawDraft);
@@ -7081,39 +7326,76 @@ function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', 
         });
     }
 
-    // 6) Stray Chinese/Hanzi language leak inside Korean prose (e.g., "그녀의 허벅지가他的手 안에서")
-    if ((visibleDraft.match(/[가-힣]/g) || []).length >= 30) {
-        const plainForCjk = visibleDraft.replace(/<[^>]+>/g, ' ').replace(/\([^)\n]{1,40}\)/g, ' ');
-        const rawLeaks = plainForCjk.match(/[\u4E00-\u9FFF]{2,}|(?<=[가-힣])[他她它这那们着过为说让把被的了](?=[가-힣\s,.!?])/g) || [];
-        const cjkLeaks = rawLeaks.filter((tok) => !String(userText || '').includes(tok));
-        if (cjkLeaks.length > 0) {
-            issues.push({
-                code: 'cjk_language_leak',
-                message: `Stray Chinese/Hanzi characters leaked into Korean prose (${cjkLeaks.slice(0, 4).join(', ')}). Replace every leaked foreign character with natural pure Korean.`,
-            });
-        }
+    // 6) Stray Chinese/Hanzi, Japanese kana, or English leaks inside Korean prose (e.g., "무릎을他的手", "엄마 here—")
+    const langLeaks = detectForeignLanguageLeaksInKoreanProse(visibleDraft, { userText, personaName });
+    if (langLeaks.cjkLeaks.length > 0) {
+        issues.push({
+            code: 'cjk_language_leak',
+            message: `Stray Chinese/Hanzi or Japanese kana leaked into Korean prose (${langLeaks.cjkLeaks.slice(0, 4).join(', ')}). Replace every leaked foreign character with natural pure Korean.`,
+        });
+    }
+    if (langLeaks.englishLeaks.length > 0) {
+        issues.push({
+            code: 'english_language_leak',
+            message: `Stray English words leaked into Korean prose (${langLeaks.englishLeaks.slice(0, 6).join(', ')}). Replace every leaked foreign word with natural pure Korean.`,
+        });
     }
 
     // 7) Intimate asset SFW fallback guard when sub_intimacy_asset is enabled during active sexual beats
     if (intimateAssetMode) {
         const imgCmds = [];
-        const cmdRe = /<img\b[^>]*\b(?:cmd|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+        const cmdRe = /<img\b(?:[^>]*?\s(?:cmd|src)\s*=|\s*=)\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))|\{\{(?:img|asset|image|emotion)::([^}]+)\}\}/gi;
         let cm;
         while ((cm = cmdRe.exec(visibleDraft)) !== null) {
-            const val = String(cm[1] || cm[2] || cm[3] || '').trim();
+            const val = String(cm[1] || cm[2] || cm[3] || cm[4] || '').trim();
             if (val && !/^(?:https?:|data:|blob:|\/api\/)/i.test(val)) {
                 imgCmds.push(val);
             }
         }
         if (imgCmds.length > 0) {
-            const hasActiveSexProse = /(?:삽입|질내|질\s*안|질구|애널|후배위|기승위|정상위|대면좌위|입위|펠라|커닐링구스|파이즈리|수음|핸드잡|풋잡|자위|딜도|바이브|진동기|애널비즈|스팽킹|유두|가슴.{0,8}(?:주무|만지|움켜|빨)|손가락.{0,8}(?:넣|찔|문질|자극)|허리를\s*(?:밀|움직|흔들|쳐올)|사정|절정|정액|자지|보지|성기|애무|blowjob|handjob|footjob|paizuri|cunnilingus|penetration|cowgirl|doggy|missionary|analsex|fingering|dildo|vibrator|analbeads|spanking|masturbat|tribadism|ejaculat|orgasm|thrusting)/i.test(visibleDraft);
+            const invalidDetails = [];
+            const hasRegList = Array.isArray(registeredAssets) && registeredAssets.length > 0;
+            let registeredCanonical = null;
+            if (hasRegList) {
+                registeredCanonical = new Map();
+                for (const rawName of registeredAssets) {
+                    const name = String(rawName || '').trim();
+                    if (!name) continue;
+                    const lower = name.toLowerCase();
+                    const noExt = lower.replace(MEDIA_EXT_RE, '');
+                    if (!registeredCanonical.has(name)) registeredCanonical.set(name, name);
+                    if (!registeredCanonical.has(lower)) registeredCanonical.set(lower, name);
+                    if (noExt && !registeredCanonical.has(noExt)) registeredCanonical.set(noExt, name);
+                }
+            }
+            for (const cmd of imgCmds) {
+                if (registeredCanonical) {
+                    const lower = cmd.toLowerCase();
+                    const noExt = lower.replace(MEDIA_EXT_RE, '');
+                    const exactHit = registeredCanonical.get(cmd) || registeredCanonical.get(lower) || registeredCanonical.get(noExt) || '';
+                    if (!exactHit) {
+                        const suggested = lookupAssetTokenWithFallback(cmd, (k) => registeredCanonical.get(k));
+                        invalidDetails.push(suggested ? `"${cmd}" -> "${suggested}"` : `"${cmd}"`);
+                    }
+                } else if (/\s{2,}/.test(cmd)) {
+                    invalidDetails.push(`"${cmd}" -> "${cmd.replace(/\s+/g, ' ').trim()}"`);
+                }
+            }
+            if (invalidDetails.length > 0) {
+                issues.push({
+                    code: 'intimate_asset_invalid_tag',
+                    message: `Image tag(s) did not match exact registered asset names or contained malformed double spaces (${invalidDetails.slice(0, 4).join('; ')}). Copy exact registered asset filenames verbatim without adding stage numbers to single-entry keywords or inserting double spaces.`,
+                });
+            }
+
+            const hasActiveSexProse = /(?:삽입|질내|질\s*안|질구|애널|후배위|기승위|정상위|대면좌위|입위|수면간|윤간|구강성교|펠라|커닐링구스|파이즈리|수음|핸드잡|풋잡|자위|딜도|바이브|진동기|애널비즈|스팽킹|유두|가슴.{0,8}(?:주무|만지|움켜|빨|쓰다듬|애무)|손가락.{0,8}(?:넣|찔|문질|자극)|허리를\s*(?:밀|움직|흔들|쳐올)|사정|절정|정액|자지|보지|성기|애무|blowjob|fellatio|handjob|footjob|paizuri|cunnilingus|penetration|cowgirl|doggy|missionary|analsex|fingering|dildo|vibrator|analbeads|spanking|masturbat|tribadism|gangbang|sleepsex|breast[\s_-]?caress|ejaculat|orgasm|thrusting)/i.test(visibleDraft);
             if (hasActiveSexProse) {
-                const nsfwTagRe = /(?:sex|cowgirl|missionary|doggy|standing|spooning|mating|fullnelson|blowjob|handjob|footjob|cunnilingus|fingering|paizuri|irrumatio|69position|kiss|breast\s*grab|nipple|vibrator|dildo|anal|spanking|straddle|suspended|masturbation|\.cum\b|aftercum|bukkake|tribadism|creampie|groupsex|mfm\.)/i;
+                const nsfwTagRe = /(?:sex|cowgirl|missionary|doggy|standing[\s_.-]?sex|spooning|mating|fullnelson|blowjob|fellatio|handjob|footjob|cunnilingus|fingering|paizuri|irrumatio|69position|kiss|breast[\s_.-]?(?:grab|caress|fondl|play|suck)|nipple|vibrator|dildo|anal|spanking|straddle|suspended|masturbation|gangbang|sleepsex|pregnant|(?:^|[\s_.-])p[mdc]_[1-4](?:$|[\s_.-])|\.cum\b|aftercum|bukkake|tribadism|creampie|groupsex|mfm\.)/i;
                 const hasNsfwTag = imgCmds.some((cmd) => nsfwTagRe.test(cmd));
                 if (!hasNsfwTag) {
                     issues.push({
                         code: 'intimate_asset_sfw_fallback',
-                        message: `Active sexual beat used only generic SFW expression tags (${imgCmds.slice(0, 4).join(', ')}). Replace them with exact matching NSFW act/position/climax asset tags registered in the character card or lorebook asset list (preserving the active attire/nude segment and exact spelling such as spaces or ".cum").`,
+                        message: `Active sexual beat used only generic SFW expression or idle tags (${imgCmds.slice(0, 4).join(', ')}). Replace them with exact matching NSFW act/position/stage/climax asset tags registered in the active character card or lorebook protocol (obeying its authorized NSFW outfit/segment mapping, exact spelling, progression numbers or climax suffixes, and file extensions).`,
                     });
                 }
             }
@@ -7187,9 +7469,9 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
         '- CHARACTER VOICE FIDELITY: Match each speaker\'s character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats.',
         '- NATURAL PHYSICAL TRANSITIONS: When a character moves into a physical context that implies attire or posture changes (e.g., entering a bath or shower to wash), show the natural undressing/transition on-screen rather than keeping them awkwardly clothed.',
         '- ANATOMICAL & SPATIAL FEASIBILITY: Strictly honor physical reach, insertion depth, occlusion, and knowledge boundaries — never have a character touch, see, or detect something physically unreachable in the current posture (e.g., feeling the enclosed tip or pinhole of a condom with external fingers while fully inserted during penetration) or leak hidden secrets they have no sensory path to learn.',
-        '- OUTPUT LANGUAGE PURITY: Write newly composed prose strictly in the established narrative language without slipping stray foreign/Chinese characters (e.g., 他的手, 她的) or English pronouns into Korean sentences.',
+        '- OUTPUT LANGUAGE PURITY: Write newly composed prose strictly in the established narrative language — zero stray Chinese/Hanzi characters (e.g., 他的手, 她的), Japanese kana, or leaked English words (e.g., here, softly, his) inside Korean narration or dialogue.',
         intimateAssetMode
-            ? '- INTIMATE ASSET TAGS: During active sexual beats (foreplay, oral/manual, paizuri, penetration, position shifts, climax/ejaculation), emit exact registered NSFW act/position/climax image tags from the card/lorebook asset list (preserving current attire/nude segment and exact spelling including spaces or ".cum") instead of generic SFW emotion tags.'
+            ? '- INTIMATE ASSET TAGS: During active sexual beats (foreplay, breast/nipple play, oral/manual, paizuri, toys, penetration, position shifts, climax/ejaculation), emit exact registered NSFW act/position/stage/climax image tags from the active card/lorebook protocol (strictly obeying its authorized NSFW outfit/segment mapping, exact spelling, progression stage numbers or climax suffixes, and file extensions) instead of generic SFW expression or idle tags.'
             : '',
         '- PROSE ONLY: Output ONLY the raw in-world prose draft. Omit <thinking>, <statusdata>, character-card status lines, and trailing memory packets (Pass 2 will polish and append footers).',
         compactedContext,
@@ -7229,7 +7511,7 @@ function appendTwoPassPolishDirective(finalMsgs, { draftText = '', terminalTail 
         '[TWO-PASS EDITORIAL POLISH — PASS 2 FINISHING]',
         'Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., "아주 천천히", "very slowly", "とてもゆっくり" max 1), balancing sentence rhythm, and appending all required closing blocks in exact order (Prose -> <statusdata> -> Card Status Line -> External Memory Packet).',
         'Protect each speaker\'s living voice (character sheet / Voice Guard cadence, endings like "~", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash).',
-        'CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction.',
+        'CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue.',
         terminalTail ? `\n<terminal_scene_tail_anchor>\n${terminalTail.slice(-1200)}\n</terminal_scene_tail_anchor>` : '',
         `\n<deterministic_guard_audit>\n${auditBlock}\n</deterministic_guard_audit>`,
         `\n<pass1_candidate_draft>\n${String(draftText || '').slice(0, 9000)}\n</pass1_candidate_draft>`,
@@ -7726,7 +8008,9 @@ async function executeDirectModelTurn({
 
     let outgoingMsgs = finalMsgs;
     const effVars = resolveEffectiveToggleVars(preset, snap, config.remoteToggleValues);
-    if (normalizeDirectPipelineMode(config.directPipelineMode) === 'two_pass' && preset && !isOocModeActiveFromVars(effVars)) {
+    const isTwoPass = normalizeDirectPipelineMode(config.directPipelineMode) === 'two_pass' && Boolean(preset) && !isOocModeActiveFromVars(effVars);
+    const isKoreanOutput = String(effVars.toggle_output_lang ?? '0').trim() === '0';
+    if (isTwoPass) {
         const draftProfile = getAuxProfile() || profile;
         const terminalTail = extractTerminalSceneTail(historyMessages, 2400);
         const isRpMode = resolveEffectiveWritingRpMode(preset, snap, config.remoteToggleValues);
@@ -7767,6 +8051,7 @@ async function executeDirectModelTurn({
             personaName,
             isRpMode,
             intimateAssetMode,
+            registeredAssets: collectRegisteredAssetNames(snap),
         });
         if (!audit.ok) {
             console.log(`[DirectChat Guard] ${audit.issues.map((x) => x.code).join(', ')}`);
@@ -7778,7 +8063,7 @@ async function executeDirectModelTurn({
         });
     }
 
-    return callLLMNonStream(profile, outgoingMsgs, {
+    const finalRes = await callLLMNonStream(profile, outgoingMsgs, {
         source,
         streamProgress: true,
         remotePrompt: Boolean(preset),
@@ -7791,6 +8076,58 @@ async function executeDirectModelTurn({
         interceptBody: adapter ? (b, t) => adapter.runBodyIntercepters(b, t) : undefined,
         signal,
     });
+
+    if (isTwoPass && isKoreanOutput && finalRes && finalRes.text) {
+        let auditUserTextForFinal = String(userText || '').trim();
+        if (!auditUserTextForFinal && Array.isArray(historyMessages) && historyMessages.length) {
+            const lastHistMsg = historyMessages[historyMessages.length - 1];
+            if (lastHistMsg && lastHistMsg.role === 'user') {
+                auditUserTextForFinal = String(lastHistMsg.raw || lastHistMsg.text || '').trim();
+            }
+        }
+        const pass2Leaks = detectForeignLanguageLeaksInKoreanProse(finalRes.text, {
+            userText: auditUserTextForFinal,
+            charName,
+            personaName,
+        });
+        if (pass2Leaks.allLeaks.length > 0) {
+            console.log(`[DirectChat LangRepair] char#${charIndex} chat#${chatIndex} leaks=${pass2Leaks.allLeaks.slice(0, 6).join(', ')}`);
+            try {
+                if (signal && signal.aborted) throw makeDirectCancelError();
+                const origText = String(finalRes.text || '');
+                const repairRes = await callLLMNonStream(profile, buildTwoPassForeignLeakRepairMessages(origText, pass2Leaks.allLeaks), {
+                    source: 'direct_lang_repair',
+                    remotePrompt: false,
+                    presetId: preset ? String(preset.id || config.directPresetId || '') : '',
+                    presetName: preset ? String(preset.name || '') : '',
+                    narrativeScopeKey,
+                    charName,
+                    presetTemperature: 0.2,
+                    presetMaxTokens: Math.max(4096, Number(presetMaxTokens) || 4096),
+                    signal,
+                });
+                const repairedText = String((repairRes && repairRes.text) || '');
+                const preservesHud = !/<statusdata>/i.test(origText) || /<statusdata>/i.test(repairedText);
+                const preservesAraya = !/<!--\s*ARAYA_PKT\b/i.test(origText) || /<!--\s*ARAYA_PKT\b/i.test(repairedText);
+                const preservesImg = !/<img\b/i.test(origText) || /<img\b/i.test(repairedText);
+                if (repairedText.trim().length >= Math.floor(origText.trim().length * 0.7) && preservesHud && preservesAraya && preservesImg) {
+                    const postLeaks = detectForeignLanguageLeaksInKoreanProse(repairedText, {
+                        userText: auditUserTextForFinal,
+                        charName,
+                        personaName,
+                    });
+                    if (postLeaks.allLeaks.length < pass2Leaks.allLeaks.length) {
+                        return { ...finalRes, text: repairedText };
+                    }
+                }
+            } catch (repairErr) {
+                if (signal && signal.aborted) throw makeDirectCancelError();
+                console.warn('[DirectChat LangRepair] skipped:', repairErr && repairErr.message ? repairErr.message : repairErr);
+            }
+        }
+    }
+
+    return finalRes;
 }
 
 async function finalizeDirectRequestMessages({ msgs, modAdapter = null, adapter = null, stagedUserChatId = '', userText = '' } = {}) {
@@ -8131,6 +8468,14 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
     const modAdapter = activeModuleAdapter;
 
     state.directGenerating = true;
+    const rerollEntry = {
+        charIndex: Number(charIndex),
+        chatIndex: Number(chatIndex),
+        msgIndex: Number(msgIndex),
+        mode: 'direct',
+        startedAt: Date.now(),
+    };
+    state.activeReroll = rerollEntry;
     let savedRerollTail = null;
     const restoreRerollTail = (targetChatObj, nextReply = null) => {
         if (!targetChatObj || !savedRerollTail) return;
@@ -8312,6 +8657,8 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
         if (modAdapter) modAdapter.endTurn();
         if (adapter) adapter.endTurn();
         state.directGenerating = false;
+        if (state.activeReroll === rerollEntry) state.activeReroll = null;
+        state.lastCompletedReroll = { charIndex: Number(charIndex), chatIndex: Number(chatIndex), at: Date.now() };
     }
 }
 
@@ -8489,6 +8836,8 @@ function renderWebApp() {
     --ui-font: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Malgun Gothic", system-ui, sans-serif;
     --fsize: 15.5px; --lh: 1.75;
     --content-w: 820px;
+    --rs-nav-w: 0px;
+    --rs-chat-col-w: 820px;
     color-scheme: light;
   }
   /* 1. Gemini */
@@ -9871,9 +10220,26 @@ function renderWebApp() {
   }
   .rs-pfm-modal-rule-acts { display:flex; align-items:center; gap:4px; }
   .rs-pfm-modal-rule-acts .pill { padding:3px 8px; font-size:11px; min-height:24px; }
+  .rs-bubble-footer-row {
+    display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:8px;
+    margin-top:8px; width:100%; max-width:100%; white-space:normal; line-height:1.35; text-align:left;
+  }
+  .rs-bubble-footer-row > .rs-am-footer-host {
+    margin-top:0; flex:0 1 auto; max-width:100%;
+  }
   .rs-chat-end-float {
     display:flex; flex-direction:column; gap:6px; margin:10px 0 6px; padding:2px 0;
     position:relative; z-index:8; break-inside:avoid; max-width:100%;
+  }
+  .rs-chat-end-float.is-in-bubble {
+    margin:8px 0 0; padding:0; width:100%; white-space:normal; line-height:1.35; text-align:left;
+  }
+  .rs-chat-end-float.is-in-footer-row {
+    margin:0; padding:0; width:auto; min-width:0; max-width:100%; flex:0 1 auto; margin-left:auto;
+  }
+  .rs-chat-end-float.is-in-footer-row.align-left,
+  .rs-chat-end-float.is-in-footer-row.align-center {
+    flex:1 0 100%; width:100%; margin-left:0;
   }
   .rs-chat-float-row {
     display:flex; align-items:center; gap:6px; max-width:100%; width:100%;
@@ -9901,14 +10267,35 @@ function renderWebApp() {
     flex-shrink:0; font-size:12px; padding:5px 8px; opacity:0.86;
   }
   .rs-chat-float-cfg-btn:hover { opacity:1; }
+  body.book-mode { --rs-chat-col-w: 1240px; }
+  @media (min-width: 900px) {
+    body:not(.rs-zen-mode) { --rs-nav-w: 92px; }
+  }
   .rs-chat-pinned-float {
-    position:fixed; z-index:48; max-width:min(94vw, 560px);
+    position:fixed; z-index:48;
+    max-width:min(calc(100vw - var(--rs-nav-w, 0px) - 44px), calc(var(--rs-chat-col-w, 820px) - 24px), 560px);
     display:flex; flex-direction:column; gap:6px; pointer-events:auto;
   }
-  .rs-chat-pinned-float.place-bottom-right { right:16px; bottom:calc(82px + env(safe-area-inset-bottom)); }
-  .rs-chat-pinned-float.place-bottom-left { left:16px; bottom:calc(82px + env(safe-area-inset-bottom)); }
-  .rs-chat-pinned-float.place-top-right { right:16px; top:calc(68px + env(safe-area-inset-top)); }
-  .rs-chat-pinned-float.place-top-left { left:16px; top:calc(68px + env(safe-area-inset-top)); }
+  .rs-chat-pinned-float.place-bottom-right {
+    right:max(24px, calc((100vw - var(--rs-nav-w, 0px) - var(--rs-chat-col-w, 820px)) / 2 + 12px));
+    bottom:calc(82px + env(safe-area-inset-bottom));
+  }
+  .rs-chat-pinned-float.place-bottom-left {
+    left:calc(var(--rs-nav-w, 0px) + max(20px, calc((100vw - var(--rs-nav-w, 0px) - var(--rs-chat-col-w, 820px)) / 2 + 12px)));
+    bottom:calc(82px + env(safe-area-inset-bottom));
+  }
+  .rs-chat-pinned-float.place-top-right {
+    right:max(24px, calc((100vw - var(--rs-nav-w, 0px) - var(--rs-chat-col-w, 820px)) / 2 + 12px));
+    top:calc(68px + env(safe-area-inset-top));
+  }
+  .rs-chat-pinned-float.place-top-left {
+    left:calc(var(--rs-nav-w, 0px) + max(20px, calc((100vw - var(--rs-nav-w, 0px) - var(--rs-chat-col-w, 820px)) / 2 + 12px)));
+    top:calc(68px + env(safe-area-inset-top));
+  }
+  body.rs-zen-mode .rs-chat-pinned-float.place-top-right,
+  body.rs-zen-mode .rs-chat-pinned-float.place-top-left {
+    top:calc(16px + env(safe-area-inset-top));
+  }
   .rs-chat-pinned-float.place-bottom-left .rs-pfm-stage [x-am-root-host],
   .rs-chat-pinned-float.place-bottom-left .rs-pfm-stage .x-risu-am-generation-count,
   .rs-chat-pinned-float.place-top-left .rs-pfm-stage [x-am-root-host],
@@ -14097,7 +14484,7 @@ function renderWebApp() {
     } catch (_) {}
   }
 
-  const BOT_FIT_IGNORE_SEL = 'button, a, summary, input, select, textarea, label, [risu-trigger], [risu-btn], [data-am-proxy], .am-image, .x-risu-am-image, .am-generated-image, .x-risu-am-generated-image, .am-illustration-projection, .x-risu-am-illustration-projection, .rs-am-footer-host, .rs-plugin-bubble-bar, .msg-actions, .leave-hud-card, .leave-thought-box, .hy-scene, .hy-ui, .hy-sb';
+  const BOT_FIT_IGNORE_SEL = 'button, a, summary, input, select, textarea, label, [risu-trigger], [risu-btn], [data-am-proxy], .am-image, .x-risu-am-image, .am-generated-image, .x-risu-am-generated-image, .am-illustration-projection, .x-risu-am-illustration-projection, .rs-am-footer-host, .rs-bubble-footer-row, .rs-chat-end-float, .rs-pfm-stage, .rs-plugin-bubble-bar, .msg-actions, .leave-hud-card, .leave-thought-box, .hy-scene, .hy-ui, .hy-sb';
   const BOT_FIT_INTERACTIVE_SEL = 'button, input, select, textarea, [risu-trigger], [risu-btn]';
 
   function evaluateCompactImgFit(imgEl) {
@@ -14307,7 +14694,7 @@ function renderWebApp() {
     if (!target || target.nodeType !== 1) return null;
     const botRoot = target.closest('.rs-bot-html');
     if (!botRoot || (rootEl && !rootEl.contains(botRoot))) return null;
-    const ignoreSel = 'button, a, summary, input, select, textarea, label, [risu-trigger], [risu-btn], [data-am-proxy], .am-image, .x-risu-am-image, .am-generated-image, .x-risu-am-generated-image, .am-illustration-projection, .x-risu-am-illustration-projection, .rs-am-footer-host, .rs-plugin-bubble-bar, .msg-actions, .leave-hud-card, .leave-thought-box';
+    const ignoreSel = 'button, a, summary, input, select, textarea, label, [risu-trigger], [risu-btn], [data-am-proxy], .am-image, .x-risu-am-image, .am-generated-image, .x-risu-am-generated-image, .am-illustration-projection, .x-risu-am-illustration-projection, .rs-am-footer-host, .rs-bubble-footer-row, .rs-chat-end-float, .rs-pfm-stage, .rs-plugin-bubble-bar, .msg-actions, .leave-hud-card, .leave-thought-box';
     if (target.closest(ignoreSel)) return null;
 
     let img = target.tagName === 'IMG' ? target : null;
@@ -15616,7 +16003,8 @@ function renderWebApp() {
           : (displayBotName(snap.charName) + (turnNum > 0 ? ' · T' + turnNum : ' · 프롤로그'));
         html += '<div class="msg-wrap ' + (isUser ? 'user' : 'char') + '" data-msg-idx="' + m.index + '" data-turn-num="' + turnNum + '" data-chat-id="' + esc(m.chatId || '') + '">';
         html += '<div class="msg-role"><span>' + esc(roleLabel) + '</span>' + renderTurnTtsBtnHtml(m, key) + '</div>';
-        html += '<div class="msg-bubble' + (trView.state === 'shown' ? ' is-translated' : '') + '">' + bodyHtml + renderPluginFooterHostHtml(m, snap.assetMap) + '</div>';
+        const pluginFooterHtml = renderPluginFooterHostHtml(m, snap.assetMap);
+        html += '<div class="msg-bubble' + (trView.state === 'shown' ? ' is-translated' : '') + '">' + bodyHtml + (pluginFooterHtml ? '<div class="rs-bubble-footer-row">' + pluginFooterHtml + '</div>' : '') + '</div>';
         html += renderMsgActionBarHtml(m, snap, trView.key, trView.state, isLatestChar, false);
         html += '</div>';
         maybeAutoTranslate(trView, autoTr && !isUser && isLatestChar);
@@ -23111,6 +23499,33 @@ function renderWebApp() {
     });
   }
 
+  function resolveChatEndFloatHost() {
+    if (isBookMode()) {
+      return { hostEl: document.getElementById('bookColumns'), inBubble: false, inFooterRow: false };
+    }
+    const tabChat = document.getElementById('tab-chat');
+    if (!tabChat) return { hostEl: null, inBubble: false, inFooterRow: false };
+    const charBubbles = tabChat.querySelectorAll('.msg-wrap.char > .msg-bubble');
+    const allBubbles = charBubbles.length ? charBubbles : tabChat.querySelectorAll('.msg-wrap > .msg-bubble');
+    const targetBubble = allBubbles.length ? allBubbles[allBubbles.length - 1] : null;
+    if (!targetBubble) {
+      return { hostEl: tabChat, inBubble: false, inFooterRow: false };
+    }
+    let footerRow = null;
+    const kids = targetBubble.children || [];
+    for (let i = 0; i < kids.length; i += 1) {
+      const child = kids[i];
+      if (child && child.classList && child.classList.contains('rs-bubble-footer-row')) {
+        footerRow = child;
+        break;
+      }
+    }
+    if (footerRow) {
+      return { hostEl: footerRow, inBubble: true, inFooterRow: true };
+    }
+    return { hostEl: targetBubble, inBubble: true, inFooterRow: false };
+  }
+
   function renderChatFloatingControls(force = false) {
     const snap = (lastState && lastState.snapshot) || {};
     const canShow = Boolean(uiPref.floatingOnChat && currentTab === 'chat' && typeof snap.charIndex === 'number' && snap.charIndex >= 0);
@@ -23140,9 +23555,9 @@ function renderWebApp() {
         pinnedEl.style.display = 'none';
         pinnedEl.innerHTML = '';
       }
-      const hostEl = isBookMode() ? document.getElementById('bookColumns') : document.getElementById('tab-chat');
+      const { hostEl, inBubble, inFooterRow } = resolveChatEndFloatHost();
       if (!hostEl) return;
-      const sig = JSON.stringify([latestPluginFloatingUi.rev || '', widgets.length, uiPref.assetMode, place, align, ox, oy, isBookMode() ? 1 : 0]);
+      const sig = JSON.stringify([latestPluginFloatingUi.rev || '', widgets.length, uiPref.assetMode, place, align, ox, oy, isBookMode() ? 1 : 0, inBubble ? 1 : 0, inFooterRow ? 1 : 0]);
       if (!force && sig === lastChatFloatingSig && oldInline && oldInline.parentElement === hostEl && !oldInline.nextElementSibling) {
         return;
       }
@@ -23152,7 +23567,7 @@ function renderWebApp() {
       )).join('');
       const el = oldInline || document.createElement('div');
       el.id = 'chatEndPluginCtrl';
-      el.className = 'rs-chat-end-float align-' + align;
+      el.className = 'rs-chat-end-float' + (inBubble ? ' is-in-bubble' : '') + (inFooterRow ? ' is-in-footer-row' : '') + ' align-' + align;
       el.style.transform = tf;
       el.innerHTML = innerHtml;
       if (el.parentElement !== hostEl || el.nextElementSibling) {
@@ -24475,6 +24890,8 @@ function restartRelay({ guardUpdate }) {
 
 // ================= HTTP Server =================
 function createRelayServer({ token, limiter = createAuthRateLimiter(), configOverride = null, chatJournalPath = null, pluginStoragePath = null, oocStorePath = null } = {}) {
+    state.activeReroll = null;
+    state.lastCompletedReroll = null;
     const resolvedToken = token !== undefined ? String(token) : (TOKEN || (TOKEN = loadOrCreateToken(ROOT_DIR)));
     const requireAuth = makeRequireAuth(resolvedToken, limiter);
     const requireProxyAuth = makeRequireProxyAuth(resolvedToken, limiter);
@@ -24949,6 +25366,11 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     continue;
                 }
 
+                if (isRerollSuppressingChat(matchedCharIdx, matchedChatIdx, { includePostSettle: false })) {
+                    pcPersistenceState.rollbacksByKey.delete(key);
+                    continue;
+                }
+
                 const dismissed = (chatJournal.dismissedRollbacks && chatJournal.dismissedRollbacks[key]) || null;
                 const rb = detectChatRollbackAgainstJournal(entry, {
                     charIndex: matchedCharIdx,
@@ -25022,23 +25444,68 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 const base = String(ar.baseCharName || '').toLowerCase();
                 const matchedChar = chars.find((c) => c && String(c.name || '').trim().toLowerCase() === base)
                     || chars.find((c) => c && base && String(c.name || '').trim().toLowerCase().includes(base));
+                if (matchedChar && isRerollSuppressingChat(matchedChar.index, -1, { includePostSettle: true })) {
+                    continue;
+                }
+                const openIsThisChar = Boolean(matchedChar && openSnap && Number(openSnap.charIndex) === Number(matchedChar.index));
                 let matchedChatIdx = 0;
                 let pcTurnCount = null;
                 let pcMsgCount = null;
                 if (matchedChar && Array.isArray(matchedChar.chats) && matchedChar.chats.length) {
-                    const chatHashMatch = matchedChar.chats.find((ch) => ch && Number(ch.turnCount) === Number(ar.activeCount))
-                        || matchedChar.chats[matchedChar.chatPage || 0]
-                        || matchedChar.chats[0];
+                    const openChat = openIsThisChar
+                        ? matchedChar.chats.find((ch) => ch && Number(ch.index) === Number(openSnap.chatIndex))
+                        : null;
+                    const chatHashMatch = (openChat && (
+                        Number(openChat.turnCount) === Number(ar.activeCount) ||
+                        Number(openChat.turnCount) >= Number(ar.lastRecoverableTurnIdx) + 1
+                    ))
+                        ? openChat
+                        : (matchedChar.chats.find((ch) => ch && Number(ch.turnCount) === Number(ar.activeCount))
+                            || openChat
+                            || matchedChar.chats[matchedChar.chatPage || 0]
+                            || matchedChar.chats[0]);
                     if (chatHashMatch) {
                         matchedChatIdx = Number(chatHashMatch.index || 0);
                         pcTurnCount = Number(chatHashMatch.turnCount || 0);
                         pcMsgCount = Number(chatHashMatch.msgCount || 0);
                     }
                 }
+                const knownChatIds = new Set(openIsThisChar ? openChatIds : []);
+                if (matchedChar) {
+                    const mChats = Array.isArray(matchedChar.chats) ? matchedChar.chats : [];
+                    for (const entry of Object.values(chatJournal.entries || {})) {
+                        if (!entry || !entry.chatObj || !Array.isArray(entry.chatObj.message)) continue;
+                        const sameChar = (matchedChar.chaId && String(entry.chaId || '') === String(matchedChar.chaId))
+                            || Number(entry.charIndex) === Number(matchedChar.index);
+                        if (!sameChar) continue;
+                        const entryChat = mChats.find((ch) => ch && (
+                            (entry.chatId && String(ch.id || '') === String(entry.chatId)) ||
+                            Number(ch.index) === Number(entry.chatIndex)
+                        ));
+                        const liveMsgLimit = (entryChat && typeof entryChat.msgCount === 'number')
+                            ? Math.min(Number(entryChat.msgCount), entry.chatObj.message.length)
+                            : 0;
+                        for (let mi = 0; mi < liveMsgLimit; mi += 1) {
+                            const jm = entry.chatObj.message[mi];
+                            const cid = String((jm && jm.chatId) || '').trim();
+                            if (cid) knownChatIds.add(cid);
+                        }
+                    }
+                }
+                let pendingUserText = '';
+                if (openIsThisChar && openSnap && Array.isArray(openSnap.messages) && openSnap.messages.length) {
+                    const nonFirst = openSnap.messages.filter((m) => m && !m.isFirstMessage && Number(m.index) >= 0);
+                    const lastMsg = nonFirst.length ? nonFirst[nonFirst.length - 1] : null;
+                    if (lastMsg && lastMsg.role === 'user') {
+                        pendingUserText = String(lastMsg.raw || lastMsg.text || '').trim();
+                    }
+                }
                 let turns = Array.isArray(ar.turns) ? ar.turns : [];
-                const openIsThisChar = Boolean(matchedChar && openSnap && Number(openSnap.charIndex) === Number(matchedChar.index));
-                if (openIsThisChar && openChatIds.size) {
-                    turns = turns.filter((t) => !(Array.isArray(t.msgChatIds) && t.msgChatIds.some((id) => id && openChatIds.has(String(id)))));
+                if (knownChatIds.size) {
+                    turns = turns.filter((t) => !(Array.isArray(t.msgChatIds) && t.msgChatIds.some((id) => id && knownChatIds.has(String(id)))));
+                }
+                if (pendingUserText) {
+                    turns = turns.filter((t) => !(Number(t.turnIdx) === Number(ar.activeCount) && String(t.rawU || '').trim() === pendingUserText));
                 }
                 if (!turns.length) continue;
                 const firstRecoverableTurnIdx = Number(turns[0].turnIdx);
@@ -26252,6 +26719,14 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 if (state.nativeRequestDispatched && !state.generating) {
                     state.nativeRequestPendingSince = 0;
                     state.nativeRequestDispatched = false;
+                    if (state.activeReroll && state.activeReroll.mode === 'native') {
+                        state.lastCompletedReroll = {
+                            charIndex: Number(state.activeReroll.charIndex),
+                            chatIndex: Number(state.activeReroll.chatIndex),
+                            at: Date.now(),
+                        };
+                        state.activeReroll = null;
+                    }
                 }
                 if (body.catalog) {
                     state.catalog = body.catalog;
@@ -26948,6 +27423,9 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 const [dropped] = state.commandQueue.splice(qIdx, 1);
                 state.nativeRequestPendingSince = 0;
                 state.nativeRequestDispatched = false;
+                if (state.activeReroll && state.activeReroll.mode === 'native') {
+                    state.activeReroll = null;
+                }
                 return sendJson(res, 200, { ok: true, mode: 'native_risu', kind: dropped.type === 'send_chat' ? 'chat' : 'reroll', cancelled: true }, req);
             }
             if (state.nativeRequestDispatched || state.generating) {
@@ -26975,6 +27453,13 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 if (!forceDirectRouter && state.snapshot && state.snapshot.isPcActive && charIndex === state.snapshot.charIndex) {
                     state.nativeRequestPendingSince = Date.now();
                     state.nativeRequestDispatched = false;
+                    state.activeReroll = {
+                        charIndex,
+                        chatIndex,
+                        msgIndex,
+                        mode: 'native',
+                        startedAt: Date.now(),
+                    };
                     queueCommand('reroll_message', { charIndex, chatIndex, msgIndex });
                     return sendJson(res, 200, { ok: true, mode: 'native_risu' }, req);
                 }
@@ -29281,6 +29766,8 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
     };
     server.once('close', () => {
         closeRpcState();
+        state.activeReroll = null;
+        state.lastCompletedReroll = null;
         try { translationStore.flush(); } catch (_) {}
         moduleAdapter.dispose();
         void pluginAdapter.dispose();
@@ -29409,7 +29896,10 @@ module.exports = {
     formatRecentOocThreadBlock,
     isOocModeActiveFromVars,
     dedupeTrailingStatusLines,
+    lookupAssetTokenWithFallback,
+    collectRegisteredAssetNames,
     extractTerminalSceneTail,
+    detectForeignLanguageLeaksInKoreanProse,
     auditDraftWithDeterministicGuards,
     buildTwoPassDraftMessages,
     appendTwoPassPolishDirective,

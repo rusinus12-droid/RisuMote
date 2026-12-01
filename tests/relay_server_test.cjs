@@ -1296,6 +1296,38 @@ test('CBS evaluator & Leave r1.1 direct prompt builder honor global and local to
     const allLeaveText = leave.promptTemplate.map((it) => String(it.text || '')).join('\n');
     assert.ok(!allLeaveText.includes('Counts things out loud'), 'Bianca persona habit is softened');
     assert.ok(allLeaveText.includes('Gets terse and itemized when annoyed'));
+
+    // Korean numeral-counter rules: active in Korean mode, omitted in English/Japanese, [0] survives prose_polish=0
+    assert.ok(combinedDefaultRules.includes('KOREAN NUMERAL-COUNTER USAGE'), 'Korean output contract must enforce numeral-counter pairing');
+    assert.ok(combinedDefaultRules.includes('십일 층'));
+    assert.ok(combinedDefaultRules.includes('열한 시'));
+    assert.ok(combinedDefaultRules.includes('IDIOMATIC KOREAN NUMERALS'), 'Korean prose polish must reinforce idiomatic numerals');
+    assert.ok(!combinedBianca.includes('KOREAN NUMERAL-COUNTER USAGE'), 'English build must omit Korean numeral-counter rule');
+    assert.ok(!combinedBianca.includes('IDIOMATIC KOREAN NUMERALS'), 'English build must omit Korean prose numeral rule');
+
+    const jpMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_output_lang: '2' },
+    });
+    const combinedJp = jpMsgs.map((m) => m.content).join('\n');
+    assert.ok(!combinedJp.includes('KOREAN NUMERAL-COUNTER USAGE'), 'Japanese build must omit Korean numeral-counter rule');
+    assert.ok(!combinedJp.includes('IDIOMATIC KOREAN NUMERALS'), 'Japanese build must omit Korean prose numeral rule');
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedJp), 'No unresolved preset CBS macros in Japanese build');
+
+    const noPolishKoMsgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: baseSnap,
+        historyMessages: history,
+        userText: 'Enter the classroom.',
+        remoteToggleValues: { toggle_aide_prose_polish: '0' },
+    });
+    const combinedNoPolishKo = noPolishKoMsgs.map((m) => m.content).join('\n');
+    assert.ok(combinedNoPolishKo.includes('KOREAN NUMERAL-COUNTER USAGE'), 'Output contract Korean numeral rule stays active when prose polish is off');
+    assert.ok(!combinedNoPolishKo.includes('IDIOMATIC KOREAN NUMERALS'), 'Prose polish numeral rule is omitted when prose polish is off');
+    assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(combinedNoPolishKo), 'No unresolved preset CBS macros when prose polish is off');
     const loreSnap = {
         ...baseSnap,
         charContext: {
@@ -4246,6 +4278,11 @@ test('Leave sub_intimacy_asset option injects sex/position asset alignment only 
     });
     assert.ok(pureOn.includes('Intimate Asset & Position Tag Alignment (MANDATORY DURING SEXUAL BEATS)'));
     assert.ok(pureOn.includes('INTIMATE ASSET LOCK (RECENCY CHECK)'));
+    assert.ok(pureOn.includes('sole source of truth'));
+    assert.ok(pureOn.includes('authorized NSFW outfit segment'));
+    assert.ok(pureOn.includes('single-entry keyword'));
+    assert.ok(pureOn.includes('double spaces'));
+    assert.ok(!pureOn.includes('clothed/casual/home segment + act tag'));
     assert.ok(!/\{\{#if|\{\{getglobalvar|\{\{\/if\}\}/.test(pureOn), 'Pure Leave prompt must have zero unexpanded CBS tags');
 
     // 2) Pure Leave: turning off any of the 3 gates omits both directives
@@ -4296,7 +4333,87 @@ test('intimateAssetMode triggers intimate_asset_sfw_fallback guard on SFW emotio
         assert.ok(!okAudit.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'), `Expected ${validCmd} to pass intimate_asset_sfw_fallback`);
     }
 
-    // 2b) Toy/spanking prose with SFW emotion tag triggers intimate_asset_sfw_fallback
+    // 2b) Royal Character protocol NSFW tags pass cleanly, and all 17 SFW1 tags (including standing) trigger intimate_asset_sfw_fallback
+    const royalNsfwTags = [
+        'hh negligee breast_caress.png',
+        'yy negligee masturbation.png',
+        'yy negligee masturbation2.png',
+        'aa negligee sleepsex 1.png',
+        'aa negligee sleepsex 2.png',
+        'aa negligee sleepsex 3.png',
+        'aa negligee sleepsex 4.png',
+        'hh maid handjob 2.png',
+        'hh negligee fellatio 2.png',
+        'aa negligee paizuri 3.png',
+        'aa negligee paizuri2 4.png',
+        'aa negligee soft_cowgirl 1.png',
+        'aa negligee soft_reverse_cowgirl2 2.png',
+        'aa negligee rough_reverse_cowgirl 3.png',
+        'aa negligee soft_doggystyle 2.png',
+        'aa negligee rough_doggystyle2 3.png',
+        'aa negligee soft_missionary 1.png',
+        'aa negligee rough_missionary2 4.png',
+        'zz negligee gangbang 2.png',
+        'zz negligee gangbang2 3.png',
+        'aa pregnant pm_2.png',
+        'aa pregnant pd_3.png',
+        'aa pregnant pc_4.png',
+        'aa_pm_2.png',
+    ];
+    for (const tag of royalNsfwTags) {
+        const okAudit = relay.auditDraftWithDeterministicGuards(
+            `${sexProseBase}\n<img cmd="${tag}">`,
+            { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+        );
+        assert.ok(!okAudit.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'), `Expected ${tag} to pass intimate_asset_sfw_fallback`);
+    }
+
+    const royalSfw1Keywords = [
+        'angry', 'annoyed', 'aroused', 'attractiveness', 'crying', 'disgusting',
+        'happy', 'sad', 'shy', 'shy2', 'sleep', 'smirk', 'standing',
+        'surprised', 'thinking', 'wink', 'worried',
+    ];
+    for (const kw of royalSfw1Keywords) {
+        const sfwCmd = `hh casual ${kw}.png`;
+        const badAudit = relay.auditDraftWithDeterministicGuards(
+            `${sexProseBase}\n<img cmd="${sfwCmd}">`,
+            { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+        );
+        assert.ok(badAudit.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'), `Expected SFW1 tag ${sfwCmd} to trigger intimate_asset_sfw_fallback`);
+    }
+
+    // 2c) <img="..."> and {{img::...}} tag syntaxes + sleepsex/gangbang/breast-caress prose triggers
+    const shortImgSfw = relay.auditDraftWithDeterministicGuards(
+        `${sexProseBase}\n<img="hh casual standing.png">`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+    );
+    assert.ok(shortImgSfw.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'));
+
+    const macroImgSfw = relay.auditDraftWithDeterministicGuards(
+        `${sexProseBase}\n{{img::hh casual shy.png}}`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+    );
+    assert.ok(macroImgSfw.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'));
+
+    const shortImgNsfw = relay.auditDraftWithDeterministicGuards(
+        `${sexProseBase}\n<img="aa negligee fellatio 2.png">`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+    );
+    assert.ok(!shortImgNsfw.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'));
+
+    for (const prose of [
+        '잠든 틈을 탄 수면간이 이어졌다.',
+        '여러 남자가 달라붙는 윤간 장면이 계속됐다.',
+        '그녀의 부드러운 가슴을 쓰다듬으며 입술을 겹쳤다.',
+    ]) {
+        const proseAudit = relay.auditDraftWithDeterministicGuards(
+            `${prose}\n<img cmd="hh casual standing.png">`,
+            { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+        );
+        assert.ok(proseAudit.issues.some((it) => it.code === 'intimate_asset_sfw_fallback'), `Expected prose "${prose}" to trigger intimate_asset_sfw_fallback`);
+    }
+
+    // 2d) Toy/spanking prose with SFW emotion tag triggers intimate_asset_sfw_fallback
     const toyFallbackAudit = relay.auditDraftWithDeterministicGuards(
         '바이브를 켜고 진동이 닿자 그녀의 허리가 활처럼 휘었다.\n<img cmd="Jiwon_home_flustered">',
         { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
@@ -7632,5 +7749,794 @@ test('segment translations: persistent content-keyed store, marker protocol with
         await new Promise((r) => server.close(r));
         await new Promise((r) => upstream.close(r));
         fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('evaluateLorebookEntries deduplicates identical active lore entries without wasting token budget', () => {
+    const leave = relay.loadBundledLeavePreset();
+    assert.ok(leave, 'Bundled Leave preset must load');
+
+    const bodyA = '## [MUST FOLLOW!] Royal Character Image Commands\r\nUse NSFW keywords when appropriate.\r\nUniqueMarkerAlpha';
+    const bodyALf = '## [MUST FOLLOW!] Royal Character Image Commands\nUse NSFW keywords when appropriate.\nUniqueMarkerAlpha';
+    const bodyB = '## Different Lore Body\nUniqueMarkerBeta';
+    const hugeFiller = 'X'.repeat(8000);
+
+    // 1) Duplicate identical entries (across char/module, CRLF vs LF, differing titles) collapse to 1 and do not consume extra budget
+    const buckets = relay.evaluateLorebookEntries({
+        loreEntries: [
+            { uid: 'char:dup1', comment: '글노덮', alwaysActive: true, insertorder: 100, content: hugeFiller + '\n' + bodyA },
+            { uid: 'module:dup2', source: 'module', comment: '글노덮 (복사본)', alwaysActive: true, insertorder: 110, content: hugeFiller + '\n' + bodyALf },
+            { uid: 'char:other', comment: '글노덮', alwaysActive: true, insertorder: 120, content: bodyB },
+        ],
+        enabledModuleLoreUids: ['module:dup2'],
+        loreTokenBudget: 4000, // maxChars = 12000; 2 copies of hugeFiller (~16000) would evict char:other if duplicate consumed budget
+    });
+    assert.equal(buckets.normal.length, 2, 'Duplicate lore entry should collapse while distinct entry with same title survives');
+    assert.ok(buckets.normal[0].content.includes('UniqueMarkerAlpha'));
+    assert.ok(buckets.normal[1].content.includes('UniqueMarkerBeta'));
+
+    // 2) Identical content at different @@position / @@depth / @@role targets is NOT collapsed
+    const multiTargetBuckets = relay.evaluateLorebookEntries({
+        loreEntries: [
+            { uid: 'char:t1', comment: 'Shared', alwaysActive: true, insertorder: 10, content: 'SharedRuleBlock' },
+            { uid: 'char:t2', comment: 'Shared', alwaysActive: true, insertorder: 20, content: '@@position postEverything\nSharedRuleBlock' },
+            { uid: 'char:t3', comment: 'Shared', alwaysActive: true, insertorder: 30, content: '@@depth 2\n@@role user\nSharedRuleBlock' },
+        ],
+    });
+    assert.equal(multiTargetBuckets.normal.length, 1);
+    assert.equal(multiTargetBuckets.postEverything.length, 1);
+    assert.equal(multiTargetBuckets.depthEntries.length, 1);
+
+    // 3) Integration with buildDirectPromptMessages: [Static World Lorebook] receives [글노덮] only once
+    const msgs = relay.buildDirectPromptMessages({
+        preset: leave,
+        snap: {
+            charName: '세연세아',
+            charContext: {
+                name: '세연세아',
+                desc: 'Arjuna cafe.',
+                loreEntries: [
+                    { uid: 'char:g1', comment: '글노덮', alwaysActive: true, insertorder: 100, content: bodyA },
+                    { uid: 'module:g2', source: 'module', comment: '글노덮', alwaysActive: true, insertorder: 100, content: bodyALf },
+                ],
+                enabledModuleLoreUids: ['module:g2'],
+            },
+        },
+        historyMessages: [{ index: 0, role: 'user', raw: '안녕' }],
+        userText: '계속.',
+    });
+    const sysText = msgs.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+    const occurrences = sysText.split('UniqueMarkerAlpha').length - 1;
+    assert.equal(occurrences, 1, '[Static World Lorebook] must emit duplicated [글노덮] content only once');
+});
+
+test('lookupAssetTokenWithFallback and intimate_asset_invalid_tag handle double spaces and hallucinated stage digits', () => {
+    const registeredMap = {
+        'yy negligee masturbation2.png': 'assets/yy_m2.png',
+        'yy negligee masturbation2': 'assets/yy_m2.png',
+        'aa negligee soft_missionary 3.png': 'assets/aa_sm3.png',
+        'aa negligee soft_missionary 3': 'assets/aa_sm3.png',
+        'aa negligee soft_missionary.png': 'assets/aa_sm_base.png',
+        'jiwon_nude_doggysex.cum': 'assets/jiwon_dcum.png',
+    };
+    const lookup = (k) => registeredMap[k] || '';
+
+    // 1) Exact match wins for genuine multi-stage tags (never strips " 3")
+    assert.equal(relay.lookupAssetTokenWithFallback('aa negligee soft_missionary 3.png', lookup), 'assets/aa_sm3.png');
+
+    // 2) Double-space normalization resolves to exact multi-stage tag
+    assert.equal(relay.lookupAssetTokenWithFallback('aa negligee soft_missionary  3.png', lookup), 'assets/aa_sm3.png');
+
+    // 3) Single-entry stage-strip fallback resolves only when single-entry target exists
+    assert.equal(relay.lookupAssetTokenWithFallback('yy negligee masturbation2  3.png', lookup), 'assets/yy_m2.png');
+    assert.equal(relay.lookupAssetTokenWithFallback('yy negligee masturbation2 3.png', lookup), 'assets/yy_m2.png');
+    assert.equal(relay.lookupAssetTokenWithFallback('yy negligee nonexistent  3.png', lookup), '');
+
+    // 4) Meaningful dot suffixes such as ".cum" are never stripped as media extensions
+    assert.equal(relay.lookupAssetTokenWithFallback('jiwon_nude_doggysex.cum', lookup), 'assets/jiwon_dcum.png');
+
+    // 5) collectRegisteredAssetNames gathers char/module/assetMap entries cleanly
+    const collected = relay.collectRegisteredAssetNames({
+        charContext: {
+            charAssetNames: ['yy negligee masturbation2.png'],
+            emotionNames: ['hh casual happy.png'],
+            moduleAssetMap: { mod1: ['aa negligee soft_missionary 3.png'] },
+        },
+        assetMap: {
+            '[[RSASSET:x]]': '/api/asset/1',
+            'zz negligee gangbang 2.png': '/api/asset/2',
+        },
+    });
+    assert.deepEqual(collected, [
+        'yy negligee masturbation2.png',
+        'hh casual happy.png',
+        'aa negligee soft_missionary 3.png',
+        'zz negligee gangbang 2.png',
+    ]);
+
+    // 6) auditDraftWithDeterministicGuards: double space triggers intimate_asset_invalid_tag even without registeredAssets
+    const sexProse = '허리를 잡고 삽입을 이어갔다.';
+    const doubleSpaceNoReg = relay.auditDraftWithDeterministicGuards(
+        `${sexProse}\n<img cmd="yy negligee masturbation2  3.png">`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true }
+    );
+    assert.ok(doubleSpaceNoReg.issues.some((it) => it.code === 'intimate_asset_invalid_tag'));
+
+    // 7) With registeredAssets: both double-space and hallucinated single-space stage 3 trigger with suggested fix
+    const regList = ['yy negligee masturbation2.png', 'aa negligee soft_missionary 3.png'];
+    const doubleSpaceWithReg = relay.auditDraftWithDeterministicGuards(
+        `${sexProse}\n<img cmd="yy negligee masturbation2  3.png">`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true, registeredAssets: regList }
+    );
+    const issue1 = doubleSpaceWithReg.issues.find((it) => it.code === 'intimate_asset_invalid_tag');
+    assert.ok(issue1 && issue1.message.includes('yy negligee masturbation2.png'));
+
+    const badStageWithReg = relay.auditDraftWithDeterministicGuards(
+        `${sexProse}\n<img cmd="yy negligee masturbation2 3.png">`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true, registeredAssets: regList }
+    );
+    const issue2 = badStageWithReg.issues.find((it) => it.code === 'intimate_asset_invalid_tag');
+    assert.ok(issue2 && issue2.message.includes('yy negligee masturbation2.png'));
+
+    // 8) Exact registered tags pass cleanly
+    const validSingle = relay.auditDraftWithDeterministicGuards(
+        `${sexProse}\n<img cmd="yy negligee masturbation2.png">`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true, registeredAssets: regList }
+    );
+    assert.ok(!validSingle.issues.some((it) => it.code === 'intimate_asset_invalid_tag'));
+
+    const validStaged = relay.auditDraftWithDeterministicGuards(
+        `${sexProse}\n<img cmd="aa negligee soft_missionary 3.png">`,
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false, intimateAssetMode: true, registeredAssets: regList }
+    );
+    assert.ok(!validStaged.issues.some((it) => it.code === 'intimate_asset_invalid_tag'));
+});
+
+test('mobile reroll suppresses false ARAYA lost-turn and rollback alerts across multi-chat, direct, native, and empty-msgChatIds cases', async () => {
+    const os = require('node:os');
+    const tmpDirPath = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-mobile-reroll-'));
+    const storagePath = path.join(tmpDirPath, 'plugin-storage.json');
+    const journalPath = path.join(tmpDirPath, 'chat-journal.json');
+
+    const writeAraya = (activeChainIds, extraDormant = []) => {
+        const records = [];
+        for (let t = 0; t < 24; t += 1) {
+            records.push({
+                id: `r${t}`,
+                turnIdx: t,
+                createdAt: 100 + t,
+                msgChatIds: [`u${t}`, `a${t}`],
+                rawU: `U${t}`,
+                rawA: `A${t}`,
+            });
+        }
+        records.push(...extraDormant);
+        fs.writeFileSync(storagePath, JSON.stringify({
+            version: 1,
+            fallbackPluginStore: {
+                'araya:v1:chats': JSON.stringify({ '2d1d52a8': { label: '⚔⚔ 세연세아 #9', updatedAt: 5000 } }),
+                'araya:v1:c:2d1d52a8:manifest': JSON.stringify({
+                    schema: 'araya.manifest.v1',
+                    chatKey: '2d1d52a8',
+                    updatedAt: 5000,
+                    activeChain: activeChainIds,
+                    inheritedIds: [],
+                    chunkIds: [0],
+                }),
+                'araya:v1:c:2d1d52a8:chunk:0': JSON.stringify({ records }),
+            },
+        }), 'utf8');
+    };
+
+    // 1) Multi-chat + windowed snapshot + pending-user-text cases
+    const all24Ids = Array.from({ length: 24 }, (_, t) => `r${t}`);
+    writeAraya(all24Ids, [
+        { id: 'r24_old', turnIdx: 24, createdAt: 900, msgChatIds: [], rawU: '마지막 유저 입력', rawA: '이전 응답' },
+    ]);
+
+    const tok1 = 'tok-reroll-1';
+    const srv1 = relay.createRelayServer({
+        token: tok1,
+        chatJournalPath: journalPath,
+        pluginStoragePath: storagePath,
+        configOverride: { activeProfileId: '' },
+    });
+    await new Promise((r) => srv1.listen(0, '127.0.0.1', r));
+    const port1 = srv1.address().port;
+    const hdrs1 = { 'Content-Type': 'application/json', 'X-RisuStand-Token': tok1 };
+    const getPersistence = async () => JSON.parse((await requestHttp(port1, { path: '/api/state', headers: hdrs1 })).body).chatPersistence;
+    try {
+        // Multi-chat: Chat 0 has 20 turns, open Chat 1 has 25 turns (even with windowed snapshot missing turn 24 ids)
+        await requestHttp(port1, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: hdrs1,
+            body: JSON.stringify({
+                bridgeVersion: '2.0.0',
+                pluginVersion: '1.2.2',
+                catalog: {
+                    pcActiveCharIndex: 0,
+                    pcActiveChatIndex: 1,
+                    characters: [{
+                        index: 0,
+                        chaId: 'cha-seyeon',
+                        name: '⚔⚔ 세연세아',
+                        isPcActive: true,
+                        chats: [
+                            { index: 0, id: 'chat-0', name: 'Old Copy', msgCount: 40, turnCount: 20 },
+                            { index: 1, id: 'chat-1', name: 'New Chat 4', msgCount: 50, turnCount: 25 },
+                        ],
+                    }],
+                    modules: [],
+                    personas: [],
+                },
+                snapshot: {
+                    charIndex: 0,
+                    chatIndex: 1,
+                    charName: '⚔⚔ 세연세아',
+                    chatName: 'New Chat 4',
+                    chatUuid: 'chat-1',
+                    isPcActive: true,
+                    totalMessages: 50,
+                    messages: [{ index: 48, role: 'user', chatId: 'other-u', raw: '다른 내용', html: '다른 내용', text: '다른 내용', images: [] }],
+                },
+            }),
+        });
+        assert.deepEqual((await getPersistence()).arayaRecoverable, [], 'open Chat 1 with 25 turns must not fall back to Chat 0 (20 turns)');
+
+        // Pending user message with empty msgChatIds matching rawU at turnIdx === activeCount (24)
+        await requestHttp(port1, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: hdrs1,
+            body: JSON.stringify({
+                catalog: {
+                    pcActiveCharIndex: 0,
+                    pcActiveChatIndex: 1,
+                    characters: [{
+                        index: 0,
+                        chaId: 'cha-seyeon',
+                        name: '⚔⚔ 세연세아',
+                        isPcActive: true,
+                        chats: [
+                            { index: 0, id: 'chat-0', name: 'Old Copy', msgCount: 40, turnCount: 20 },
+                            { index: 1, id: 'chat-1', name: 'New Chat 4', msgCount: 49, turnCount: 24 },
+                        ],
+                    }],
+                    modules: [],
+                    personas: [],
+                },
+                snapshot: {
+                    charIndex: 0,
+                    chatIndex: 1,
+                    charName: '⚔⚔ 세연세아',
+                    chatName: 'New Chat 4',
+                    chatUuid: 'chat-1',
+                    isPcActive: true,
+                    totalMessages: 49,
+                    messages: [
+                        { index: 47, role: 'char', chatId: 'a23', raw: 'A23', html: 'A23', text: 'A23', images: [] },
+                        { index: 48, role: 'user', chatId: 'u24-new', raw: '마지막 유저 입력', html: '마지막 유저 입력', text: '마지막 유저 입력', images: [] },
+                    ],
+                },
+            }),
+        });
+        assert.deepEqual((await getPersistence()).arayaRecoverable, [], 'pending user prompt matching rawU must suppress false lost-turn alert even when msgChatIds is empty');
+
+        // Genuine loss (chat ends on turn 23 char message, turn 24 user prompt missing too) IS still reported
+        await requestHttp(port1, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: hdrs1,
+            body: JSON.stringify({
+                catalog: {
+                    pcActiveCharIndex: 0,
+                    pcActiveChatIndex: 1,
+                    characters: [{
+                        index: 0,
+                        chaId: 'cha-seyeon',
+                        name: '⚔⚔ 세연세아',
+                        isPcActive: true,
+                        chats: [
+                            { index: 0, id: 'chat-0', name: 'Old Copy', msgCount: 40, turnCount: 20 },
+                            { index: 1, id: 'chat-1', name: 'New Chat 4', msgCount: 48, turnCount: 24 },
+                        ],
+                    }],
+                    modules: [],
+                    personas: [],
+                },
+                snapshot: {
+                    charIndex: 0,
+                    chatIndex: 1,
+                    charName: '⚔⚔ 세연세아',
+                    chatName: 'New Chat 4',
+                    chatUuid: 'chat-1',
+                    isPcActive: true,
+                    totalMessages: 48,
+                    messages: [
+                        { index: 47, role: 'char', chatId: 'a23', raw: 'A23', html: 'A23', text: 'A23', images: [] },
+                    ],
+                },
+            }),
+        });
+        const realLoss = (await getPersistence()).arayaRecoverable;
+        assert.equal(realLoss.length, 1);
+        assert.equal(realLoss[0].lastRecoverableTurnIdx, 24);
+    } finally {
+        if (typeof srv1.closeAllConnections === 'function') srv1.closeAllConnections();
+        await new Promise((r) => srv1.close(r));
+    }
+
+    // 2) Direct remote reroll in flight suppresses arayaRecoverable even when ARAYA record has mismatched IDs/turnIdx
+    let releaseLlm = null;
+    const llmServer = http.createServer((req, res) => {
+        req.on('data', () => {});
+        req.on('end', () => {
+            releaseLlm = () => {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ choices: [{ message: { content: '새 응답' } }] }));
+            };
+        });
+    });
+    await new Promise((r) => llmServer.listen(0, '127.0.0.1', r));
+    const llmPort = llmServer.address().port;
+    const tok2 = 'tok-reroll-direct';
+    const srv2 = relay.createRelayServer({
+        token: tok2,
+        chatJournalPath: journalPath,
+        pluginStoragePath: storagePath,
+        configOverride: {
+            activeProfileId: 'p-reroll',
+            directPresetId: '',
+            profiles: [{
+                id: 'p-reroll',
+                name: 'RerollMock',
+                providerType: 'openai_compat',
+                baseUrl: `http://127.0.0.1:${llmPort}/v1/chat/completions`,
+                apiKey: 'sk-test',
+                model: 'mock-model',
+            }],
+        },
+    });
+    await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
+    const port2 = srv2.address().port;
+    const hdrs2 = { 'Content-Type': 'application/json', 'X-RisuStand-Token': tok2 };
+    try {
+        await requestHttp(port2, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: hdrs2,
+            body: JSON.stringify({
+                catalog: {
+                    pcActiveCharIndex: -1,
+                    pcActiveChatIndex: -1,
+                    characters: [{ index: 0, chaId: 'cha-seyeon', name: '⚔⚔ 세연세아', isPcActive: false, chats: [{ index: 0, id: 'chat-1', name: 'Chat 1', msgCount: 48, turnCount: 24 }] }],
+                    modules: [],
+                    personas: [],
+                },
+                snapshot: {
+                    charIndex: 0,
+                    chatIndex: 0,
+                    charName: '⚔⚔ 세연세아',
+                    chatName: 'Chat 1',
+                    chatUuid: 'chat-1',
+                    isPcActive: false,
+                    totalMessages: 48,
+                    messages: [
+                        { index: 46, role: 'user', chatId: 'u23', raw: 'U23', html: 'U23', text: 'U23', images: [] },
+                        { index: 47, role: 'char', chatId: 'a23', raw: 'A23', html: 'A23', text: 'A23', images: [] },
+                    ],
+                },
+            }),
+        });
+        const rrRes = await requestHttp(port2, {
+            method: 'POST',
+            path: '/api/chat/reroll',
+            headers: hdrs2,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, msgIndex: 47 }),
+        });
+        assert.equal(rrRes.status, 200);
+        for (let i = 0; i < 40 && !releaseLlm; i += 1) await new Promise((r) => setTimeout(r, 15));
+        assert.ok(releaseLlm, 'LLM request must be in flight');
+        const midState = JSON.parse((await requestHttp(port2, { path: '/api/state', headers: hdrs2 })).body).chatPersistence;
+        assert.deepEqual(midState.arayaRecoverable, [], 'active direct reroll must suppress ARAYA lost-turn banner');
+        releaseLlm();
+        for (let i = 0; i < 40; i += 1) {
+            const st = JSON.parse((await requestHttp(port2, { path: '/api/state', headers: hdrs2 })).body);
+            if (!st.directGenerating) break;
+            await new Promise((r) => setTimeout(r, 15));
+        }
+        const postState = JSON.parse((await requestHttp(port2, { path: '/api/state', headers: hdrs2 })).body).chatPersistence;
+        assert.deepEqual(postState.arayaRecoverable, [], 'post-reroll settle window must keep suppressing transient ARAYA banner');
+    } finally {
+        if (releaseLlm) try { releaseLlm(); } catch (_) {}
+        if (typeof srv2.closeAllConnections === 'function') srv2.closeAllConnections();
+        if (typeof llmServer.closeAllConnections === 'function') llmServer.closeAllConnections();
+        await new Promise((r) => srv2.close(r));
+        await new Promise((r) => llmServer.close(r));
+    }
+
+    // 3) Native PC reroll suppresses transient N -> N-1 rollback alert while generating, then real drop triggers rollback
+    const tok3 = 'tok-reroll-native';
+    const journalPath3 = path.join(tmpDirPath, 'chat-journal-native.json');
+    fs.writeFileSync(journalPath3, JSON.stringify({
+        version: 1,
+        entries: {
+            'cha-seyeon::chat-1': {
+                key: 'cha-seyeon::chat-1',
+                chaId: 'cha-seyeon',
+                charIndex: 0,
+                charName: '⚔⚔ 세연세아',
+                chatIndex: 0,
+                chatId: 'chat-1',
+                chatName: 'Chat 1',
+                messageCount: 4,
+                turnCount: 2,
+                pcPersisted: true,
+                updatedAt: 1000,
+                chatObj: {
+                    id: 'chat-1',
+                    message: [
+                        { role: 'user', chatId: 'u0', data: 'U0' },
+                        { role: 'char', chatId: 'a0', data: 'A0' },
+                        { role: 'user', chatId: 'u1', data: 'U1' },
+                        { role: 'char', chatId: 'a1', data: 'A1' },
+                    ],
+                },
+            },
+        },
+        dismissedRollbacks: {},
+        dismissedAraya: {},
+    }), 'utf8');
+    const srv3 = relay.createRelayServer({
+        token: tok3,
+        chatJournalPath: journalPath3,
+        configOverride: { activeProfileId: '', remoteDirectOnly: false },
+    });
+    await new Promise((r) => srv3.listen(0, '127.0.0.1', r));
+    const port3 = srv3.address().port;
+    const hdrs3 = { 'Content-Type': 'application/json', 'X-RisuStand-Token': tok3 };
+    const nativePoll = (generating, msgs) => requestHttp(port3, {
+        method: 'POST',
+        path: '/api/pc/poll',
+        headers: hdrs3,
+        body: JSON.stringify({
+            bridgeVersion: '2.0.0',
+            generating,
+            catalog: {
+                pcActiveCharIndex: 0,
+                pcActiveChatIndex: 0,
+                characters: [{ index: 0, chaId: 'cha-seyeon', name: '⚔⚔ 세연세아', isPcActive: true, chats: [{ index: 0, id: 'chat-1', name: 'Chat 1', msgCount: msgs.length, turnCount: Math.floor(msgs.length / 2) }] }],
+                modules: [],
+                personas: [],
+            },
+            snapshot: {
+                charIndex: 0,
+                chatIndex: 0,
+                charName: '⚔⚔ 세연세아',
+                chatName: 'Chat 1',
+                chatUuid: 'chat-1',
+                isPcActive: true,
+                totalMessages: msgs.length,
+                messages: msgs.map((m, i) => ({ index: i, role: m.role, chatId: m.chatId, raw: m.data, html: m.data, text: m.data, images: [] })),
+            },
+        }),
+    });
+    try {
+        const base4 = [
+            { role: 'user', chatId: 'u0', data: 'U0' },
+            { role: 'char', chatId: 'a0', data: 'A0' },
+            { role: 'user', chatId: 'u1', data: 'U1' },
+            { role: 'char', chatId: 'a1', data: 'A1' },
+        ];
+        await nativePoll(false, base4);
+        const natRes = await requestHttp(port3, {
+            method: 'POST',
+            path: '/api/chat/reroll',
+            headers: hdrs3,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, msgIndex: 3 }),
+        });
+        assert.equal(natRes.status, 200);
+        assert.equal(JSON.parse(natRes.body).mode, 'native_risu');
+
+        // PC picks up reroll_message, splices msg #3 (msgCount drops 4 -> 3) while generating: true
+        await nativePoll(true, base4.slice(0, 3));
+        const duringNative = JSON.parse((await requestHttp(port3, { path: '/api/state', headers: hdrs3 })).body).chatPersistence;
+        assert.deepEqual(duringNative.rollbacks, [], 'native reroll splice while generating must not fire rollback alert');
+
+        // PC finishes generating (back to 4 msgs)
+        await nativePoll(false, base4);
+        // Subsequent unexpected non-reroll drop (4 -> 2) MUST still trigger rollback detection
+        await nativePoll(false, base4.slice(0, 2));
+        const realRollback = JSON.parse((await requestHttp(port3, { path: '/api/state', headers: hdrs3 })).body).chatPersistence;
+        assert.equal(realRollback.rollbacks.length, 1);
+    } finally {
+        if (typeof srv3.closeAllConnections === 'function') srv3.closeAllConnections();
+        await new Promise((r) => srv3.close(r));
+        try { fs.rmSync(tmpDirPath, { recursive: true, force: true }); } catch (_) {}
+    }
+});
+
+test('detectForeignLanguageLeaksInKoreanProse and Two-Pass LangRepair catch & fix CJK, kana, and English leaks without false positives', async () => {
+    // 1) Unit checks on detectForeignLanguageLeaksInKoreanProse & auditDraftWithDeterministicGuards
+    const cjkAndGlued = relay.detectForeignLanguageLeaksInKoreanProse(
+        '무릎을他的手 안에 붙잡고 그녀의 手를 끌어당겼다. 차가운 새벽 바람이 열린 창문을 스치며 방 안을 흔들었다.',
+        { userText: '계속 진행.', charName: '이세희', personaName: '푸딩' }
+    );
+    assert.ok(cjkAndGlued.cjkLeaks.includes('他的手'));
+    assert.ok(cjkAndGlued.cjkLeaks.includes('手'));
+
+    const kanaLeak = relay.detectForeignLanguageLeaksInKoreanProse(
+        '그녀の 손끝이 차가워진 채로 거친 바닥을 짚었다. 방 안은 말없이 조용히 식어 가고 있었다.',
+        { userText: '계속.', charName: '이세희', personaName: '푸딩' }
+    );
+    assert.ok(kanaLeak.cjkLeaks.includes('の'));
+
+    const enLeaks = relay.detectForeignLanguageLeaksInKoreanProse(
+        '"……세아야. 엄마 here—" 그녀가 softly 숨을 내쉬었다. Suddenly 복도 쪽 문이 열렸고 방 안의 모든 소리가 멎은 채 정적이 내려앉았다.',
+        { userText: '계속.', charName: '이세희', personaName: '푸딩' }
+    );
+    assert.ok(enLeaks.englishLeaks.includes('here'));
+    assert.ok(enLeaks.englishLeaks.includes('softly'));
+    assert.ok(enLeaks.englishLeaks.includes('Suddenly'));
+
+    const enAudit = relay.auditDraftWithDeterministicGuards(
+        '"……세아야. 엄마 here—" 그녀가 softly 숨을 내쉬었다. 창가의 푸른 빛이 방 안을 천천히 비추고 있었고 세 모녀의 시선이 문 쪽을 향했다.',
+        { prevAssistantText: '', userText: '계속.', personaName: '푸딩', isRpMode: false }
+    );
+    assert.equal(enAudit.ok, false);
+    assert.ok(enAudit.issues.some((it) => it.code === 'english_language_leak'));
+
+    // 2) Clean Korean + allowed tokens must NOT trigger false positives
+    const cleanText = [
+        '그녀는 대인(大人)스럽게 웃으며 TV 앞 소파에 앉았다. iPhone 화면과 YouTube 알람, CCTV 경고등이 떴다.',
+        '푸딩과 Alice가 서로를 바라보며 조용히 고개를 끄덕였다. Cafe 메뉴판도 놓여 있었다.',
+        '<img cmd="yy negligee soft_missionary 2.png">',
+        '<statusdata>\n📖 Leave HUD · 2025-05-14 04:52 · Room\n</statusdata>',
+        '[ 05/14 (Wed) 04:52 | 아르주나 2층 | status text ]',
+    ].join('\n\n');
+    const cleanLeaks = relay.detectForeignLanguageLeaksInKoreanProse(cleanText, {
+        userText: 'Cafe 앞에서 기다렸다.',
+        charName: 'Alice',
+        personaName: '푸딩',
+    });
+    assert.deepEqual(cleanLeaks.allLeaks, []);
+
+    // 3) Two-Pass E2E: Pass 1 leaks English -> Pass 2 audit receives english_language_leak;
+    //    when Pass 2 itself leaks CJK + English, a single surgical repair call fixes it while preserving HUD/img/status.
+    const calls = [];
+    const mockLlm = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+            const parsed = JSON.parse(body);
+            calls.push(parsed);
+            const idx = calls.length;
+            let content = '';
+            if (idx === 1) {
+                content = '"……세아야. 엄마 here—" 그녀가 조용히 숨을 고르며 방 안을 살폈다. 창가로 푸른 빛이 스며들었다.';
+            } else if (idx === 2) {
+                content = [
+                    '그의 손이 무릎을他的手 아래로 눌렀다. "……세아야. 엄마 here—" 그녀가 창가를 바라보며 숨을 골랐다.',
+                    '<img cmd="hh negligee soft_missionary 2.png">',
+                    '<statusdata>\n📖 Leave HUD · 05:02 · 방\n</statusdata>',
+                    '[ 05/14 (Wed) 05:02 | 아르주나 2층 | 계속 ]',
+                ].join('\n\n');
+            } else if (idx === 3) {
+                content = [
+                    '그의 손이 무릎을 그의 손 아래로 눌렀다. "……세아야. 엄마 여기 있어—" 그녀가 창가를 바라보며 숨을 골랐다.',
+                    '<img cmd="hh negligee soft_missionary 2.png">',
+                    '<statusdata>\n📖 Leave HUD · 05:02 · 방\n</statusdata>',
+                    '[ 05/14 (Wed) 05:02 | 아르주나 2층 | 계속 ]',
+                ].join('\n\n');
+            } else {
+                // Second chat turn: Pass 1 & Pass 2 both clean -> must only make 2 calls (no repair call)
+                content = '방 안에는 얕은 숨소리만 남았다. 창가 너머로 새벽빛이 조금씩 번져 오기 시작했다.';
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+        });
+    });
+    await new Promise((r) => mockLlm.listen(0, '127.0.0.1', r));
+    const llmPort = mockLlm.address().port;
+    const tok = 'tok-lang-repair';
+    const srv = relay.createRelayServer({
+        token: tok,
+        configOverride: {
+            activeProfileId: 'p-lang',
+            directPresetId: 'bundled:leave',
+            directHistoryMode: 'chunked',
+            directPipelineMode: 'two_pass',
+            profiles: [{
+                id: 'p-lang',
+                name: 'LangMock',
+                providerType: 'openai_compat',
+                baseUrl: `http://127.0.0.1:${llmPort}/v1/chat/completions`,
+                apiKey: 'sk-test',
+                model: 'mock-model',
+            }],
+        },
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const srvPort = srv.address().port;
+    const hdrs = { 'X-RisuStand-Token': tok, 'Content-Type': 'application/json' };
+    try {
+        await requestHttp(srvPort, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: hdrs,
+            body: JSON.stringify({
+                catalog: { characters: [{ index: 0, name: '이세희', chats: [{ index: 0, id: 'c0', name: 'Chat 1', msgCount: 1 }] }] },
+                snapshot: {
+                    charIndex: 0,
+                    chatIndex: 0,
+                    charName: '이세희',
+                    chatName: 'Chat 1',
+                    isPcActive: false,
+                    charContext: { name: '이세희', personaName: '푸딩', desc: 'Scene.' },
+                    messages: [{ index: 0, role: 'user', raw: '시작.' }],
+                },
+            }),
+        });
+        const send1 = await requestHttp(srvPort, {
+            method: 'POST',
+            path: '/api/chat/send',
+            headers: hdrs,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, text: '계속.' }),
+        });
+        assert.equal(send1.status, 200);
+        for (let i = 0; i < 80 && calls.length < 3; i += 1) await new Promise((r) => setTimeout(r, 20));
+        assert.equal(calls.length, 3, 'Expected Pass 1 + Pass 2 + 1 surgical LangRepair call');
+        const pass2Joined = calls[1].messages.map((m) => m.content).join('\n');
+        assert.ok(pass2Joined.includes('english_language_leak'), 'Pass 2 must see Pass 1 english_language_leak audit');
+        assert.ok(calls[2].messages[0].content.includes('SURGICAL LANGUAGE-PURITY REPAIR'));
+
+        // Poll queued command to verify repaired text was committed with HUD/img/status intact
+        await new Promise((r) => setTimeout(r, 50));
+        const pollCmdRes = await requestHttp(srvPort, {
+            method: 'POST',
+            path: '/api/pc/poll',
+            headers: hdrs,
+            body: JSON.stringify({ supportsBatchCommands: true }),
+        });
+        const cmds = JSON.parse(pollCmdRes.body).commands || [];
+        const appendCmd = cmds.find((c) => c && c.type === 'append_messages');
+        assert.ok(appendCmd, 'Repaired reply must be queued to PC');
+        const charMsg = appendCmd.payload.messages.find((m) => m.role === 'char');
+        assert.ok(charMsg && charMsg.data.includes('엄마 여기 있어—'));
+        assert.ok(!charMsg.data.includes('他的手') && !charMsg.data.includes('here—'));
+        assert.ok(charMsg.data.includes('<img cmd="hh negligee soft_missionary 2.png">'));
+        assert.ok(charMsg.data.includes('<statusdata>'));
+        assert.ok(charMsg.data.includes('[ 05/14 (Wed) 05:02 | 아르주나 2층 | 계속 ]'));
+
+        // Clean turn: Pass 1 & Pass 2 clean -> only 2 more LLM calls (total 5)
+        const send2 = await requestHttp(srvPort, {
+            method: 'POST',
+            path: '/api/chat/send',
+            headers: hdrs,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, text: '다음.' }),
+        });
+        assert.equal(send2.status, 200);
+        for (let i = 0; i < 80 && calls.length < 5; i += 1) await new Promise((r) => setTimeout(r, 20));
+        await new Promise((r) => setTimeout(r, 50));
+        assert.equal(calls.length, 5, 'Clean Pass 2 must NOT trigger an extra LangRepair call');
+    } finally {
+        if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections();
+        if (typeof mockLlm.closeAllConnections === 'function') mockLlm.closeAllConnections();
+        await new Promise((r) => srv.close(r));
+        await new Promise((r) => mockLlm.close(r));
+    }
+});
+
+test('chat-end plugin floating controls dock inside bubble/footer row and pinned floats stay within chat column', async () => {
+    const server = relay.createRelayServer({ token: 'float-dock-token' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+        const res = await requestHttp(port, { path: '/' });
+        assert.equal(res.status, 200);
+        const html = res.body;
+
+        assert.ok(html.includes('.rs-bubble-footer-row'));
+        assert.ok(html.includes('.rs-chat-end-float.is-in-bubble'));
+        assert.ok(html.includes('.rs-chat-end-float.is-in-footer-row'));
+        assert.ok(html.includes('--rs-nav-w'));
+        assert.ok(html.includes('--rs-chat-col-w'));
+        assert.ok(html.includes('function resolveChatEndFloatHost('));
+
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch);
+        new vm.Script(scriptMatch[1], { filename: 'webapp-float-dock.js' });
+
+        const fnMatch = scriptMatch[1].match(/function resolveChatEndFloatHost\(\)\s*\{[\s\S]*?\n  \}/);
+        assert.ok(fnMatch, 'resolveChatEndFloatHost function must be present');
+
+        const mkNode = (id, cls = [], children = []) => ({
+            id,
+            classList: { contains: (c) => cls.includes(c) },
+            children,
+        });
+
+        const runResolve = ({ bookMode = false, tabChat = null, bookColumns = null }) => {
+            const ctx = {
+                isBookMode: () => bookMode,
+                document: {
+                    getElementById: (id) => {
+                        if (id === 'tab-chat') return tabChat;
+                        if (id === 'bookColumns') return bookColumns;
+                        return null;
+                    },
+                },
+            };
+            const out = vm.runInNewContext(`${fnMatch[0]}\nresolveChatEndFloatHost();`, ctx);
+            return {
+                hostId: out && out.hostEl ? out.hostEl.id : null,
+                inBubble: Boolean(out && out.inBubble),
+                inFooterRow: Boolean(out && out.inFooterRow),
+            };
+        };
+
+        // 1. Char bubble with .rs-bubble-footer-row
+        const footerRow1 = mkNode('footer1', ['rs-bubble-footer-row']);
+        const charBubble1 = mkNode('cb1', ['msg-bubble'], [footerRow1]);
+        const tab1 = {
+            id: 'tab-chat',
+            querySelectorAll: (sel) => (sel === '.msg-wrap.char > .msg-bubble' ? [charBubble1] : [charBubble1]),
+        };
+        assert.deepEqual(runResolve({ tabChat: tab1 }), {
+            hostId: 'footer1',
+            inBubble: true,
+            inFooterRow: true,
+        });
+
+        // 2. Char bubble without .rs-bubble-footer-row
+        const charBubble2 = mkNode('cb2', ['msg-bubble'], [mkNode('other', ['msg-txt'])]);
+        const tab2 = {
+            id: 'tab-chat',
+            querySelectorAll: (sel) => (sel === '.msg-wrap.char > .msg-bubble' ? [charBubble2] : [charBubble2]),
+        };
+        assert.deepEqual(runResolve({ tabChat: tab2 }), {
+            hostId: 'cb2',
+            inBubble: true,
+            inFooterRow: false,
+        });
+
+        // 3. Trailing user bubble after char bubble (prefers char bubble)
+        const charBubble3 = mkNode('cb3', ['msg-bubble'], []);
+        const userBubble3 = mkNode('ub3', ['msg-bubble'], []);
+        const tab3 = {
+            id: 'tab-chat',
+            querySelectorAll: (sel) => {
+                if (sel === '.msg-wrap.char > .msg-bubble') return [charBubble3];
+                if (sel === '.msg-wrap > .msg-bubble') return [charBubble3, userBubble3];
+                return [];
+            },
+        };
+        assert.deepEqual(runResolve({ tabChat: tab3 }), {
+            hostId: 'cb3',
+            inBubble: true,
+            inFooterRow: false,
+        });
+
+        // 4. Empty chat fallback to #tab-chat
+        const tabEmpty = {
+            id: 'tab-chat',
+            querySelectorAll: () => [],
+        };
+        assert.deepEqual(runResolve({ tabChat: tabEmpty }), {
+            hostId: 'tab-chat',
+            inBubble: false,
+            inFooterRow: false,
+        });
+
+        // 5. Book mode (#bookColumns)
+        const bookCols = mkNode('bookColumns', ['book-columns']);
+        assert.deepEqual(runResolve({ bookMode: true, tabChat: tab1, bookColumns: bookCols }), {
+            hostId: 'bookColumns',
+            inBubble: false,
+            inFooterRow: false,
+        });
+    } finally {
+        await new Promise((r) => server.close(r));
     }
 });
