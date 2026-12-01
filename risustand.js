@@ -7378,7 +7378,7 @@
                         totalChatMessages: allMsgs.length,
                         note: String(chatObj.note || '').slice(0, 4000),
                         personaName,
-                        personaPrompt: String(personaPrompt || '').slice(0, 4000),
+                        personaPrompt: String(personaPrompt || '').slice(0, 16000),
                         personaIcon,
                         charImage,
                         charAssetNames: renderCtx.charAssetNames,
