@@ -244,6 +244,72 @@ test('CBS #when multi-greeting, editdisplay regex, and <img src=...> module asse
     }
 });
 
+test('card <img cmd="..."> asset tags with spaces, ".png" and ".cum" names resolve like RisuAI (exact, then closest within assetMaxDifference, else nothing)', async () => {
+    const makeCharacters = () => [{
+        name: 'YY',
+        firstMessage: '',
+        alternateGreetings: [],
+        defaultVariables: '',
+        additionalAssets: [
+            ['yy', 'assets/portrait.png', 'png'],
+            ['yy casual sad', 'assets/sad.png', 'png'],
+            ['yy casual doggysex', 'assets/dog.png', 'png'],
+            ['yy casual doggysex.cum', 'assets/dogcum.png', 'png'],
+        ],
+        emotionImages: [],
+        // The card's own protocol: <img cmd="asset name"> becomes an asset image.
+        customscript: [{ comment: 'IMG CMD', type: 'editdisplay', in: '<img cmd="(.+?)">', out: '{{img::$1}}', ableFlag: false }],
+        chats: [{
+            name: 'Chat',
+            fmIndex: -1,
+            scriptstate: {},
+            message: [
+                { role: 'char', data: '그녀가 고개를 숙였다.\n<img cmd="yy casual sad.png">' },
+                { role: 'char', data: '숨이 거칠어졌다.\n<img cmd="yy casual doggysex.cum.png">' },
+                { role: 'char', data: '자세를 바꿨다.\n<img cmd="yy casual missionary.png">' },
+                { role: 'char', data: '눈물이 고였다.\n<img cmd="yy_casual_sadd">' },
+            ],
+        }],
+    }];
+    const pngHead = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    // Each asset's bytes carry its own path, so the test can tell which asset was picked.
+    const onReadImage = (p) => (p && p.startsWith('assets/') ? Uint8Array.from([...pngHead, ...Buffer.from(p)]) : null);
+    const pickedAssets = (snap, index) => {
+        const msg = snap.messages.find((m) => m.index === index);
+        return (msg.images || []).map((tok) => {
+            const id = String(tok).slice('[[RSASSET:'.length, -2);
+            const b64 = String(snap.assetMap[id] || '').split(',')[1] || '';
+            return Buffer.from(b64, 'base64').toString('latin1').slice(pngHead.length);
+        });
+    };
+    const baseDb = () => ({ enabledModules: [], modules: [], personas: [{ name: '푸딩', personaPrompt: '' }], selectedPersona: 0, customscript: [], globalChatVariables: {}, characters: [] });
+
+    const harness = await bootPluginWithMockRisu({ db: baseDb(), characters: makeCharacters(), onReadImage });
+    try {
+        const snap = harness.polls[0] && harness.polls[0].snapshot;
+        assert.ok(snap, 'initial snapshot present');
+        assert.deepEqual(pickedAssets(snap, 0), ['assets/sad.png'], 'spaces + ".png" find the registered asset');
+        assert.deepEqual(pickedAssets(snap, 1), ['assets/dogcum.png'], 'a ".cum" climax tag keeps its own image, not the base position or the "yy" portrait');
+        assert.deepEqual(pickedAssets(snap, 2), [], 'an unregistered position tag shows nothing instead of a look-alike asset');
+        assert.deepEqual(pickedAssets(snap, 3), ['assets/sad.png'], 'underscores and a one-letter typo are within RisuAI\'s assetMaxDifference');
+        assert.doesNotMatch(snap.messages.find((m) => m.index === 2).html, /<img/);
+    } finally {
+        await harness.cleanup();
+    }
+
+    // legacyMediaFindings (RisuAI setting) turns the closest-match step off.
+    const legacy = await bootPluginWithMockRisu({ db: { ...baseDb(), legacyMediaFindings: true }, characters: makeCharacters(), onReadImage });
+    try {
+        const snap = legacy.polls[0] && legacy.polls[0].snapshot;
+        assert.ok(snap, 'initial snapshot present');
+        assert.deepEqual(pickedAssets(snap, 3), [], 'no fuzzy match with legacyMediaFindings');
+        assert.deepEqual(pickedAssets(snap, 1), ['assets/dogcum.png'], 'a name that differs only by a media extension still matches');
+        assert.deepEqual(pickedAssets(snap, 2), []);
+    } finally {
+        await legacy.cleanup();
+    }
+});
+
 test('native alternateGreetings and set_first_message command switching', async () => {
     const db = {
         enabledModules: [],

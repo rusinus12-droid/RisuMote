@@ -1529,7 +1529,7 @@ async function rebuildDisplayedSnapshot(baseSnap = state.baseSnapshot, adapter =
         const rsVal = resolveRsPlaceholder(tok);
         if (rsVal !== null) return rsVal;
         const lower = tok.toLowerCase();
-        const noExt = lower.replace(/\.[a-z0-9]{2,5}$/i, '');
+        const noExt = lower.replace(/\.(?:webp|png|jpe?g|gif|mp4|webm|avi|m4p|m4v|mp3|wav|ogg)$/i, '');
         const mappedPath = mergedAssetPaths[tok] || mergedAssetPaths[lower] || mergedAssetPaths[noExt] || '';
         const luaAssetPaths = luaDisplayRes && luaDisplayRes.assetPathsByName;
         const fromLua = Boolean(luaAssetPaths && (luaAssetPaths[tok] || luaAssetPaths[lower] || luaAssetPaths[noExt]));

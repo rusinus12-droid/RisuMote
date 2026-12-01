@@ -1497,7 +1497,9 @@ function createModuleAdapter({
             if (!assetPathsByName[name]) assetPathsByName[name] = p;
             const lower = name.toLowerCase();
             if (!assetPathsByName[lower]) assetPathsByName[lower] = p;
-            const noExt = lower.replace(/\.[a-z0-9]{2,5}$/i, '');
+            // Only real media extensions: asset names such as "doggysex.cum" or "mfm.groupsex"
+            // carry meaningful dot suffixes that must not collapse onto the base asset.
+            const noExt = lower.replace(/\.(?:webp|png|jpe?g|gif|mp4|webm|avi|m4p|m4v|mp3|wav|ogg)$/i, '');
             if (noExt && !assetPathsByName[noExt]) assetPathsByName[noExt] = p;
             if (ext && !lower.includes('.')) {
                 const withExt = `${lower}.${String(ext).toLowerCase()}`;

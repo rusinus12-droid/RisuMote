@@ -1885,52 +1885,145 @@
         }
     }
 
-    function buildAssetLookup(charObj) {
-        const list = [];
-        const pushAsset = (name, path) => {
+    // ---- Asset name matching, as RisuAI does it (src/ts/parser/parser.svelte.ts) ----
+    // {{img::name}}/{{raw::name}}/... first look the lowercased name up exactly; failing that,
+    // getClosestMatch() picks the character asset whose "trimmed" name (known media extension
+    // removed, then spaces, _, - , . and similar punctuation dropped) is closest by Levenshtein
+    // distance, if within db.assetMaxDifference (4 by default). With legacyMediaFindings on there
+    // is no fuzzy step. A tag naming an unregistered asset therefore shows nothing rather than
+    // some other image that merely shares part of its name.
+    const RISU_ASSET_TRIM_EXTS = ['webp', 'png', 'jpg', 'jpeg', 'gif', 'mp4', 'webm', 'avi', 'm4p', 'm4v', 'mp3', 'wav', 'ogg'];
+    const RISU_ASSET_MAX_DIFFERENCE_DEFAULT = 4;
+
+    function risuAssetTrim(str) {
+        let s = String(str || '');
+        for (const e of RISU_ASSET_TRIM_EXTS) {
+            if (s.endsWith('.' + e)) s = s.substring(0, s.length - e.length - 1);
+        }
+        return s.trim().replace(/[_ -.]/g, '');
+    }
+
+    function risuAssetDistance(a, b, cap = Infinity) {
+        if (a === b) return 0;
+        if (Math.abs(a.length - b.length) > cap) return cap + 1;
+        let prev = new Array(b.length + 1);
+        let cur = new Array(b.length + 1);
+        for (let j = 0; j <= b.length; j += 1) prev[j] = j;
+        for (let i = 1; i <= a.length; i += 1) {
+            cur[0] = i;
+            let rowMin = cur[0];
+            for (let j = 1; j <= b.length; j += 1) {
+                cur[j] = Math.min(prev[j - 1] + (a.charAt(i - 1) === b.charAt(j - 1) ? 0 : 1), prev[j] + 1, cur[j - 1] + 1);
+                if (cur[j] < rowMin) rowMin = cur[j];
+            }
+            if (rowMin > cap) return cap + 1;
+            const t = prev; prev = cur; cur = t;
+        }
+        return prev[b.length];
+    }
+
+    function normalizeAssetMatchOptions(opts = {}) {
+        const raw = Number(opts && opts.maxDifference);
+        return {
+            maxDifference: Number.isFinite(raw) && raw >= 0 ? raw : RISU_ASSET_MAX_DIFFERENCE_DEFAULT,
+            legacy: Boolean(opts && opts.legacy),
+        };
+    }
+
+    // Removes one trailing media extension only, so meaningful dot suffixes such as "doggysex.cum"
+    // or "mfm.groupsex" stay part of the name.
+    function stripMediaExtension(name) {
+        const s = String(name || '');
+        for (const e of RISU_ASSET_TRIM_EXTS) {
+            if (s.endsWith('.' + e)) return s.substring(0, s.length - e.length - 1);
+        }
+        return s;
+    }
+
+    // exactEntries: [{ n: lowercased name, p: path }] in priority order (first wins).
+    // fuzzyEntries: the character's own assets, the only ones RisuAI fuzzy-matches.
+    // Besides RisuAI's exact lookup, names are also equal across a media extension
+    // ("big_portrait" ↔ "big_portrait.png"), which RisuStand has always accepted.
+    function createRisuAssetMatcher(exactEntries, fuzzyEntries, opts = {}) {
+        const { maxDifference, legacy } = normalizeAssetMatchOptions(opts);
+        const exact = new Map();
+        const noExt = new Map();
+        for (const it of exactEntries || []) {
+            if (!it || !it.n || !it.p) continue;
+            if (!exact.has(it.n)) exact.set(it.n, it.p);
+            const bare = stripMediaExtension(it.n);
+            if (bare && !noExt.has(bare)) noExt.set(bare, it.p);
+        }
+        const fuzzy = (fuzzyEntries || [])
+            .filter((it) => it && it.n && it.p)
+            .map((it) => ({ t: risuAssetTrim(it.n), p: it.p }));
+        const cache = new Map();
+        return (rawName, { maxDifference: maxOverride } = {}) => {
+            const key = String(rawName || '').trim().toLowerCase();
+            if (!key) return null;
+            if (exact.has(key)) return exact.get(key);
+            const bareKey = stripMediaExtension(key);
+            if (noExt.has(bareKey)) return noExt.get(bareKey);
+            if (legacy || !fuzzy.length) return null;
+            const limit = Number.isFinite(maxOverride) ? Math.min(maxOverride, maxDifference) : maxDifference;
+            const cacheKey = `${limit}\u0000${key}`;
+            if (cache.has(cacheKey)) return cache.get(cacheKey);
+            const t = risuAssetTrim(key);
+            let best = null;
+            let bestDist = Infinity;
+            for (const it of fuzzy) {
+                const d = risuAssetDistance(t, it.t, Math.min(bestDist, limit + 1));
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = it.p;
+                    if (d === 0) break;
+                }
+            }
+            const out = bestDist <= limit ? best : null;
+            if (cache.size > 512) cache.clear();
+            cache.set(cacheKey, out);
+            return out;
+        };
+    }
+
+    let assetMatchSettingsCache = null;
+    async function getAssetMatchSettings(db = null) {
+        if (db && (db.assetMaxDifference !== undefined || db.legacyMediaFindings !== undefined)) {
+            assetMatchSettingsCache = { at: Date.now(), value: { maxDifference: db.assetMaxDifference, legacy: db.legacyMediaFindings } };
+            return assetMatchSettingsCache.value;
+        }
+        if (assetMatchSettingsCache && Date.now() - assetMatchSettingsCache.at < 30000) return assetMatchSettingsCache.value;
+        let value = {};
+        try {
+            const res = await risuai.getDatabase(['assetMaxDifference', 'legacyMediaFindings']);
+            if (res) value = { maxDifference: res.assetMaxDifference, legacy: res.legacyMediaFindings };
+        } catch (_) {}
+        assetMatchSettingsCache = { at: Date.now(), value };
+        return value;
+    }
+
+    function buildAssetLookup(charObj, matchOpts = {}) {
+        const charAssets = [];
+        const exactEntries = [];
+        const pushAsset = (target, name, path) => {
             if (name && path) {
-                list.push({ name: String(name).trim().toLowerCase(), path: String(path).trim() });
+                const entry = { n: String(name).trim().toLowerCase(), p: String(path).trim() };
+                exactEntries.push(entry);
+                if (target) target.push(entry);
             }
         };
         if (charObj && Array.isArray(charObj.additionalAssets)) {
             for (const a of charObj.additionalAssets) {
-                if (Array.isArray(a)) pushAsset(a[0], a[1]);
+                if (Array.isArray(a)) pushAsset(charAssets, a[0], a[1]);
             }
         }
         if (charObj && Array.isArray(charObj.emotionImages)) {
             for (const e of charObj.emotionImages) {
-                if (Array.isArray(e)) pushAsset(e[0], e[1]);
+                if (Array.isArray(e)) pushAsset(null, e[0], e[1]);
             }
         }
-        const exact = new Map(list.map((item) => [item.name, item.path]));
-        const findPath = (rawName) => {
-            if (!rawName) return null;
-            const key = String(rawName).trim().toLowerCase();
-            if (!key) return null;
-            if (exact.has(key)) return exact.get(key);
-            const noExt = key.replace(/\.[a-z0-9]{2,5}$/i, '');
-            if (exact.has(noExt)) return exact.get(noExt);
-            for (const item of list) {
-                const itemNoExt = item.name.replace(/\.[a-z0-9]{2,5}$/i, '');
-                if (itemNoExt === noExt || item.name.startsWith(noExt + '.')) {
-                    return item.path;
-                }
-            }
-            // Normalized fallback (ignores _, -, spaces, extension)
-            const norm = (s) => s.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[\s_\-]+/g, '').toLowerCase();
-            const normKey = norm(key);
-            if (normKey.length >= 2) {
-                for (const item of list) {
-                    if (norm(item.name) === normKey) return item.path;
-                }
-                for (const item of list) {
-                    if (norm(item.name).includes(normKey) || normKey.includes(norm(item.name))) {
-                        return item.path;
-                    }
-                }
-            }
-            return null;
-        };
+        const match = createRisuAssetMatcher(exactEntries, charAssets, matchOpts);
+        const findPath = (rawName) => (rawName ? match(rawName) : null);
         return { findPath };
     }
 
@@ -1939,8 +2032,11 @@
         const text = String(rawMsg);
         const patterns = [
             /\{\{(?:img|raw|asset|image|emotion)::([^}]+)\}\}/gi,
-            /<img\s*=\s*["']?([^"'\s>]+)["']?\s*\/?>/gi,
+            /<img\s*=\s*(?:"([^"]+)"|'([^']+)'|([^"'\s>]+))\s*\/?>/gi,
             /<img[^>]+src\s*=\s*["']([^"']+)["']/gi,
+            // Card protocols such as <img cmd="yy casual sad.png"> that the card's own regex
+            // turns into an asset image; names may contain spaces and dots.
+            /<img\b[^>]*?\bcmd\s*=\s*(?:"([^"]+)"|'([^']+)'|([^"'\s>]+))/gi,
             /!\[[^\]]*\]\(([^)\s]+)\)/gi,
             /\[(?:img|image)\s*[:=]\s*([^\]]+)\]/gi,
         ];
@@ -1948,7 +2044,7 @@
         for (const re of patterns) {
             let m;
             while ((m = re.exec(text)) !== null) {
-                const val = (m[1] || '').trim();
+                const val = (m[1] || m[2] || m[3] || '').trim();
                 if (val && !val.startsWith('http://') && !val.startsWith('https://') && !val.startsWith('data:')) {
                     matches.push({ idx: m.index, val });
                 }
@@ -2143,7 +2239,7 @@
                 }
             }
         } catch (_) {}
-        const assetLookup = buildAssetLookup(charObj);
+        const assetLookup = buildAssetLookup(charObj, await getAssetMatchSettings());
 
         const total = rawMessages.length;
         const startIdx = Math.max(0, total - 30);
@@ -6301,67 +6397,55 @@
             return null;
         }
     
-        function buildLookup(charObj, enabledModules = []) {
-            const list = [];
-            const pushEntry = (rawName, rawPath, ext) => {
+        function buildLookup(charObj, enabledModules = [], matchOpts = {}) {
+            const exactEntries = [];
+            const charAssets = [];
+            const pushEntry = (target, rawName, rawPath, ext) => {
                 if (!rawName || !rawPath) return;
                 const name = String(rawName).trim();
                 const pathStr = String(rawPath).trim();
-                list.push({ n: name.toLowerCase(), p: pathStr });
+                const entry = { n: name.toLowerCase(), p: pathStr };
+                exactEntries.push(entry);
+                if (target) target.push(entry);
                 if (ext && !name.includes('.')) {
-                    list.push({ n: `${name}.${String(ext).trim()}`.toLowerCase(), p: pathStr });
+                    exactEntries.push({ n: `${name}.${String(ext).trim()}`.toLowerCase(), p: pathStr });
                 }
             };
-            const pushRawItem = (entry) => {
+            const pushRawItem = (target, entry) => {
                 if (Array.isArray(entry)) {
-                    pushEntry(entry[0], entry[1], entry[2]);
+                    pushEntry(target, entry[0], entry[1], entry[2]);
                 } else if (entry && typeof entry === 'object') {
-                    pushEntry(entry.name || entry.key || '', entry.path || entry.key || '', entry.ext || '');
+                    pushEntry(target, entry.name || entry.key || '', entry.path || entry.key || '', entry.ext || '');
                 }
             };
             if (charObj && Array.isArray(charObj.additionalAssets)) {
-                for (const a of charObj.additionalAssets) pushRawItem(a);
+                for (const a of charObj.additionalAssets) pushRawItem(charAssets, a);
             }
             if (charObj && Array.isArray(charObj.emotionImages)) {
-                for (const e of charObj.emotionImages) pushRawItem(e);
+                for (const e of charObj.emotionImages) pushRawItem(null, e);
             }
             for (const m of enabledModules || []) {
                 if (m && Array.isArray(m.assets)) {
-                    for (const a of m.assets) pushRawItem(a);
+                    for (const a of m.assets) pushRawItem(null, a);
                 }
             }
-            const norm = (s) => String(s || '').replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[\s_\-]+/g, '').toLowerCase();
-            const findSingle = (rawName) => {
+            const match = createRisuAssetMatcher(exactEntries, charAssets, matchOpts);
+            const decodeName = (rawName) => {
                 let decoded = String(rawName || '').trim();
                 if (decoded.includes('%')) {
                     try { decoded = decodeURIComponent(decoded); } catch (_) {}
                 }
-                const rawLower = decoded.toLowerCase();
-                if (!rawLower) return null;
-                for (const item of list) {
-                    if (item.n === rawLower) return item.p;
-                }
-                const k = norm(rawLower);
-                if (!k) return null;
-                for (const item of list) {
-                    if (norm(item.n) === k) return item.p;
-                }
-                for (const item of list) {
-                    const nk = norm(item.n);
-                    if (nk && nk.includes(k)) return item.p;
-                }
-                for (const item of list) {
-                    const nk = norm(item.n);
-                    if (nk && nk.length >= 2 && k.includes(nk)) return item.p;
-                }
-                return null;
+                return decoded;
             };
             return (rawName, seasonSuffix = '') => {
+                const name = decodeName(rawName);
+                if (!name) return null;
                 if (seasonSuffix) {
-                    const withSuffix = findSingle(String(rawName || '') + String(seasonSuffix));
+                    // Only a variant that really exists for the season; never a near miss.
+                    const withSuffix = match(name + String(seasonSuffix), { maxDifference: 0 });
                     if (withSuffix) return withSuffix;
                 }
-                return findSingle(rawName);
+                return match(name);
             };
         }
 
@@ -6483,19 +6567,20 @@
             };
 
             // Pass 1: Resolve {{raw/path/img/asset/image/emotion/inlay/inlayed::...}} and <img=...>
-            const macroRe = /<img\s*=\s*["']?([^"'\s>]+)["']?\s*\/?>|\{\{(?:(inlay|inlayed)|(img|raw|path|asset|image|emotion))::([^}]+)\}\}/gi;
+            const macroRe = /<img\s*=\s*(?:"([^"]+)"|'([^']+)'|([^"'\s>]+))\s*\/?>|\{\{(?:(inlay|inlayed)|(img|raw|path|asset|image|emotion))::([^}]+)\}\}/gi;
             const macroMatches = [];
             let m;
             while ((m = macroRe.exec(src)) !== null) {
-                const isAttrTag = !m[1] && isInsideAttrOrCssUrl(m.index);
-                if (m[1]) {
-                    macroMatches.push({ start: m.index, end: macroRe.lastIndex, kind: 'asset', name: m[1].trim(), asImgTag: true });
-                } else if (m[2]) {
-                    macroMatches.push({ start: m.index, end: macroRe.lastIndex, kind: 'inlay', name: m[4].trim(), asImgTag: !isAttrTag });
+                const imgEqName = m[1] || m[2] || m[3] || '';
+                const isAttrTag = !imgEqName && isInsideAttrOrCssUrl(m.index);
+                if (imgEqName) {
+                    macroMatches.push({ start: m.index, end: macroRe.lastIndex, kind: 'asset', name: imgEqName.trim(), asImgTag: true });
+                } else if (m[4]) {
+                    macroMatches.push({ start: m.index, end: macroRe.lastIndex, kind: 'inlay', name: m[6].trim(), asImgTag: !isAttrTag });
                 } else {
-                    const macroName = (m[3] || '').toLowerCase();
+                    const macroName = (m[5] || '').toLowerCase();
                     const isRawUrlMacro = macroName === 'raw' || macroName === 'path';
-                    macroMatches.push({ start: m.index, end: macroRe.lastIndex, kind: 'asset', name: m[4].trim(), asImgTag: isRawUrlMacro ? false : !isAttrTag });
+                    macroMatches.push({ start: m.index, end: macroRe.lastIndex, kind: 'asset', name: m[6].trim(), asImgTag: isRawUrlMacro ? false : !isAttrTag });
                 }
             }
             let html = '';
@@ -6972,6 +7057,8 @@
                         'userIcon',
                         'customscript',
                         'globalChatVariables',
+                        'assetMaxDifference',
+                        'legacyMediaFindings',
                     ]);
                     if (db) {
                         cachedSnapDb = db;
@@ -7031,7 +7118,7 @@
                 personaPrompt = activePersonaObj.personaPrompt || '';
             }
 
-            const findPath = buildLookup(charObj, enabledModules);
+            const findPath = buildLookup(charObj, enabledModules, await getAssetMatchSettings(db));
             const renderCtx = buildRenderContext(charObj, chatObj, db, personaName, enabledModules, -1, allMsgs.length, allMsgs, personaPrompt, { personaIcon, charImage });
             const collector = createAssetCollector(findPath, Boolean(cfg.includeImages), renderCtx.vars.current_season_suffix || '');
             const outMsgs = [];
