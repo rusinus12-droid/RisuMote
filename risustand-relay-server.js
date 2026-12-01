@@ -22204,6 +22204,7 @@ function renderWebApp() {
           method: 'POST',
           body: JSON.stringify({
             pluginName: targetPlugin,
+            guiInstanceId: d.guiInstanceId || '',
             calls: d.calls,
           }),
         });
@@ -22230,7 +22231,7 @@ function renderWebApp() {
       try {
         const res = await api('/api/plugins/gui-rpc', {
           method: 'POST',
-          body: JSON.stringify({ pluginName: targetPlugin, method: d.method, args: d.args || [] }),
+          body: JSON.stringify({ pluginName: targetPlugin, guiInstanceId: d.guiInstanceId || '', method: d.method, args: d.args || [] }),
         });
         if (document.getElementById('pluginGuiFrame') === frame && frame.contentWindow) {
           frame.contentWindow.postMessage({ __rsGuiRpcRes: 1, reqId: d.reqId, ok: true, value: res ? res.value : undefined }, '*');
@@ -28221,6 +28222,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     pluginName: body.pluginName,
                     method: body.method,
                     args: body.args || [],
+                    guiInstanceId: typeof body.guiInstanceId === 'string' ? body.guiInstanceId : '',
                 });
                 return sendJson(res, 200, { ok: true, value }, req);
             } catch (e) {
@@ -28235,6 +28237,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                 const results = await pluginAdapter.handleGuiRpcBatch({
                     pluginName: body.pluginName,
                     calls: Array.isArray(body.calls) ? body.calls : [],
+                    guiInstanceId: typeof body.guiInstanceId === 'string' ? body.guiInstanceId : '',
                 });
                 return sendJson(res, 200, { ok: true, results }, req);
             } catch (e) {

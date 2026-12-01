@@ -96,6 +96,18 @@ function createSandboxCrypto() {
 
 const URL_BLACKLIST = Object.freeze(['risuai.xyz', 'risuai.net', 'sionyw.com']);
 
+// Opening a plugin's settings GUI in the browser (buildPluginGuiSrcdoc) boots a second copy of the
+// whole plugin script next to the backend VM copy that receives chat hooks. Plugins that elect a
+// single active instance through storage (Asset Maid: `asset_maid:v1:active-instance`, last writer
+// wins) would let that GUI copy silently take the claim away from the backend copy. Keys that look
+// like instance locks are therefore isolated per GUI copy (see handleGuiRpc); everything else, such
+// as settings, still writes through to PC RisuAI.
+const GUI_INSTANCE_LOCK_KEY_RX = /active[-_]?instance|instance[-_]?(?:id|token|lock)|leader|heartbeat/i;
+
+function isGuiInstanceLockKey(key) {
+    return GUI_INSTANCE_LOCK_KEY_RX.test(String(key ?? ''));
+}
+
 function cloneJson(val) {
     if (val === undefined || val === null) return val;
     if (typeof val !== 'object') return val;
@@ -4724,6 +4736,9 @@ function buildPluginGuiSrcdoc({ plugin, entryId = '', theme = 'dark', webLocalSn
   const meta = JSON.parse(document.getElementById('__rs_meta').textContent || '{}');
   const pluginCode = JSON.parse(document.getElementById('__rs_plugin_code').textContent || '""');
   let rpcSeq = 0;
+  // One id per boot of this GUI copy: the server keeps this copy's instance-lock storage keys
+  // (e.g. "active-instance" claims) apart from the backend VM copy that receives chat hooks.
+  const guiInstanceId = 'gui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
   const pendingRpc = new Map();
   const chatListeners = new Set();
   const BATCHABLE_RPC_RX = /^(?:pluginStorage|safeLocalStorage|localPluginStorage|webStorage)\\.|^db\\.|^getArg(?:ument)?$|^ipc\\.poll$/;
@@ -4746,6 +4761,7 @@ function buildPluginGuiSrcdoc({ plugin, entryId = '', theme = 'dark', webLocalSn
         __rsGuiRpc: 1,
         reqId: one.reqId,
         pluginName: meta.name,
+        guiInstanceId,
         method: one.method,
         args: one.args,
       }, '*');
@@ -4754,6 +4770,7 @@ function buildPluginGuiSrcdoc({ plugin, entryId = '', theme = 'dark', webLocalSn
     window.parent.postMessage({
       __rsGuiRpcBatch: 1,
       pluginName: meta.name,
+      guiInstanceId,
       calls: items,
     }, '*');
   }
@@ -4780,6 +4797,7 @@ function buildPluginGuiSrcdoc({ plugin, entryId = '', theme = 'dark', webLocalSn
         __rsGuiRpc: 1,
         reqId,
         pluginName: meta.name,
+        guiInstanceId,
         method,
         args: argList,
       }, '*');
@@ -5987,6 +6005,10 @@ function createPluginAdapter({
     const fallbackLocalPlugin = new Map();
     const webLocalStore = new Map();
     const webSessionStore = new Map();
+    // GUI-copy-only storage for instance-lock keys: `${pluginName}\0${guiInstanceId}` -> Map(`${storeKind}\0${key}` -> { op: 'set'|'remove', value? }).
+    // Never persisted, never shared with the backend VM copy or other GUI copies. Insertion order doubles as LRU order.
+    const guiInstanceOverlays = new Map();
+    const GUI_OVERLAY_MAX_INSTANCES = 32;
     const dirtyStoreOps = new Map(); // `${storeKind}\0${key}` -> { storeKind, key, op: 'set'|'remove'|'clear', value? }
     const fallbackAssetStore = new Map();
     const fallbackInlayStore = new Map();
@@ -9873,7 +9895,67 @@ function createPluginAdapter({
         await Promise.race([work, new Promise((r) => setTimeout(r, 5000))]);
     }
 
-    async function handleGuiRpc({ pluginName, method, args = [] }) {
+    function getGuiInstanceOverlay(pluginName, guiInstanceId, create = false) {
+        const id = `${String(pluginName || '')}\0${String(guiInstanceId || '').slice(0, 128)}`;
+        let overlay = guiInstanceOverlays.get(id);
+        if (overlay) {
+            guiInstanceOverlays.delete(id);
+            guiInstanceOverlays.set(id, overlay);
+            return overlay;
+        }
+        if (!create) return null;
+        overlay = new Map();
+        guiInstanceOverlays.set(id, overlay);
+        while (guiInstanceOverlays.size > GUI_OVERLAY_MAX_INSTANCES) {
+            guiInstanceOverlays.delete(guiInstanceOverlays.keys().next().value);
+        }
+        return overlay;
+    }
+
+    function normalizeGuiStoreValue(storeKind, value) {
+        if (storeKind === 'pluginStorage') return JSON.parse(JSON.stringify(value) ?? 'null');
+        if (storeKind === 'safeLocalStorage' || storeKind === 'webLocalStorage' || storeKind === 'webSessionStorage') return String(value ?? '');
+        return cloneJson(value);
+    }
+
+    // Returns undefined when the GUI copy has no overlay entry for the key (read falls through to shared storage).
+    function readGuiOverlay(overlay, storeKind, key) {
+        const hit = overlay ? overlay.get(`${storeKind}\0${key}`) : null;
+        if (!hit) return undefined;
+        return hit.op === 'remove' ? null : cloneJson(hit.value);
+    }
+
+    function writeGuiOverlay(pluginName, guiInstanceId, storeKind, key, op, value) {
+        const overlay = getGuiInstanceOverlay(pluginName, guiInstanceId, true);
+        overlay.set(`${storeKind}\0${key}`, op === 'remove' ? { op } : { op, value: normalizeGuiStoreValue(storeKind, value) });
+        return true;
+    }
+
+    function dropGuiOverlayKind(overlay, storeKind) {
+        if (!overlay) return;
+        const prefix = `${storeKind}\0`;
+        for (const ok of [...overlay.keys()]) {
+            if (ok.startsWith(prefix)) overlay.delete(ok);
+        }
+    }
+
+    function applyGuiOverlayToKeys(overlay, storeKind, keys) {
+        if (!overlay || !overlay.size) return keys;
+        const keySet = new Set(keys);
+        const prefix = `${storeKind}\0`;
+        for (const [ok, entry] of overlay.entries()) {
+            if (!ok.startsWith(prefix)) continue;
+            const k = ok.slice(prefix.length);
+            if (entry.op === 'remove') keySet.delete(k);
+            else keySet.add(k);
+        }
+        return Array.from(keySet);
+    }
+
+    // `guiInstanceId` identifies one browser GUI copy of the plugin (one iframe boot). Writes of
+    // instance-lock keys (isGuiInstanceLockKey) from that copy stay in its own overlay; all other
+    // storage calls behave exactly like the backend VM copy's and persist to PC RisuAI.
+    async function handleGuiRpc({ pluginName, method, args = [], guiInstanceId = '' }) {
         const entry = getPluginEntry(pluginName);
         if (!entry) throw new Error(`Plugin '${pluginName}' not found`);
         const a = Array.isArray(args) ? args : [];
@@ -9896,8 +9978,19 @@ function createPluginAdapter({
             const scope = String(a[0] || 'local');
             const targetMap = scope === 'session' ? webSessionStore : webLocalStore;
             const storeKind = scope === 'session' ? 'webSessionStorage' : 'webLocalStorage';
+            const overlay = getGuiInstanceOverlay(pluginName, guiInstanceId);
             if (op === 'getAll') {
-                return Object.fromEntries(targetMap.entries());
+                const all = Object.fromEntries(targetMap.entries());
+                const prefix = `${storeKind}\0`;
+                for (const [ok, hit] of (overlay ? overlay.entries() : [])) {
+                    if (!ok.startsWith(prefix)) continue;
+                    if (hit.op === 'remove') delete all[ok.slice(prefix.length)];
+                    else all[ok.slice(prefix.length)] = hit.value;
+                }
+                return all;
+            }
+            if ((op === 'setItem' || op === 'removeItem') && isGuiInstanceLockKey(a[1])) {
+                return writeGuiOverlay(pluginName, guiInstanceId, storeKind, String(a[1] ?? ''), op === 'setItem' ? 'set' : 'remove', a[2]);
             }
             if (op === 'setItem') {
                 const key = String(a[1] ?? '');
@@ -9914,6 +10007,7 @@ function createPluginAdapter({
                 return true;
             }
             if (op === 'clear') {
+                dropGuiOverlayKind(overlay, storeKind);
                 targetMap.clear();
                 recordStorageEvent(pluginName, { op: 'write', storeKind, key: '*', ok: true });
                 if (scope !== 'session') scheduleSaveStorage();
@@ -9925,16 +10019,30 @@ function createPluginAdapter({
         const storageMatch = String(method || '').match(/^(pluginStorage|safeLocalStorage|localPluginStorage)\.(.+)$/);
         if (storageMatch) {
             const [, kind, op] = storageMatch;
+            const overlay = getGuiInstanceOverlay(pluginName, guiInstanceId);
+            const isItemOp = op === 'getItem' || op === 'setItem' || op === 'removeItem';
+            if (isItemOp && isGuiInstanceLockKey(a[0])) {
+                const k = String(a[0]);
+                if (op === 'getItem') {
+                    const own = readGuiOverlay(overlay, kind, k);
+                    return own !== undefined ? own : await storeGet(kind, k, pluginName);
+                }
+                return writeGuiOverlay(pluginName, guiInstanceId, kind, k, op === 'setItem' ? 'set' : 'remove', a[1]);
+            }
             if (op === 'getItem') return await storeGet(kind, a[0], pluginName);
             if (op === 'setItem') return await storeSet(kind, a[0], a[1], pluginName);
             if (op === 'removeItem') return await storeRemove(kind, a[0], pluginName);
-            if (op === 'clear') return await storeClear(kind, pluginName);
-            if (op === 'keys') return await storeKeys(kind, pluginName);
+            if (op === 'clear') {
+                dropGuiOverlayKind(overlay, kind);
+                return await storeClear(kind, pluginName);
+            }
+            const guiKeys = async () => applyGuiOverlayToKeys(overlay, kind, await storeKeys(kind, pluginName));
+            if (op === 'keys') return await guiKeys();
             if (op === 'key') {
-                const ks = await storeKeys(kind, pluginName);
+                const ks = await guiKeys();
                 return ks[Number(a[0])] ?? null;
             }
-            if (op === 'length') return (await storeKeys(kind, pluginName)).length;
+            if (op === 'length') return (await guiKeys()).length;
         }
 
         if (method === 'db.getCurrentCharacterIndex') return (await dbGetCurrentIndices()).charIndex;
@@ -10013,7 +10121,7 @@ function createPluginAdapter({
         return /(?:^|\.)(?:set|remove|clear|save|create|reload|post|update|write)/i.test(m);
     }
 
-    async function handleGuiRpcBatch({ pluginName, calls = [] }) {
+    async function handleGuiRpcBatch({ pluginName, calls = [], guiInstanceId = '' }) {
         if (!Array.isArray(calls) || !calls.length) return [];
         const slice = calls.slice(0, 64);
         const hasMutation = slice.some((c) => isMutatingGuiRpcMethod(c && c.method, c && c.args));
@@ -10059,6 +10167,7 @@ function createPluginAdapter({
                     pluginName: c.pluginName || pluginName,
                     method: c.method,
                     args: Array.isArray(c.args) ? c.args : [],
+                    guiInstanceId,
                 });
                 results[idx] = { reqId: c.reqId || '', ok: true, value };
             } catch (err) {
@@ -10707,6 +10816,7 @@ function createPluginAdapter({
         chatPanels.clear();
         pluginRuntimeLedger.clear();
         guiIpcOutbox.length = 0;
+        guiInstanceOverlays.clear();
         for (const k of Object.keys(hookState)) hookState[k].length = 0;
     }
 
@@ -10774,5 +10884,6 @@ module.exports = {
     createSyncWebStorage,
     buildLiveGuiViewerSrcdoc,
     buildPluginGuiSrcdoc,
+    isGuiInstanceLockKey,
     createPluginAdapter,
 };

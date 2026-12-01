@@ -3898,3 +3898,233 @@ test('Relay serves plugin VM blob URLs only to authenticated clients (live GUI v
         await new Promise((resolve) => server.close(resolve));
     }
 });
+
+function makeConnectedPcStoreRpc() {
+    const pcStore = new Map();
+    const calls = [];
+    return {
+        pcStore,
+        calls,
+        rpc: {
+            isConnected: () => true,
+            async invoke(op, args = []) {
+                calls.push({ op, args });
+                if (op === 'pluginStorage.getItem') return pcStore.has(args[0]) ? JSON.parse(JSON.stringify(pcStore.get(args[0]))) : null;
+                if (op === 'pluginStorage.getMany') {
+                    const out = {};
+                    for (const k of (args[0] || [])) out[k] = pcStore.has(k) ? pcStore.get(k) : null;
+                    return out;
+                }
+                if (op === 'pluginStorage.setItem') { pcStore.set(args[0], JSON.parse(JSON.stringify(args[1] ?? null))); return true; }
+                if (op === 'pluginStorage.removeItem') { pcStore.delete(args[0]); return true; }
+                if (op === 'pluginStorage.clear') { pcStore.clear(); return true; }
+                if (op === 'pluginStorage.keys') return Array.from(pcStore.keys());
+                return null;
+            },
+        },
+    };
+}
+
+const INSTANCE_CLAIM_STUB = `
+//@name instance_claim_stub
+//@display-name Instance Claim Stub
+//@api 3.0
+//@version 1.0.0
+const LOCK_KEY = 'claim_stub:v1:active-instance';
+const token = 'backend-' + Math.random().toString(36).slice(2, 10);
+const claimer = {
+  async claim() { await risuai.pluginStorage.setItem(LOCK_KEY, token); },
+  async isActive() {
+    const cur = await risuai.pluginStorage.getItem(LOCK_KEY);
+    const s = typeof cur === 'string' ? cur.trim() : '';
+    return !s || s === token;
+  },
+};
+(async () => {
+  await claimer.claim();
+  await risuai.pluginStorage.setItem('claim_stub:v1:booted-token', token);
+})();
+risuai.addRisuChatListener('output', async () => {
+  const active = await claimer.isActive();
+  await risuai.pluginStorage.setItem('claim_stub:v1:last-check', active ? 'active' : 'inactive');
+});
+`;
+
+test('GUI copy of a plugin cannot steal a single-active-instance claim from the backend VM copy (Asset Maid active-instance)', async () => {
+    const { pcStore, calls, rpc } = makeConnectedPcStoreRpc();
+    const adapter = adapterMod.createPluginAdapter({ persistDisabled: true, hostRpc: rpc });
+    const LOCK = 'claim_stub:v1:active-instance';
+    const gui = (guiInstanceId, method, args) => adapter.handleGuiRpc({ pluginName: 'instance_claim_stub', method, args, guiInstanceId });
+    const runHook = async () => {
+        pcStore.delete('claim_stub:v1:last-check');
+        await adapter.dispatchChatOutput({ charIndex: 0, chatIndex: 0, messageIndex: 0 });
+        await waitUntil(() => pcStore.has('claim_stub:v1:last-check'));
+        return pcStore.get('claim_stub:v1:last-check');
+    };
+    try {
+        await adapter.addCustomPlugin({ filename: 'instance_claim_stub.js', enabled: true, script: INSTANCE_CLAIM_STUB });
+        await waitUntil(() => pcStore.has('claim_stub:v1:booted-token'));
+        const backendToken = pcStore.get('claim_stub:v1:booted-token');
+        assert.equal(pcStore.get(LOCK), backendToken, 'backend VM copy claims the lock at boot');
+        assert.equal(await runHook(), 'active');
+
+        // The GUI copy boots, reads the backend claim, then claims for itself (Asset Maid: V2t(o).claim()).
+        assert.equal(await gui('gui-A', 'pluginStorage.getItem', [LOCK]), backendToken);
+        await gui('gui-A', 'pluginStorage.setItem', [LOCK, 'gui-token-A']);
+        assert.equal(await gui('gui-A', 'pluginStorage.getItem', [LOCK]), 'gui-token-A', 'GUI copy reads back its own claim');
+        assert.equal(pcStore.get(LOCK), backendToken, 'GUI claim must never reach PC RisuAI pluginStorage');
+        assert.ok(!calls.some((c) => c.op === 'pluginStorage.setItem' && c.args[0] === LOCK && c.args[1] === 'gui-token-A'));
+        assert.equal(await runHook(), 'active', 'backend copy keeps its claim after a GUI session claims');
+
+        // Same while a turn is active (turnCache must not pick up the GUI claim either).
+        await adapter.prepareTurn(0, 0);
+        assert.equal(adapter.getTurnContext().active, true);
+        await gui('gui-A', 'pluginStorage.setItem', [LOCK, 'gui-token-A2']);
+        assert.equal(await runHook(), 'active', 'backend copy keeps its claim during an active turn');
+        adapter.endTurn();
+
+        // Each GUI copy has its own overlay.
+        assert.equal(await gui('gui-B', 'pluginStorage.getItem', [LOCK]), backendToken);
+        await gui('gui-B', 'pluginStorage.setItem', [LOCK, 'gui-token-B']);
+        assert.equal(await gui('gui-B', 'pluginStorage.getItem', [LOCK]), 'gui-token-B');
+        assert.equal(await gui('gui-A', 'pluginStorage.getItem', [LOCK]), 'gui-token-A2');
+
+        // A GUI copy releasing its claim on unload must not delete the backend claim.
+        await gui('gui-A', 'pluginStorage.removeItem', [LOCK]);
+        assert.equal(await gui('gui-A', 'pluginStorage.getItem', [LOCK]), null);
+        assert.ok(!(await gui('gui-A', 'pluginStorage.keys', [])).includes(LOCK));
+        assert.ok((await gui('gui-B', 'pluginStorage.keys', [])).includes(LOCK));
+        assert.equal(pcStore.get(LOCK), backendToken);
+        assert.equal(await runHook(), 'active');
+
+        // Lock-like keys that exist only in a GUI overlay are listed for that GUI copy only.
+        await gui('gui-B', 'pluginStorage.setItem', ['claim_stub:v1:tab-heartbeat', 123]);
+        assert.ok((await gui('gui-B', 'pluginStorage.keys', [])).includes('claim_stub:v1:tab-heartbeat'));
+        assert.equal(await gui('gui-B', 'pluginStorage.length', []), (await gui('gui-B', 'pluginStorage.keys', [])).length);
+        assert.ok(!(await gui('gui-A', 'pluginStorage.keys', [])).includes('claim_stub:v1:tab-heartbeat'));
+        assert.ok(!pcStore.has('claim_stub:v1:tab-heartbeat'));
+
+        // Normal settings keys written from the GUI still persist to PC RisuAI and are visible to every copy.
+        await gui('gui-A', 'pluginStorage.setItem', ['claim_stub:v1:config:chat-image-generation-settings', { auto: true, count: 2 }]);
+        assert.deepEqual(pcStore.get('claim_stub:v1:config:chat-image-generation-settings'), { auto: true, count: 2 });
+        await gui('gui-A', 'pluginStorage.setItem', ['claim_stub:v1:local:visitor-id', 'visitor-1']);
+        assert.equal(pcStore.get('claim_stub:v1:local:visitor-id'), 'visitor-1');
+        assert.deepEqual(await gui('gui-B', 'pluginStorage.getItem', ['claim_stub:v1:config:chat-image-generation-settings']), { auto: true, count: 2 });
+
+        // Batched GUI RPC (the path the iframe actually uses for storage) honours the same overlay.
+        const batch = await adapter.handleGuiRpcBatch({
+            pluginName: 'instance_claim_stub',
+            guiInstanceId: 'gui-C',
+            calls: [
+                { reqId: 'b1', method: 'pluginStorage.getItem', args: [LOCK] },
+                { reqId: 'b2', method: 'pluginStorage.setItem', args: [LOCK, 'gui-token-C'] },
+                { reqId: 'b3', method: 'pluginStorage.getItem', args: [LOCK] },
+                { reqId: 'b4', method: 'pluginStorage.setItem', args: ['claim_stub:v1:ui-state', { tab: 'gallery' }] },
+            ],
+        });
+        assert.deepEqual(batch.map((r) => [r.reqId, r.ok, r.value]), [
+            ['b1', true, backendToken],
+            ['b2', true, true],
+            ['b3', true, 'gui-token-C'],
+            ['b4', true, true],
+        ]);
+        assert.equal(pcStore.get(LOCK), backendToken);
+        assert.deepEqual(pcStore.get('claim_stub:v1:ui-state'), { tab: 'gallery' });
+        assert.equal(await runHook(), 'active');
+
+        // GUI copies without an instance id (older clients) share one GUI overlay, still never persisted.
+        await adapter.handleGuiRpc({ pluginName: 'instance_claim_stub', method: 'pluginStorage.setItem', args: [LOCK, 'gui-legacy'] });
+        assert.equal(await adapter.handleGuiRpc({ pluginName: 'instance_claim_stub', method: 'pluginStorage.getItem', args: [LOCK] }), 'gui-legacy');
+        assert.equal(pcStore.get(LOCK), backendToken);
+        assert.equal(await runHook(), 'active');
+
+        // localStorage lock keys written by the GUI copy stay out of the backend VM's shared localStorage.
+        adapter._debug.webLocalStore.set('claim_stub_active_instance', 'backend-local');
+        await gui('gui-A', 'webStorage.setItem', ['local', 'claim_stub_active_instance', 'gui-local']);
+        await gui('gui-A', 'webStorage.setItem', ['local', 'claim_stub_theme', 'dark']);
+        assert.equal(adapter._debug.webLocalStore.get('claim_stub_active_instance'), 'backend-local');
+        assert.equal(adapter._debug.webLocalStore.get('claim_stub_theme'), 'dark');
+        assert.equal((await gui('gui-A', 'webStorage.getAll', ['local'])).claim_stub_active_instance, 'gui-local');
+        assert.equal((await gui('gui-B', 'webStorage.getAll', ['local'])).claim_stub_active_instance, 'backend-local');
+        await gui('gui-A', 'webStorage.removeItem', ['local', 'claim_stub_active_instance']);
+        assert.equal(adapter._debug.webLocalStore.get('claim_stub_active_instance'), 'backend-local');
+        assert.ok(!('claim_stub_active_instance' in (await gui('gui-A', 'webStorage.getAll', ['local']))));
+    } finally {
+        await adapter.dispose();
+    }
+});
+
+test('isGuiInstanceLockKey only isolates instance-lock style keys', () => {
+    const { isGuiInstanceLockKey } = adapterMod;
+    assert.equal(typeof isGuiInstanceLockKey, 'function');
+    for (const k of [
+        'asset_maid:v1:active-instance',
+        'activeInstance',
+        'my_plugin_active_instance',
+        'instanceId',
+        'plugin:instance-token',
+        'plugin:instance_lock',
+        'plugin:leader',
+        'plugin:tab-heartbeat',
+    ]) {
+        assert.equal(isGuiInstanceLockKey(k), true, k);
+    }
+    for (const k of [
+        'asset_maid:v1:config:chat-image-generation-settings',
+        'asset_maid:v1:local:visitor-id',
+        'asset_maid:v1:local:community-owner-id',
+        'asset_maid:v1:ui-state',
+        'asset_maid:v1:runtime:display-map',
+        'asset_maid:v1:schema',
+        'instances',
+        '',
+    ]) {
+        assert.equal(isGuiInstanceLockKey(k), false, k);
+    }
+});
+
+test('relay GUI RPC endpoints forward guiInstanceId so GUI instance-lock writes stay per GUI copy', async () => {
+    const server = relay.createRelayServer({
+        token: 'gui-lock-tok',
+        configOverride: { persistDisabled: true, backendPlugins: {} },
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const headers = { 'Content-Type': 'application/json', 'X-RisuStand-Token': 'gui-lock-tok' };
+    const LOCK = 'gui_lock_mock:active-instance';
+    const post = async (p, body) => {
+        const r = await requestHttp(port, { method: 'POST', path: p, headers, body: JSON.stringify(body) });
+        assert.equal(r.status, 200, r.body);
+        return JSON.parse(r.body);
+    };
+    try {
+        await post('/api/plugins/upload', {
+            filename: 'gui_lock_mock.js',
+            script: '//@name gui_lock_mock\n//@api 3.0\nrisuai.registerSetting("Open", () => {});\n',
+            enabled: true,
+        });
+        await post('/api/plugins/gui-rpc', { pluginName: 'gui_lock_mock', guiInstanceId: 'A', method: 'pluginStorage.setItem', args: [LOCK, 'token-A'] });
+        assert.equal((await post('/api/plugins/gui-rpc', { pluginName: 'gui_lock_mock', guiInstanceId: 'A', method: 'pluginStorage.getItem', args: [LOCK] })).value, 'token-A');
+        assert.equal((await post('/api/plugins/gui-rpc', { pluginName: 'gui_lock_mock', guiInstanceId: 'B', method: 'pluginStorage.getItem', args: [LOCK] })).value, null);
+        const batch = await post('/api/plugins/gui-rpc-batch', {
+            pluginName: 'gui_lock_mock',
+            guiInstanceId: 'B',
+            calls: [
+                { reqId: 'x1', method: 'pluginStorage.setItem', args: [LOCK, 'token-B'] },
+                { reqId: 'x2', method: 'pluginStorage.getItem', args: [LOCK] },
+            ],
+        });
+        assert.deepEqual(batch.results.map((r) => r.value), [true, 'token-B']);
+        assert.equal((await post('/api/plugins/gui-rpc', { pluginName: 'gui_lock_mock', guiInstanceId: 'A', method: 'pluginStorage.getItem', args: [LOCK] })).value, 'token-A');
+
+        const srcdocRes = await requestHttp(port, {
+            path: '/api/plugins/gui-srcdoc?name=gui_lock_mock&theme=dark',
+            headers: { 'X-RisuStand-Token': 'gui-lock-tok' },
+        });
+        const srcdocHtml = JSON.parse(srcdocRes.body).srcdoc;
+        assert.ok(srcdocHtml.includes('guiInstanceId'), 'GUI iframe tags its RPCs with a per-copy instance id');
+        for (const m of srcdocHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)) new vm.Script(m[1]);
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
