@@ -3899,6 +3899,157 @@ test('Relay serves plugin VM blob URLs only to authenticated clients (live GUI v
     }
 });
 
+test('Live GUI hands browser-only actions to the client: downloads, clipboard copies and file pickers round-trip through the backend plugin', async () => {
+    const adapter = adapterMod.createPluginAdapter({
+        persistDisabled: true,
+        getBackendConfig: () => ({ backendPlugins: {} }),
+        saveBackendConfig: () => {},
+        hostRpc: { isConnected: () => true, invoke: async () => null },
+    });
+    const name = 'host_actions_test';
+    try {
+        // Same patterns as GRADIA's backup screen: Blob + <a download> + immediate revoke,
+        // navigator.clipboard.writeText, and a file input that is clicked from a button
+        // without ever being attached to the document.
+        await adapter.addCustomPlugin({
+            filename: 'host_actions_test.js',
+            enabled: true,
+            script: `//@name ${name}
+//@api 3.0
+(async () => {
+  await risuai.registerSetting('Host Actions', async () => {
+    document.body.innerHTML = '<div id="app"><button id="dl">save</button><button id="cp">copy</button><button id="pick">import</button>'
+      + '<input type="file" id="visible-file" accept=".txt"><pre id="out"></pre></div>';
+    document.getElementById('dl').addEventListener('click', () => {
+      const url = URL.createObjectURL(new Blob([JSON.stringify({ ok: 1 })], { type: 'application/json' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'backup.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5);
+    });
+    document.getElementById('cp').addEventListener('click', async () => {
+      await navigator.clipboard.writeText('copied text');
+    });
+    document.getElementById('pick').addEventListener('click', () => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'application/json';
+      input.addEventListener('change', async () => {
+        const f = input.files[0];
+        document.getElementById('out').textContent = 'detached:' + f.name + ':' + (await f.text());
+        input.value = '';
+      });
+      input.click();
+    });
+    document.getElementById('visible-file').addEventListener('change', (ev) => {
+      const f = ev.target.files[0];
+      const fr = new FileReader();
+      fr.onload = () => { document.getElementById('out').textContent = 'visible:' + f.name + ':' + fr.result; };
+      fr.readAsText(f);
+    });
+  }, '⚙️', 'html');
+})();
+`,
+        });
+        const frameDom = adapter._debug.pluginFrameDoms.get(name);
+        const open = await waitUntil(async () => {
+            const res = await adapter.openLiveBackendGui(name, '');
+            return res.html.includes('id="dl"') ? res : null;
+        });
+        assert.deepEqual(open.hostRequests, []);
+        const nid = (id) => frameDom.syncDoc.getElementById(id)._rsNodeId;
+        const out = () => String(frameDom.syncDoc.getElementById('out').textContent || '');
+
+        // 1) Download: queued with a stable URL that outlives the plugin's revokeObjectURL.
+        const dlRes = await adapter.dispatchLiveBackendGuiEvent({ pluginName: name, nodeId: nid('dl') });
+        assert.equal(dlRes.hostRequests.length, 1);
+        const dl = dlRes.hostRequests[0];
+        assert.equal(dl.kind, 'download');
+        assert.equal(dl.filename, 'backup.json');
+        assert.equal(dl.mime, 'application/json');
+        assert.equal(dl.pluginName, name);
+        assert.match(dl.url, /^\/api\/plugins\/vm-download\/[a-f0-9]{32}$/);
+        await new Promise((r) => setTimeout(r, 30));
+        const saved = await adapter.readVmDownload(dl.url.split('/').pop());
+        assert.equal(saved.buffer.toString('utf8'), '{"ok":1}');
+        assert.equal(saved.filename, 'backup.json');
+
+        // 2) Clipboard copies reach the client instead of vanishing in the VM.
+        const cpRes = await adapter.dispatchLiveBackendGuiEvent({ pluginName: name, nodeId: nid('cp') });
+        assert.deepEqual(cpRes.hostRequests, [{ kind: 'clipboard', text: 'copied text', pluginName: name }]);
+
+        // 3) A detached file input clicked by the plugin: the client picks, the plugin reads it.
+        const pickRes = await adapter.dispatchLiveBackendGuiEvent({ pluginName: name, nodeId: nid('pick') });
+        assert.equal(pickRes.hostRequests.length, 1);
+        const pick = pickRes.hostRequests[0];
+        assert.equal(pick.kind, 'filePick');
+        assert.equal(pick.accept, 'application/json');
+        assert.equal(pick.multiple, false);
+        const filesRes = await adapter.setLiveGuiFiles({
+            pluginName: name,
+            nodeId: pick.nodeId,
+            files: [{ name: 'chat-backup.json', type: 'application/json', dataB64: Buffer.from('{"a":1}').toString('base64') }],
+        });
+        assert.equal(filesRes.matched, true);
+        await waitUntil(async () => out().startsWith('detached:'));
+        assert.equal(out(), 'detached:chat-backup.json:{"a":1}');
+
+        // 4) A visible file input tapped in the viewer goes the same way; FileReader works.
+        const visRes = await adapter.dispatchLiveBackendGuiEvent({ pluginName: name, nodeId: nid('visible-file') });
+        assert.equal(visRes.hostRequests.length, 1);
+        assert.equal(visRes.hostRequests[0].accept, '.txt');
+        await adapter.setLiveGuiFiles({
+            pluginName: name,
+            nodeId: visRes.hostRequests[0].nodeId,
+            files: [{ name: 'note.txt', type: 'text/plain', dataB64: Buffer.from('안녕').toString('base64') }],
+        });
+        await waitUntil(async () => out().startsWith('visible:'));
+        assert.equal(out(), 'visible:note.txt:안녕');
+        assert.equal(frameDom.syncDoc.getElementById('visible-file').files.length, 1);
+
+        // Requests are delivered once.
+        const poll = await adapter.pollLiveBackendGui(name);
+        assert.deepEqual(poll.hostRequests, []);
+        await assert.rejects(() => adapter.setLiveGuiFiles({
+            pluginName: name,
+            nodeId: nid('visible-file'),
+            files: [{ name: 'huge.bin', dataB64: Buffer.alloc(17 * 1024 * 1024).toString('base64') }],
+        }), /너무 큽니다/);
+    } finally {
+        await adapter.dispose();
+    }
+});
+
+test('Plugin GUI opens the live GUI by default and serves VM downloads only to authenticated clients', async () => {
+    const server = relay.createRelayServer({
+        token: 'vmdl-test-tok',
+        configOverride: { persistDisabled: true, backendPlugins: {} },
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    try {
+        const p = '/api/plugins/vm-download/' + 'b'.repeat(32);
+        assert.equal((await requestHttp(port, { path: p })).status, 401);
+        assert.equal((await requestHttp(port, { path: p, headers: { 'X-RisuStand-Token': 'vmdl-test-tok' } })).status, 404);
+        const filesNoAuth = await requestHttp(port, { method: 'POST', path: '/api/plugins/live-gui-files', body: '{}' });
+        assert.equal(filesNoAuth.status, 401);
+
+        const page = await requestHttp(port, { path: '/' });
+        const script = (page.body.match(/<script>([\s\S]*?)<\/script>/) || [])[1] || '';
+        new vm.Script(script, { filename: 'relay-client-inline.js' });
+        assert.ok(script.includes("pluginGuiState.viewMode = 'live';"), 'plugin GUI modal starts in the live view');
+        assert.ok(script.includes('showBrowserPluginGui'), 'browser GUI is still reachable on demand');
+        assert.ok(script.includes('브라우저 GUI는 플러그인을 이 기기에서 따로 한 번 더 실행한 화면입니다'), 'browser GUI warns that it is a separate copy');
+        assert.ok(script.includes('startPluginGuiLivePoll'), 'live view follows backend updates');
+        assert.ok(script.includes('processLiveGuiHostRequests'), 'client handles download/clipboard/file requests');
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
+
 function makeConnectedPcStoreRpc() {
     const pcStore = new Map();
     const calls = [];

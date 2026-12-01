@@ -96,6 +96,115 @@ function createSandboxCrypto() {
 
 const URL_BLACKLIST = Object.freeze(['risuai.xyz', 'risuai.net', 'sionyw.com']);
 
+// Browser FileReader for plugin VMs (Node has none). Plugins read files picked through the
+// remote file picker with it (readAsText / readAsDataURL / readAsArrayBuffer).
+class SandboxFileReader {
+    constructor() {
+        this.readyState = 0;
+        this.result = null;
+        this.error = null;
+        this.onloadstart = null;
+        this.onprogress = null;
+        this.onload = null;
+        this.onerror = null;
+        this.onabort = null;
+        this.onloadend = null;
+        this._listeners = new Map();
+        this._aborted = false;
+    }
+
+    addEventListener(type, fn) {
+        if (typeof fn !== 'function') return;
+        const k = String(type);
+        if (!this._listeners.has(k)) this._listeners.set(k, new Set());
+        this._listeners.get(k).add(fn);
+    }
+
+    removeEventListener(type, fn) {
+        const set = this._listeners.get(String(type));
+        if (set) set.delete(fn);
+    }
+
+    _emit(type, total = 0) {
+        const ev = { type, target: this, currentTarget: this, loaded: total, total, lengthComputable: total > 0 };
+        const handler = this[`on${type}`];
+        if (typeof handler === 'function') {
+            try { handler.call(this, ev); } catch (err) { console.warn('[FileReader] handler error:', err && err.message ? err.message : String(err)); }
+        }
+        for (const fn of [...(this._listeners.get(type) || [])]) {
+            try { fn.call(this, ev); } catch (err) { console.warn('[FileReader] listener error:', err && err.message ? err.message : String(err)); }
+        }
+    }
+
+    _read(blob, kind, encoding) {
+        this._aborted = false;
+        this.readyState = 1;
+        this.result = null;
+        this.error = null;
+        Promise.resolve().then(() => {
+            this._emit('loadstart');
+            if (!blob || typeof blob.arrayBuffer !== 'function') throw new TypeError('FileReader: argument is not a Blob');
+            return blob.arrayBuffer();
+        }).then((ab) => {
+            if (this._aborted) return;
+            const buf = Buffer.from(ab);
+            if (kind === 'text') this.result = new TextDecoder(encoding || 'utf-8').decode(buf);
+            else if (kind === 'dataURL') this.result = `data:${blob.type || 'application/octet-stream'};base64,${buf.toString('base64')}`;
+            else if (kind === 'binary') this.result = buf.toString('latin1');
+            else this.result = ab;
+            this.readyState = 2;
+            this._emit('progress', buf.length);
+            this._emit('load', buf.length);
+            this._emit('loadend', buf.length);
+        }, (err) => {
+            if (this._aborted) return;
+            this.error = err;
+            this.readyState = 2;
+            this._emit('error');
+            this._emit('loadend');
+        });
+    }
+
+    readAsText(blob, encoding) { this._read(blob, 'text', encoding); }
+    readAsDataURL(blob) { this._read(blob, 'dataURL'); }
+    readAsArrayBuffer(blob) { this._read(blob, 'arrayBuffer'); }
+    readAsBinaryString(blob) { this._read(blob, 'binary'); }
+
+    abort() {
+        if (this.readyState !== 1) return;
+        this._aborted = true;
+        this.readyState = 2;
+        this.result = null;
+        this._emit('abort');
+        this._emit('loadend');
+    }
+}
+SandboxFileReader.EMPTY = 0;
+SandboxFileReader.LOADING = 1;
+SandboxFileReader.DONE = 2;
+
+// navigator.clipboard for plugin VMs: text a plugin copies is handed to the remote client,
+// which writes it to the phone's/browser's clipboard.
+function makeSandboxClipboard(onText) {
+    const push = (text) => {
+        if (typeof onText === 'function') onText(String(text ?? ''));
+    };
+    return {
+        writeText: async (text) => { push(text); },
+        readText: async () => '',
+        write: async (items) => {
+            for (const item of Array.isArray(items) ? items : []) {
+                const types = item && Array.isArray(item.types) ? item.types : [];
+                if (!types.includes('text/plain') || typeof item.getType !== 'function') continue;
+                const blob = await item.getType('text/plain');
+                push(typeof blob === 'string' ? blob : (blob && typeof blob.text === 'function' ? await blob.text() : ''));
+                return;
+            }
+        },
+        read: async () => [],
+    };
+}
+
 // Opening a plugin's settings GUI in the browser (buildPluginGuiSrcdoc) boots a second copy of the
 // whole plugin script next to the backend VM copy that receives chat hooks. Plugins that elect a
 // single active instance through storage (Asset Maid: `asset_maid:v1:active-instance`, last writer
@@ -257,7 +366,10 @@ function parseAttributesFromHtml(html) {
     return { tagName, attrs };
 }
 
-function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null, withChatScreen = true } = {}) {
+// onDefaultAction({ kind: 'download', href, filename } | { kind: 'filePick', element, accept, multiple }):
+// browser default actions a headless DOM cannot perform itself (saving a download link,
+// opening the file picker). The adapter forwards them to the remote viewer.
+function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null, withChatScreen = true, onDefaultAction = null } = {}) {
     const VOID_HTML_TAGS = new Set([
         'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
         'link', 'meta', 'param', 'source', 'track', 'wbr',
@@ -277,6 +389,21 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
     let domMutationSeq = 0;
     let parsingHtmlDepth = 0;
     const bumpDomMutation = () => { domMutationSeq += 1; };
+    const emitDefaultAction = (req) => {
+        if (typeof onDefaultAction !== 'function') return;
+        try { onDefaultAction(req); } catch (err) {
+            console.warn('[PluginDom] default action handler failed:', err && err.message ? err.message : String(err));
+        }
+    };
+    const requestFilePick = (el) => {
+        if (!el || el.disabled || el.hasAttribute('disabled')) return;
+        emitDefaultAction({
+            kind: 'filePick',
+            element: el,
+            accept: String(el.getAttribute('accept') || ''),
+            multiple: el.hasAttribute('multiple'),
+        });
+    };
     const perfCounters = { qs: 0, qsa: 0, getById: 0, parse: 0, syncListenerMs: 0, asyncListenerMs: 0 };
     const idIndex = new Map();
     const classIndex = new Map();
@@ -1742,6 +1869,8 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             this._value = s;
             this._hasExplicitValue = true;
             if (prev !== s) bumpDomMutation();
+            // Browsers only allow clearing a file input's value, which also clears its selection.
+            if (s === '' && this.tagName === 'INPUT' && Array.isArray(this._files)) this._files = [];
             if (this.tagName === 'TEXTAREA') {
                 this._clearChildNodes();
                 if (s !== '') this.appendChild(new MockTextNode(s));
@@ -1837,7 +1966,21 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             }
             return undefined;
         }
-        get files() { return this.tagName === 'INPUT' ? makeCollectionArray([]) : undefined; }
+        get files() { return this.tagName === 'INPUT' ? makeCollectionArray(Array.isArray(this._files) ? [...this._files] : []) : undefined; }
+        set files(v) {
+            if (this.tagName !== 'INPUT') return;
+            this._files = v ? Array.from(v) : [];
+            bumpDomMutation();
+        }
+        get download() { return this.getAttribute('download') ?? ''; }
+        set download(v) { this.setAttribute('download', v); }
+        get accept() { return this.getAttribute('accept') ?? ''; }
+        set accept(v) { this.setAttribute('accept', v); }
+        showPicker() {
+            if (this.tagName === 'INPUT' && String(this.getAttribute('type') || '').toLowerCase() === 'file') {
+                requestFilePick(this);
+            }
+        }
         get labels() { return makeCollectionArray([]); }
         get defaultValue() { return this.tagName === 'TEXTAREA' ? this.textContent : (this.getAttribute('value') ?? ''); }
         set defaultValue(v) { if (this.tagName === 'TEXTAREA') this.textContent = v; else this.setAttribute('value', v); }
@@ -2853,6 +2996,8 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
                         rawTarget.setAttribute('checked', '');
                         await dispatchPathEvent(rawTarget, 'input', {}, { bubbles: true });
                         await dispatchPathEvent(rawTarget, 'change', {}, { bubbles: true });
+                    } else if (typ === 'file') {
+                        requestFilePick(rawTarget);
                     }
                 } else if (typeof rawTarget.closest === 'function') {
                     const labelEl = rawTarget.closest('label');
@@ -2863,6 +3008,14 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
                         if (ctl && ctl !== rawTarget && (ctlTag === 'INPUT' || ctlTag === 'SELECT' || ctlTag === 'TEXTAREA' || ctlTag === 'BUTTON') && !ctl.disabled && !ctl.hasAttribute('disabled')) {
                             await dispatchSurfaceClick(ctl, clickX, clickY);
                         }
+                    }
+                }
+                // <a download href="blob:…"> (e.g. "save backup as JSON"): the browser would save it.
+                const downloadAnchor = typeof rawTarget.closest === 'function' ? rawTarget.closest('a') : null;
+                if (downloadAnchor && downloadAnchor.hasAttribute('download')) {
+                    const href = String(downloadAnchor.getAttribute('href') || '').trim();
+                    if (href) {
+                        emitDefaultAction({ kind: 'download', href, filename: String(downloadAnchor.getAttribute('download') || '') });
                     }
                 }
             }
@@ -2968,6 +3121,22 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         } else {
             await dispatchPathEvent(rawTarget, 'input', {}, { bubbles: true });
         }
+        await new Promise((r) => setTimeout(r, 0));
+        return true;
+    }
+
+    // The user picked files for <input type="file"> in the remote viewer: set them on the
+    // input and fire input + change like a browser does after the file dialog closes.
+    async function dispatchFileSelection(targetEl, files = []) {
+        const rawTarget = unwrapEl(targetEl);
+        if (!rawTarget || rawTarget.nodeType !== 1 || rawTarget.tagName !== 'INPUT') return false;
+        const list = Array.isArray(files) ? files : [];
+        rawTarget.files = list;
+        rawTarget._value = list.length ? `C:\\fakepath\\${String((list[0] && list[0].name) || '')}` : '';
+        rawTarget._hasExplicitValue = true;
+        focusedEl = rawTarget;
+        await dispatchPathEvent(rawTarget, 'input', {}, { bubbles: true });
+        await dispatchPathEvent(rawTarget, 'change', {}, { bubbles: true });
         await new Promise((r) => setTimeout(r, 0));
         return true;
     }
@@ -3720,6 +3889,7 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         chatScreen,
         dispatchSurfaceClick,
         dispatchElementInput,
+        dispatchFileSelection,
         dispatchKeyboard,
         dispatchPointerDrag,
         setViewportSize,
@@ -4574,7 +4744,12 @@ function buildLiveGuiViewerSrcdoc({ plugin, theme = 'dark' }) {
     if (tag === 'INPUT' && (typ === 'checkbox' || typ === 'radio')) {
       return;
     }
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') {
+    // File inputs: a picker opened in this sandbox could not hand the file to the plugin in
+    // the backend, so the click goes to the plugin and the parent page opens the picker.
+    const isFileInput = tag === 'INPUT' && typ === 'file';
+    if (isFileInput) {
+      e.preventDefault();
+    } else if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') {
       if (typ !== 'button' && typ !== 'submit' && typ !== 'reset') {
         return;
       }
@@ -4585,6 +4760,9 @@ function buildLiveGuiViewerSrcdoc({ plugin, theme = 'dark' }) {
       const cTyp = String(labelWrap.control.type || '').toLowerCase();
       if (cTag === 'INPUT' && (cTyp === 'checkbox' || cTyp === 'radio') && !labelWrap.control.disabled) {
         return;
+      }
+      if (cTag === 'INPUT' && cTyp === 'file') {
+        e.preventDefault();
       }
     }
     if (tag === 'A' && String(target.getAttribute('href') || '').trim() === '#') {
@@ -5622,6 +5800,142 @@ function createPluginAdapter({
             vmObjectUrlIds.delete(rec.id);
             try { URL.revokeObjectURL(url); } catch (_) {}
         }
+        for (const [id, rec] of [...vmDownloads.entries()]) {
+            if (rec.pluginName === pluginName) vmDownloads.delete(id);
+        }
+    }
+
+    // ---- Browser actions a plugin VM asks the remote client to perform ----
+    // A plugin's GUI runs in the backend VM, so "save this file", "copy this text" and "open
+    // the file picker" have to happen in the phone/browser that shows it. They are queued per
+    // plugin and handed to the client with the next live-GUI response (open/event/poll) or
+    // root widget / chat surface action response.
+    const LIVE_GUI_HOST_REQUEST_TTL_MS = 30 * 1000;
+    const LIVE_GUI_HOST_REQUEST_MAX = 8;
+    const LIVE_GUI_CLIPBOARD_MAX_CHARS = 2 * 1024 * 1024;
+    const LIVE_GUI_FILES_MAX_BYTES = 16 * 1024 * 1024;
+    const LIVE_GUI_FILES_MAX_COUNT = 16;
+    // Files a plugin asked to save (<a download href="blob:…">). The blob is kept apart from its
+    // object URL because plugins usually revoke that URL right after the click.
+    const VM_DOWNLOAD_MAX = 16;
+    const VM_DOWNLOAD_TTL_MS = 5 * 60 * 1000;
+    const VM_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024;
+    const vmDownloads = new Map(); // id -> { pluginName, filename, mime, blob, buffer, at }
+
+    function sanitizeDownloadFilename(name) {
+        const cleaned = String(name || '')
+            .replace(/[\u0000-\u001f\u007f]/g, '')
+            .replace(/[\\/:*?"<>|]+/g, '_')
+            .trim()
+            .slice(0, 180);
+        return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : 'download';
+    }
+
+    function registerVmDownload(pluginName, href, filename) {
+        const h = String(href || '').trim();
+        let blob = null;
+        let buffer = null;
+        let mime = '';
+        if (h.startsWith('blob:')) {
+            const rec = vmObjectUrls.get(h);
+            if (!rec || !rec.blob || typeof rec.blob.arrayBuffer !== 'function') return null;
+            if (Number(rec.blob.size) > VM_DOWNLOAD_MAX_BYTES) return null;
+            blob = rec.blob;
+            mime = String(rec.blob.type || '');
+        } else if (/^data:/i.test(h)) {
+            const comma = h.indexOf(',');
+            if (comma < 0) return null;
+            const header = h.slice(5, comma);
+            const payload = h.slice(comma + 1);
+            mime = header.split(';')[0] || 'text/plain';
+            try {
+                buffer = /;base64/i.test(header) ? Buffer.from(payload, 'base64') : Buffer.from(decodeURIComponent(payload), 'utf8');
+            } catch (_) {
+                return null;
+            }
+            if (buffer.length > VM_DOWNLOAD_MAX_BYTES) return null;
+        } else {
+            return null;
+        }
+        const now = Date.now();
+        for (const [id, rec] of [...vmDownloads.entries()]) {
+            if (now - rec.at > VM_DOWNLOAD_TTL_MS) vmDownloads.delete(id);
+        }
+        while (vmDownloads.size >= VM_DOWNLOAD_MAX) vmDownloads.delete(vmDownloads.keys().next().value);
+        const id = crypto.randomBytes(16).toString('hex');
+        const safeName = sanitizeDownloadFilename(filename);
+        vmDownloads.set(id, { pluginName: String(pluginName || ''), filename: safeName, mime: mime || 'application/octet-stream', blob, buffer, at: now });
+        return { id, filename: safeName, mime: mime || 'application/octet-stream' };
+    }
+
+    async function readVmDownload(id) {
+        const key = String(id || '');
+        const rec = vmDownloads.get(key);
+        if (!rec) return null;
+        if (Date.now() - rec.at > VM_DOWNLOAD_TTL_MS) {
+            vmDownloads.delete(key);
+            return null;
+        }
+        const buffer = rec.buffer || Buffer.from(await rec.blob.arrayBuffer());
+        if (buffer.length > VM_DOWNLOAD_MAX_BYTES) return null;
+        return { buffer, mime: rec.mime, filename: rec.filename };
+    }
+
+    function queueLiveGuiHostRequest(record, pluginName, req) {
+        const live = record && record.liveGui;
+        if (!live || !req) return;
+        if (!Array.isArray(live.hostRequests)) live.hostRequests = [];
+        if (!(live.filePickTargets instanceof Map)) live.filePickTargets = new Map();
+        let out = null;
+        if (req.kind === 'download') {
+            const dl = registerVmDownload(pluginName, req.href, req.filename);
+            if (!dl) {
+                console.warn(`[PluginLiveGUI:${pluginName}] download skipped (only blob:/data: links up to ${VM_DOWNLOAD_MAX_BYTES} bytes are supported): ${String(req.href || '').slice(0, 80)}`);
+                return;
+            }
+            out = { kind: 'download', url: `/api/plugins/vm-download/${dl.id}`, filename: dl.filename, mime: dl.mime };
+        } else if (req.kind === 'filePick') {
+            const nodeId = Number(req.element && req.element._rsNodeId) || 0;
+            if (!nodeId) return;
+            // Kept by reference: plugins often click a file input they never attach to the DOM.
+            live.filePickTargets.set(nodeId, { element: req.element, dom: req.dom === 'root' ? 'root' : 'frame' });
+            while (live.filePickTargets.size > LIVE_GUI_HOST_REQUEST_MAX) {
+                live.filePickTargets.delete(live.filePickTargets.keys().next().value);
+            }
+            out = { kind: 'filePick', nodeId, accept: String(req.accept || '').slice(0, 300), multiple: Boolean(req.multiple) };
+        } else if (req.kind === 'clipboard') {
+            const text = String(req.text ?? '');
+            if (text.length > LIVE_GUI_CLIPBOARD_MAX_CHARS) return;
+            out = { kind: 'clipboard', text };
+        }
+        if (!out) return;
+        live.hostRequests.push({ ...out, pluginName: String(pluginName || ''), at: Date.now() });
+        if (live.hostRequests.length > LIVE_GUI_HOST_REQUEST_MAX) {
+            live.hostRequests.splice(0, live.hostRequests.length - LIVE_GUI_HOST_REQUEST_MAX);
+        }
+    }
+
+    function drainLiveGuiHostRequests(live) {
+        if (!live || !Array.isArray(live.hostRequests) || !live.hostRequests.length) return [];
+        const now = Date.now();
+        const out = live.hostRequests
+            .filter((r) => now - r.at <= LIVE_GUI_HOST_REQUEST_TTL_MS)
+            .map(({ at, ...rest }) => rest);
+        live.hostRequests = [];
+        return out;
+    }
+
+    function drainPluginHostRequests(pluginName) {
+        const inst = activeHosts.get(String(pluginName || ''));
+        return drainLiveGuiHostRequests(inst && inst.record && inst.record.liveGui);
+    }
+
+    function drainAllHostRequests() {
+        const out = [];
+        for (const inst of activeHosts.values()) {
+            out.push(...drainLiveGuiHostRequests(inst && inst.record && inst.record.liveGui));
+        }
+        return out;
     }
 
     /**
@@ -8076,7 +8390,7 @@ function createPluginAdapter({
             seq: 0,
             uiItems: [],
             uiCallbacks: new Map(),
-            liveGui: { open: false, openSeq: 0, attached: false, activeEntryId: '', lastStylesRev: '', lastRev: '', preOpenNodes: new Set(), preOpenStates: new Map(), capturingLogs: false, capturedLogs: [] },
+            liveGui: { open: false, openSeq: 0, attached: false, activeEntryId: '', lastStylesRev: '', lastRev: '', preOpenNodes: new Set(), preOpenStates: new Map(), capturingLogs: false, capturedLogs: [], hostRequests: [], filePickTargets: new Map() },
             providers: [],
             hooks: { replacers: [], scriptHandlers: [], chatListeners: [] },
         };
@@ -8088,6 +8402,7 @@ function createPluginAdapter({
                     try { onSurfaceMutated({ pluginName: name }); } catch (_) {}
                 }
             },
+            onDefaultAction: (req) => queueLiveGuiHostRequest(record, name, { ...req, dom: 'root' }),
         });
         // RisuAI API v3 runs every plugin inside its own sandboxed iframe: the global
         // `document` is that iframe's document (shown/hidden by showContainer/hideContainer),
@@ -8099,7 +8414,10 @@ function createPluginAdapter({
         // main document and both handles keep pointing at the same mock DOM.
         const apiNum = Number.parseFloat(String((entry.header && entry.header.apiVersion) || '3.0'));
         const runsInMainWindow = Number.isFinite(apiNum) && apiNum < 3;
-        const frameMockDom = runsInMainWindow ? sharedMockDom : createHeadlessMockDom({ withChatScreen: false });
+        const frameMockDom = runsInMainWindow ? sharedMockDom : createHeadlessMockDom({
+            withChatScreen: false,
+            onDefaultAction: (req) => queueLiveGuiHostRequest(record, name, { ...req, dom: 'frame' }),
+        });
         pluginDoms.set(name, sharedMockDom);
         pluginFrameDoms.set(name, frameMockDom);
         let trackedUnloads = [];
@@ -8148,6 +8466,7 @@ function createPluginAdapter({
                 }
             }
         };
+        const sandboxDomGlobals = buildSandboxDomGlobals(frameMockDom);
         const sandbox = {
             console: {
                 log: (...a) => { logFromPlugin('log', ...a); console.log(`[Plugin:${name}]`, ...a); },
@@ -8234,7 +8553,13 @@ function createPluginAdapter({
             matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
             requestAnimationFrame: (fn) => sandbox.setTimeout(fn, 16),
             cancelAnimationFrame: (id) => sandbox.clearTimeout(id),
-            ...buildSandboxDomGlobals(frameMockDom),
+            ...sandboxDomGlobals,
+            navigator: {
+                ...sandboxDomGlobals.navigator,
+                clipboard: makeSandboxClipboard((text) => queueLiveGuiHostRequest(record, name, { kind: 'clipboard', text })),
+            },
+            File: typeof File !== 'undefined' ? File : undefined,
+            FileReader: SandboxFileReader,
             location: mockLocation,
         };
         syncDoc.location = mockLocation;
@@ -10534,6 +10859,7 @@ function createPluginAdapter({
                 hasContent: payload.hasContent,
                 closed: !live.open && !payload.hasContent,
                 error: '',
+                hostRequests: drainLiveGuiHostRequests(live),
             };
         }
         invalidateReadCache();
@@ -10617,6 +10943,7 @@ function createPluginAdapter({
             hasContent: payload.hasContent,
             closed: !live.open && !payload.hasContent,
             error: runError,
+            hostRequests: drainLiveGuiHostRequests(live),
         };
     }
 
@@ -10737,7 +11064,81 @@ function createPluginAdapter({
         if (diagnostics.length > 0) {
             console.warn(`[PluginLiveGUI:${pName}:event]`, diagnostics.join(' | '));
         }
-        return buildLiveGuiDelta(inst, live, snap, { matched, diagnostics });
+        return buildLiveGuiDelta(inst, live, snap, { matched, diagnostics, hostRequests: drainLiveGuiHostRequests(live) });
+    }
+
+    /**
+     * The user picked files for a plugin's <input type="file"> (the client opened the picker
+     * after a filePick host request). Hands them to the input as File objects and fires
+     * input/change, then returns the updated live GUI like an event does.
+     */
+    async function setLiveGuiFiles({ pluginName, nodeId, files = [] } = {}) {
+        const pName = String(pluginName || '').trim();
+        const inst = activeHosts.get(pName);
+        const frameDom = pluginFrameDoms.get(pName);
+        if (!inst || !frameDom) {
+            throw new Error(`플러그인 '${pName}'이(가) 백엔드 어댑터에 활성화되어 있지 않습니다.`);
+        }
+        const rootDom = pluginDoms.get(pName) || frameDom;
+        const live = inst.record.liveGui;
+        const nid = Number(nodeId) || 0;
+        const remembered = live.filePickTargets instanceof Map ? live.filePickTargets.get(nid) : null;
+        let targetDom = frameDom;
+        let el = null;
+        if (remembered && remembered.element) {
+            el = remembered.element;
+            targetDom = remembered.dom === 'root' ? rootDom : frameDom;
+        } else {
+            el = typeof frameDom.findElementByNodeId === 'function' ? frameDom.findElementByNodeId(nid) : null;
+            if (!el && rootDom !== frameDom && typeof rootDom.findElementByNodeId === 'function') {
+                el = rootDom.findElementByNodeId(nid);
+                targetDom = rootDom;
+            }
+        }
+        const list = Array.isArray(files) ? files.slice(0, LIVE_GUI_FILES_MAX_COUNT) : [];
+        const FileCtor = typeof File !== 'undefined' ? File : null;
+        const fileObjs = [];
+        let totalBytes = 0;
+        for (const f of list) {
+            const buf = Buffer.from(String((f && f.dataB64) || ''), 'base64');
+            totalBytes += buf.length;
+            if (totalBytes > LIVE_GUI_FILES_MAX_BYTES) {
+                throw new Error(`선택한 파일이 너무 큽니다 (최대 ${Math.round(LIVE_GUI_FILES_MAX_BYTES / 1024 / 1024)}MB).`);
+            }
+            const fname = String((f && f.name) || 'file').slice(0, 255);
+            const ftype = String((f && f.type) || '').slice(0, 120);
+            const lastModified = Number(f && f.lastModified) || Date.now();
+            if (FileCtor) {
+                fileObjs.push(new FileCtor([buf], fname, { type: ftype, lastModified }));
+            } else {
+                const blob = new Blob([buf], { type: ftype });
+                Object.defineProperties(blob, { name: { value: fname }, lastModified: { value: lastModified } });
+                fileObjs.push(blob);
+            }
+        }
+        if (!el || typeof targetDom.dispatchFileSelection !== 'function') {
+            return buildLiveGuiDelta(inst, live, frameDom.serializeLiveGuiDom(), { matched: false, diagnostics: [], hostRequests: drainLiveGuiHostRequests(live) });
+        }
+        live.capturedLogs = [];
+        live.capturingLogs = true;
+        const baselinePendingOps = pendingPluginAsyncOps.get(pName) || 0;
+        let snap = null;
+        try {
+            await targetDom.dispatchFileSelection(el, fileObjs);
+            if (live.filePickTargets instanceof Map) live.filePickTargets.delete(nid);
+            snap = await settleLiveGuiDom(frameDom, {
+                pluginName: pName,
+                waitForNonEmpty: false,
+                maxWaitMs: 1500,
+                baselinePendingOps,
+                quietMs: 18,
+                pollMs: 10,
+            });
+        } finally {
+            live.capturingLogs = false;
+        }
+        const diagnostics = Array.isArray(live.capturedLogs) ? [...live.capturedLogs] : [];
+        return buildLiveGuiDelta(inst, live, snap, { matched: true, diagnostics, hostRequests: drainLiveGuiHostRequests(live) });
     }
 
     /**
@@ -10753,7 +11154,7 @@ function createPluginAdapter({
         if (!inst || !mockDom) return { ok: false, closed: true };
         const live = inst.record.liveGui;
         const snap = mockDom.serializeLiveGuiDom();
-        return buildLiveGuiDelta(inst, live, snap, { openSeq: Number(live.openSeq) || 0 });
+        return buildLiveGuiDelta(inst, live, snap, { openSeq: Number(live.openSeq) || 0, hostRequests: drainLiveGuiHostRequests(live) });
     }
 
     function getOpenPluginContainers() {
@@ -10868,8 +11269,12 @@ function createPluginAdapter({
         dispatchLiveBackendGuiEvent,
         pollLiveBackendGui,
         closeLiveBackendGui,
+        setLiveGuiFiles,
         getOpenPluginContainers,
         readVmObjectUrl,
+        readVmDownload,
+        drainPluginHostRequests,
+        drainAllHostRequests,
         dispose,
         _debug: { hookState, providers, pluginDoms, pluginFrameDoms, pluginRuntimeLedger, fallbackPluginStore, fallbackSafeLocal, fallbackLocalPlugin, webLocalStore, webSessionStore, dirtyStoreOps, fallbackAssetStore, fallbackInlayStore, getAllKnownEntries },
     };

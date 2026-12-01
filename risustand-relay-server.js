@@ -9581,6 +9581,25 @@ function renderWebApp() {
   }
   .plg-ctr-close:hover, .plg-ctr-close:focus-visible { opacity:1; }
 
+  /* Browser-side helpers for plugin GUIs running in the backend (file picker, manual copy). */
+  .rs-host-dialog {
+    position:fixed; inset:0; z-index:240; display:flex; align-items:center; justify-content:center;
+    padding:16px; background:rgba(0,0,0,0.45);
+  }
+  .rs-host-dialog-box {
+    width:min(420px, 100%); display:flex; flex-direction:column; gap:12px;
+    padding:16px; border-radius:16px; border:1px solid var(--border);
+    background:var(--surface); color:var(--text); box-shadow:0 12px 40px rgba(0,0,0,0.35);
+  }
+  .rs-host-dialog-title { font-size:14px; font-weight:700; }
+  .rs-host-dialog-box textarea {
+    width:100%; min-height:140px; max-height:45vh; resize:vertical; box-sizing:border-box;
+    padding:8px; border-radius:10px; border:1px solid var(--border);
+    background:var(--bg); color:var(--text); font:12px/1.45 ui-monospace, Menlo, Consolas, monospace;
+  }
+  .rs-host-dialog-actions { display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap; }
+  .rs-host-file-btn { cursor:pointer; }
+
   /* ===== Dedicated Bubble Plugin Controls & Scene Drawer ===== */
   .rs-plugin-bubble-bar {
     display:flex; align-items:center; flex-wrap:wrap; gap:6px;
@@ -15659,6 +15678,7 @@ function renderWebApp() {
         latestPluginFloatingUi = res.pluginFloatingUi;
         renderRsMiniBar(false);
       }
+      processLiveGuiHostRequests(res && res.hostRequests);
       if (res && res.snapshot && lastState) {
         if (typeof res.snapshotVersion === 'number') knownSnapshotVer = res.snapshotVersion;
         applyState({
@@ -21456,19 +21476,18 @@ function renderWebApp() {
     }
 
     if (barEl) {
-      if (!isRecallView && !isLiveView && !pluginGuiState.bannerDismissed && (totalHookRuns > 0 || history.length > 0)) {
-        const summaryTxt = (activeItem && activeChars > 0)
-          ? '<b>🧠 백엔드에서 최근 회상·주입 완료</b> (' + activeCount + '블록 · ' + activeChars.toLocaleString() + '자)'
-          : '<b>🧠 백엔드 훅 ' + Math.max(totalHookRuns, history.length) + '회 실행됨</b> (주입 0자 · 저장 ' + storageWrites + '회)';
+      if (!isRecallView && !isLiveView) {
+        // The browser GUI is a second copy of the plugin booted in this page. It never sees the
+        // backend copy's in-memory results, and data both copies keep in memory diverges:
+        // whichever copy saves last overwrites the other's changes.
         barEl.innerHTML =
           '<div style="min-width:0; flex:1 1 260px;">' +
-            summaryTxt +
-            ' <span style="color:var(--sub);">· 메모리 내 실행 결과는 백엔드 VM에서 실행되므로 <b>⚡ 라이브 GUI</b>에서 바로 확인할 수 있습니다.</span>' +
+            '<b>⚠️ 브라우저 GUI는 플러그인을 이 기기에서 따로 한 번 더 실행한 화면입니다.</b>' +
+            ' <span style="color:var(--sub);">백엔드의 실시간 실행 결과가 보이지 않고, 여기서 바꾼 채팅별 기록은 백엔드가 다음 저장 때 되돌릴 수 있습니다. 확인과 편집은 <b>⚡ 라이브 GUI</b>에서 해 주세요.</span>' +
           '</div>' +
           '<div style="display:flex; gap:6px; align-items:center;">' +
-            '<button type="button" class="pill active" data-plg-gui-open-live="1">⚡ 라이브 GUI 보기</button>' +
+            '<button type="button" class="pill active" data-plg-gui-open-live="1">⚡ 라이브 GUI로 돌아가기</button>' +
             '<button type="button" class="pill" data-plg-gui-open-recall="1">실행·저장 내역</button>' +
-            '<button type="button" class="pill" data-plg-gui-dismiss-bar="1" aria-label="배너 닫기">✕</button>' +
           '</div>';
         barEl.style.display = 'flex';
       } else {
@@ -21487,7 +21506,7 @@ function renderWebApp() {
 
     const noticeHtml =
       '<div class="plg-recall-notice">' +
-        '<div>💡 RisuStand에서는 플러그인 본체(<code>beforeRequest</code> / <code>afterRequest</code> / <code>chatOutput</code>)가 <b>PC 백엔드 VM</b>에서 실행되고, GUI 화면은 별도 iframe 샌드박스에서 열립니다. 스토리지는 양쪽이 공유하며, 메모리 내 <code>실행 결과</code> 화면은 <b>⚡ 라이브 GUI 보기</b>로 백엔드 VM 상태를 직접 볼 수 있습니다.</div>' +
+        '<div>💡 RisuStand에서는 플러그인 본체(<code>beforeRequest</code> / <code>afterRequest</code> / <code>chatOutput</code>)가 <b>PC 백엔드 VM</b>에서 실행됩니다. <b>⚡ 라이브 GUI</b>는 그 플러그인의 화면을 그대로 보여 주므로 실시간 실행 결과와 저장 기록이 항상 일치합니다. 브라우저 GUI는 이 기기에서 플러그인을 따로 한 번 더 실행한 사본이라 실행 결과가 보이지 않습니다.</div>' +
         '<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">' +
           '<button type="button" class="pill active" data-plg-gui-open-live="1">⚡ 라이브 GUI 보기</button>' +
           '<button type="button" class="pill" data-plg-gui-recall-refresh="1">↻ 기록 새로고침</button>' +
@@ -21674,6 +21693,204 @@ function renderWebApp() {
     };
   }
 
+  // ---- Browser actions requested by plugins running in the backend VM ----
+  // A plugin GUI shown through the live view cannot save files, copy text or open the file
+  // dialog itself (it runs on the PC), so the server hands those requests to this page.
+  async function saveLiveGuiDownload(r) {
+    const url = String(r.url || '');
+    if (url.indexOf('/api/plugins/vm-download/') !== 0 || url.indexOf('..') >= 0) return;
+    const filename = String(r.filename || 'download');
+    try {
+      const res = await fetch(url, { headers: { 'X-RisuStand-Token': token } });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const buf = await res.arrayBuffer();
+      const blob = new Blob([buf], { type: String(r.mime || 'application/octet-stream') });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = filename;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 60000);
+      toast('파일 저장: ' + filename);
+    } catch (e) {
+      toast('파일 저장 실패: ' + (e && e.message ? e.message : '오류'));
+    }
+  }
+
+  async function writeClipboardText(text, selectEl) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = selectEl || document.createElement('textarea');
+      if (!selectEl) {
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '0';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+      }
+      ta.focus();
+      ta.select();
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+      if (!selectEl) ta.remove();
+      return Boolean(ok);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function showManualCopyDialog(text) {
+    const prev = document.getElementById('rsManualCopy');
+    if (prev) prev.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'rsManualCopy';
+    wrap.className = 'rs-host-dialog';
+    wrap.innerHTML =
+      '<div class="rs-host-dialog-box" role="dialog" aria-label="복사">' +
+        '<div class="rs-host-dialog-title">플러그인이 복사한 내용</div>' +
+        '<textarea readonly></textarea>' +
+        '<div class="rs-host-dialog-actions">' +
+          '<button type="button" class="pill active" data-rs-copy-now="1">📋 복사</button>' +
+          '<button type="button" class="pill" data-rs-host-close="1">닫기</button>' +
+        '</div>' +
+      '</div>';
+    const ta = wrap.querySelector('textarea');
+    ta.value = text;
+    wrap.addEventListener('click', async (e) => {
+      const t = e.target;
+      if (t === wrap || (t.closest && t.closest('[data-rs-host-close]'))) {
+        wrap.remove();
+        return;
+      }
+      if (t.closest && t.closest('[data-rs-copy-now]')) {
+        const ok = await writeClipboardText(text, ta);
+        toast(ok ? '클립보드에 복사했습니다' : '복사하지 못했습니다. 텍스트를 직접 선택해 복사해 주세요.');
+        if (ok) wrap.remove();
+      }
+    });
+    document.body.appendChild(wrap);
+    try { ta.focus(); ta.select(); } catch (_) {}
+  }
+
+  async function copyLiveGuiText(text) {
+    if (await writeClipboardText(text, null)) {
+      toast('클립보드에 복사했습니다');
+      return;
+    }
+    // The browser refused (no user gesture left after the round trip): let the user copy.
+    showManualCopyDialog(text);
+  }
+
+  function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => {
+        const s = String(fr.result || '');
+        const comma = s.indexOf(',');
+        resolve(comma >= 0 ? s.slice(comma + 1) : '');
+      };
+      fr.onerror = () => reject(fr.error || new Error('read failed'));
+      fr.readAsDataURL(file);
+    });
+  }
+
+  const LIVE_GUI_FILES_MAX_BYTES = 16 * 1024 * 1024;
+
+  async function sendLiveGuiFiles(pluginName, nodeId, fileList) {
+    const files = Array.from(fileList || []).slice(0, 16);
+    if (!files.length) return;
+    let total = 0;
+    for (const f of files) total += Number(f.size) || 0;
+    if (total > LIVE_GUI_FILES_MAX_BYTES) {
+      toast('선택한 파일이 너무 큽니다 (최대 16MB)');
+      return;
+    }
+    try {
+      const payload = [];
+      for (const f of files) {
+        payload.push({ name: f.name, type: f.type || '', lastModified: f.lastModified || 0, dataB64: await readFileAsBase64(f) });
+      }
+      const res = await api('/api/plugins/live-gui-files', {
+        method: 'POST',
+        body: JSON.stringify({ pluginName, nodeId, files: payload }),
+      });
+      applyLiveGuiResponseFor(pluginName, res);
+    } catch (e) {
+      toast('파일 전달 실패: ' + (e && e.message ? e.message : '오류'));
+    }
+  }
+
+  function openLiveGuiFilePicker(r) {
+    const pluginName = String(r.pluginName || '');
+    const nodeId = Number(r.nodeId) || 0;
+    if (!pluginName || !nodeId) return;
+    const prev = document.getElementById('rsFilePick');
+    if (prev) prev.remove();
+    const plg = backendPluginsCache.find((p) => p && p.name === pluginName);
+    const label = (plg && plg.displayName) || pluginName;
+    const wrap = document.createElement('div');
+    wrap.id = 'rsFilePick';
+    wrap.className = 'rs-host-dialog';
+    wrap.innerHTML =
+      '<div class="rs-host-dialog-box" role="dialog" aria-label="파일 선택">' +
+        '<div class="rs-host-dialog-title">' + esc(label) + '에서 파일을 요청했습니다</div>' +
+        '<div class="rs-host-dialog-actions">' +
+          '<label class="pill active rs-host-file-btn">📂 파일 선택…<input type="file" style="display:none;"></label>' +
+          '<button type="button" class="pill" data-rs-host-close="1">취소</button>' +
+        '</div>' +
+      '</div>';
+    const input = wrap.querySelector('input[type="file"]');
+    if (r.accept) input.setAttribute('accept', String(r.accept));
+    if (r.multiple) input.multiple = true;
+    input.addEventListener('change', () => {
+      const chosen = input.files;
+      wrap.remove();
+      if (chosen && chosen.length) void sendLiveGuiFiles(pluginName, nodeId, chosen);
+    });
+    input.addEventListener('cancel', () => wrap.remove());
+    wrap.addEventListener('click', (e) => {
+      const t = e.target;
+      if (t === wrap || (t.closest && t.closest('[data-rs-host-close]'))) wrap.remove();
+    });
+    document.body.appendChild(wrap);
+    // Opens the system file dialog right away while the user's click still counts as a
+    // gesture; the button stays as a fallback where the browser blocks that.
+    try { input.click(); } catch (_) {}
+  }
+
+  function processLiveGuiHostRequests(list) {
+    const arr = Array.isArray(list) ? list : [];
+    for (const r of arr) {
+      if (!r || typeof r !== 'object') continue;
+      if (r.kind === 'download') void saveLiveGuiDownload(r);
+      else if (r.kind === 'clipboard') void copyLiveGuiText(String(r.text ?? ''));
+      else if (r.kind === 'filePick') openLiveGuiFilePicker(r);
+    }
+  }
+
+  // Applies a live-GUI response (event, poll, file selection) to whichever viewer shows that plugin.
+  function applyLiveGuiResponseFor(pluginName, res) {
+    if (!res) return;
+    if (pluginContainerState.open && pluginContainerState.pluginName === pluginName) {
+      applyPluginContainerResponse(pluginName, res);
+      return;
+    }
+    if (pluginGuiState.open && pluginGuiState.pluginName === pluginName && pluginGuiState.viewMode === 'live') {
+      applyPluginGuiLiveResponse(pluginName, res);
+      return;
+    }
+    processLiveGuiHostRequests(res.hostRequests);
+  }
+
   // ===== Plugin container view =====
   // RisuAI shows a plugin's own iframe when the plugin calls showContainer(): for example
   // Asset Maid's full-screen image viewer after a chat illustration is clicked. Here the
@@ -21708,6 +21925,7 @@ function renderWebApp() {
   }
 
   function applyPluginContainerResponse(pluginName, res) {
+    if (res && Array.isArray(res.hostRequests) && res.hostRequests.length) processLiveGuiHostRequests(res.hostRequests);
     if (!pluginContainerState.open || pluginContainerState.pluginName !== pluginName || !res) return;
     if (res.closed) {
       // The plugin hid its own container (e.g. its close button called hideContainer()).
@@ -21805,6 +22023,7 @@ function renderWebApp() {
       if (openRes && Array.isArray(openRes.diagnostics) && openRes.diagnostics.length) {
         console.warn('[PluginContainer:' + pluginName + ']', openRes.diagnostics);
       }
+      processLiveGuiHostRequests(openRes && openRes.hostRequests);
       postToPluginContainerFrame(openRes, openRes && openRes.hasContent ? '' : '플러그인 화면을 준비하는 중입니다...');
       startPluginContainerPoll();
     } catch (e) {
@@ -21921,6 +22140,7 @@ function renderWebApp() {
   let liveGuiEventChain = Promise.resolve();
 
   function closePluginGuiModal() {
+    stopPluginGuiLivePoll();
     const closingPlugin = pluginGuiState.pluginName;
     if (pluginGuiState.liveOpened && closingPlugin) {
       void api('/api/plugins/live-gui-close', {
@@ -21998,13 +22218,60 @@ function renderWebApp() {
     barEl.style.display = 'flex';
   }
 
+  function applyPluginGuiLiveResponse(pluginName, res) {
+    if (!res) return;
+    if (Array.isArray(res.hostRequests) && res.hostRequests.length) processLiveGuiHostRequests(res.hostRequests);
+    if (res.unchanged && !res.closed) return;
+    if (!pluginGuiState.open || pluginGuiState.pluginName !== pluginName || pluginGuiState.viewMode !== 'live') return;
+    const liveFrame = document.getElementById('pluginGuiLiveFrame');
+    if (!liveFrame || !liveFrame.contentWindow) return;
+    liveFrame.contentWindow.postMessage({
+      __rsLiveGuiRender: 1,
+      styles: res.styles || [],
+      stylesUnchanged: Boolean(res.stylesUnchanged),
+      html: res.html || '',
+      rootAttrs: res.rootAttrs || null,
+      emptyMessage: res.closed ? '플러그인 GUI가 닫혔습니다.' : '',
+    }, '*');
+  }
+
+  function stopPluginGuiLivePoll() {
+    if (pluginGuiState.livePollTimer) clearInterval(pluginGuiState.livePollTimer);
+    pluginGuiState.livePollTimer = null;
+  }
+
+  // The backend VM copy keeps working while its GUI is shown (hooks, IPC replies, timers),
+  // so the live view follows its DOM instead of changing only after the user's own clicks.
+  function startPluginGuiLivePoll() {
+    stopPluginGuiLivePoll();
+    pluginGuiState.livePollTimer = setInterval(async () => {
+      if (!pluginGuiState.open || pluginGuiState.viewMode !== 'live' || !pluginGuiState.liveOpened) return;
+      if (pluginGuiState.livePollBusy || pluginGuiState.liveEventsInFlight > 0) return;
+      if (document.visibilityState === 'hidden') return;
+      const pluginName = pluginGuiState.pluginName;
+      pluginGuiState.livePollBusy = true;
+      try {
+        const res = await api('/api/plugins/live-gui-poll', {
+          method: 'POST',
+          body: JSON.stringify({ pluginName }),
+        });
+        if (pluginGuiState.liveEventsInFlight === 0) applyPluginGuiLiveResponse(pluginName, res);
+      } catch (_) {
+      } finally {
+        pluginGuiState.livePollBusy = false;
+      }
+    }, 800);
+  }
+
+  // Returns false when the backend could not open the plugin's live GUI (e.g. the plugin is
+  // not running in the backend VM), so the caller can fall back to the browser GUI.
   async function openLivePluginGuiView(pluginName, entryId = '') {
-    if (!pluginName) return;
+    if (!pluginName) return false;
     pluginGuiState.viewMode = 'live';
     pluginGuiState.liveOpened = true;
     renderPluginGuiRecallUi();
     const liveFrame = document.getElementById('pluginGuiLiveFrame');
-    if (!liveFrame) return;
+    if (!liveFrame) return false;
     try {
       if (pluginGuiState.liveViewerPlugin !== pluginName || !liveFrame.srcdoc) {
         const isNight = /night|midnight|dark|claude/i.test(uiPref.theme || '');
@@ -22042,6 +22309,8 @@ function renderWebApp() {
       if (openRes && Array.isArray(openRes.diagnostics) && openRes.diagnostics.length) {
         console.warn('[LiveGUI:' + pluginName + ']', openRes.diagnostics);
       }
+      processLiveGuiHostRequests(openRes && openRes.hostRequests);
+      startPluginGuiLivePoll();
       if (liveFrame.contentWindow) {
         liveFrame.contentWindow.postMessage({
           __rsLiveGuiRender: 1,
@@ -22054,22 +22323,75 @@ function renderWebApp() {
             : '이 메뉴에서는 백엔드 VM DOM 화면이 열리지 않았습니다. (상단 버튼으로 다른 메뉴를 선택하거나 브라우저 GUI로 전환해 주세요)',
         }, '*');
       }
+      return true;
     } catch (e) {
+      stopPluginGuiLivePoll();
       toast('라이브 GUI 열기 실패: ' + (e && e.message ? e.message : '오류'));
+      return false;
     }
   }
 
-  async function openPluginGuiModal(pluginName, entryId = '') {
+  function enterPluginGuiRecallView() {
+    if (pluginGuiState.viewMode !== 'recall') pluginGuiState.viewBeforeRecall = pluginGuiState.viewMode;
+    stopPluginGuiLivePoll();
+    pluginGuiState.viewMode = 'recall';
+    renderPluginGuiRecallUi();
+    void loadPluginGuiRecall(pluginGuiState.pluginName);
+  }
+
+  function leavePluginGuiRecallView() {
+    if (pluginGuiState.viewBeforeRecall === 'gui' || !pluginGuiState.liveOpened) {
+      void showBrowserPluginGui(pluginGuiState.pluginName, pluginGuiState.entryId);
+      return;
+    }
+    pluginGuiState.viewMode = 'live';
+    renderPluginGuiRecallUi();
+    startPluginGuiLivePoll();
+  }
+
+  // Browser GUI: a second copy of the plugin booted in this page's sandboxed iframe. Only
+  // loaded on demand; it does not see the backend copy's in-memory results.
+  async function showBrowserPluginGui(pluginName, entryId = '') {
+    stopPluginGuiLivePoll();
+    pluginGuiState.viewMode = 'gui';
+    renderPluginGuiRecallUi();
+    const frame = document.getElementById('pluginGuiFrame');
+    if (!frame || !pluginName) return;
+    const wantKey = pluginName + '|' + (entryId || '');
+    if (frame.srcdoc && pluginGuiState.browserLoadedKey === wantKey) return;
+    try {
+      const isNight = /night|midnight|dark|claude/i.test(uiPref.theme || '');
+      const res = await api('/api/plugins/gui-srcdoc?name=' + encodeURIComponent(pluginName) + '&entryId=' + encodeURIComponent(entryId || '') + '&theme=' + (isNight ? 'dark' : 'light'));
+      if (!pluginGuiState.open || pluginGuiState.pluginName !== pluginName) return;
+      if (res && res.srcdoc) {
+        frame.srcdoc = res.srcdoc;
+        pluginGuiState.browserLoadedKey = wantKey;
+      }
+    } catch (e) {
+      toast('플러그인 GUI 열기 실패: ' + (e && e.message ? e.message : '오류'));
+    }
+  }
+
+  // Opens a plugin's GUI. By default this is the live GUI: the screen of the plugin copy that
+  // actually runs in the backend VM (real-time results, one source of truth for its data).
+  // opts.view === 'gui' opens the browser GUI (a separate copy booted in this page) instead.
+  async function openPluginGuiModal(pluginName, entryId = '', opts = {}) {
     const modal = document.getElementById('pluginGuiModal');
     if (!modal || !pluginName) return;
+    stopPluginGuiLivePoll();
+    if (pluginGuiState.open && pluginGuiState.liveOpened && pluginGuiState.pluginName && pluginGuiState.pluginName !== pluginName) {
+      void api('/api/plugins/live-gui-close', { method: 'POST', body: JSON.stringify({ pluginName: pluginGuiState.pluginName }) }).catch(() => {});
+    }
     const plg = backendPluginsCache.find((p) => p && p.name === pluginName);
     pluginGuiState.open = true;
     pluginGuiState.pluginName = pluginName;
     pluginGuiState.displayName = (plg && plg.displayName) || pluginName;
     pluginGuiState.entryId = entryId || '';
     pluginGuiState.uiItems = (plg && Array.isArray(plg.uiItems)) ? plg.uiItems : [];
-    pluginGuiState.viewMode = 'gui';
+    pluginGuiState.viewMode = 'live';
     pluginGuiState.liveOpened = false;
+    pluginGuiState.liveEventsInFlight = 0;
+    pluginGuiState.browserLoadedKey = '';
     pluginGuiState.liveViewerPlugin = '';
     pluginGuiState.recallData = null;
     pluginGuiState.selectedRecallIdx = 0;
@@ -22099,16 +22421,13 @@ function renderWebApp() {
     renderPluginGuiEntriesBar();
     void loadPluginGuiRecall(pluginName);
 
-    try {
-      const isNight = /night|midnight|dark|claude/i.test(uiPref.theme || '');
-      const res = await api('/api/plugins/gui-srcdoc?name=' + encodeURIComponent(pluginName) + '&entryId=' + encodeURIComponent(entryId || '') + '&theme=' + (isNight ? 'dark' : 'light'));
-      const frame = document.getElementById('pluginGuiFrame');
-      if (frame && res && res.srcdoc) {
-        frame.srcdoc = res.srcdoc;
-      }
-    } catch (e) {
-      toast('플러그인 GUI 열기 실패: ' + (e && e.message ? e.message : '오류'));
+    const preferBrowser = Boolean(opts && opts.view === 'gui');
+    const runsInBackend = !plg || plg.loaded !== false;
+    if (!preferBrowser && runsInBackend) {
+      const ok = await openLivePluginGuiView(pluginName, entryId);
+      if (ok || !pluginGuiState.open || pluginGuiState.pluginName !== pluginName) return;
     }
+    await showBrowserPluginGui(pluginName, entryId);
   }
 
   window.addEventListener('message', async (ev) => {
@@ -22131,6 +22450,7 @@ function renderWebApp() {
       if (ld.__rsLiveGuiEvent === 1 && (ld.nodeId || ld.eventType === 'keydown')) {
         const targetPlugin = ld.pluginName || pluginGuiState.pluginName;
         if (!targetPlugin) return;
+        pluginGuiState.liveEventsInFlight = (pluginGuiState.liveEventsInFlight || 0) + 1;
         liveGuiEventChain = liveGuiEventChain.then(async () => {
           const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
           const reqTimer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 12000) : null;
@@ -22143,16 +22463,10 @@ function renderWebApp() {
             if (res && Array.isArray(res.diagnostics) && res.diagnostics.length) {
               console.warn('[LiveGUI:' + targetPlugin + ']', res.diagnostics);
             }
-            if (res && res.unchanged && !res.closed) return;
-            if (document.getElementById('pluginGuiLiveFrame') === liveFrame && liveFrame.contentWindow) {
-              liveFrame.contentWindow.postMessage({
-                __rsLiveGuiRender: 1,
-                styles: (res && res.styles) || [],
-                stylesUnchanged: Boolean(res && res.stylesUnchanged),
-                html: (res && res.html) || '',
-                rootAttrs: (res && res.rootAttrs) || null,
-                emptyMessage: (res && res.closed) ? '플러그인 GUI가 닫혔습니다.' : '',
-              }, '*');
+            if (document.getElementById('pluginGuiLiveFrame') === liveFrame) {
+              applyPluginGuiLiveResponse(targetPlugin, res);
+            } else {
+              processLiveGuiHostRequests(res && res.hostRequests);
             }
           } catch (err) {
             const msg = (err && err.name === 'AbortError')
@@ -22161,6 +22475,7 @@ function renderWebApp() {
             toast('라이브 GUI 이벤트 오류: ' + msg);
           } finally {
             if (reqTimer) clearTimeout(reqTimer);
+            pluginGuiState.liveEventsInFlight = Math.max(0, (pluginGuiState.liveEventsInFlight || 0) - 1);
           }
         });
       }
@@ -22191,7 +22506,7 @@ function renderWebApp() {
       if (typeof pollState === 'function') pollState();
       if (pluginGuiState.open && pluginGuiState.pluginName) {
         setTimeout(() => {
-          if (pluginGuiState.open) openPluginGuiModal(pluginGuiState.pluginName, pluginGuiState.entryId);
+          if (pluginGuiState.open) openPluginGuiModal(pluginGuiState.pluginName, pluginGuiState.entryId, { view: 'gui' });
         }, 120);
       }
       return;
@@ -22255,7 +22570,7 @@ function renderWebApp() {
         if (pluginGuiState.viewMode === 'live') {
           void openLivePluginGuiView(pluginGuiState.pluginName, pluginGuiState.entryId);
         } else {
-          openPluginGuiModal(pluginGuiState.pluginName, pluginGuiState.entryId);
+          openPluginGuiModal(pluginGuiState.pluginName, pluginGuiState.entryId, { view: 'gui' });
         }
         return;
       }
@@ -22265,14 +22580,13 @@ function renderWebApp() {
         if (pluginGuiState.viewMode === 'live') {
           void openLivePluginGuiView(pluginGuiState.pluginName, targetId);
         } else {
-          openPluginGuiModal(pluginGuiState.pluginName, targetId);
+          openPluginGuiModal(pluginGuiState.pluginName, targetId, { view: 'gui' });
         }
         return;
       }
       if (e.target.closest('[data-plg-gui-live-toggle]')) {
         if (pluginGuiState.viewMode === 'live') {
-          pluginGuiState.viewMode = 'gui';
-          renderPluginGuiRecallUi();
+          void showBrowserPluginGui(pluginGuiState.pluginName, pluginGuiState.entryId);
         } else {
           void openLivePluginGuiView(pluginGuiState.pluginName, pluginGuiState.entryId);
         }
@@ -22283,17 +22597,15 @@ function renderWebApp() {
         return;
       }
       if (e.target.closest('[data-plg-gui-recall-toggle]')) {
-        pluginGuiState.viewMode = pluginGuiState.viewMode === 'recall' ? 'gui' : 'recall';
-        renderPluginGuiRecallUi();
         if (pluginGuiState.viewMode === 'recall') {
-          void loadPluginGuiRecall(pluginGuiState.pluginName);
+          leavePluginGuiRecallView();
+        } else {
+          enterPluginGuiRecallView();
         }
         return;
       }
       if (e.target.closest('[data-plg-gui-open-recall]')) {
-        pluginGuiState.viewMode = 'recall';
-        renderPluginGuiRecallUi();
-        void loadPluginGuiRecall(pluginGuiState.pluginName);
+        enterPluginGuiRecallView();
         return;
       }
       if (e.target.closest('[data-plg-gui-dismiss-bar]')) {
@@ -23130,6 +23442,7 @@ function renderWebApp() {
       renderRsMiniBar(false);
       renderChatFloatingControls(true);
     }
+    processLiveGuiHostRequests(res && res.hostRequests);
     if (res && res.snapshot && lastState) {
       if (typeof res.snapshotVersion === 'number') knownSnapshotVer = res.snapshotVersion;
       applyState({ ...lastState, snapshot: res.snapshot, snapshotVersion: res.snapshotVersion ?? lastState.snapshotVersion });
@@ -28204,6 +28517,52 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
             return;
         }
 
+        // Files a plugin asked the browser to save (<a download href="blob:…"> in its GUI).
+        // Fetched by the authenticated client, which saves them under the given file name.
+        const vmDownloadMatch = req.method === 'GET' && pathname.match(/^\/api\/plugins\/vm-download\/([a-f0-9]{32})$/);
+        if (vmDownloadMatch) {
+            if (!requireAssetAuth(req, res)) return;
+            const dl = typeof pluginAdapter.readVmDownload === 'function'
+                ? await pluginAdapter.readVmDownload(vmDownloadMatch[1]).catch(() => null)
+                : null;
+            if (!dl || !dl.buffer) {
+                res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ error: 'Not found' }));
+                return;
+            }
+            res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': String(dl.buffer.length),
+                'Content-Disposition': `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(dl.filename || 'download')}`,
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'Content-Security-Policy': "default-src 'none'; sandbox",
+            });
+            res.end(dl.buffer);
+            return;
+        }
+
+        if (pathname === '/api/plugins/live-gui-files' && req.method === 'POST') {
+            if (!requireAuth(req, res)) return;
+            try {
+                const body = JSON.parse((await readBody(req)) || '{}');
+                const files = (Array.isArray(body.files) ? body.files : []).map((f) => ({
+                    name: String((f && f.name) || 'file'),
+                    type: String((f && f.type) || ''),
+                    lastModified: Number(f && f.lastModified) || 0,
+                    dataB64: String((f && f.dataB64) || ''),
+                }));
+                const out = await pluginAdapter.setLiveGuiFiles({
+                    pluginName: body.pluginName,
+                    nodeId: Number(body.nodeId) || 0,
+                    files,
+                });
+                return sendJson(res, 200, out, req);
+            } catch (e) {
+                return sendJson(res, 400, { error: e && e.message ? e.message : String(e) }, req);
+            }
+        }
+
         if (pathname === '/api/plugins/runtime-recall' && req.method === 'GET') {
             if (!requireAuth(req, res)) return;
             const pName = urlObj.searchParams.get('name') || '';
@@ -28284,6 +28643,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     ...out,
                     openedOverlay: resolvedOverlay,
                     pluginFloatingUi: resolvedFloatingUi,
+                    hostRequests: typeof pluginAdapter.drainAllHostRequests === 'function' ? pluginAdapter.drainAllHostRequests() : [],
                     snapshot: state.snapshot,
                     snapshotVersion: state.snapshotVersion,
                 }, req);
@@ -28392,6 +28752,7 @@ function createRelayServer({ token, limiter = createAuthRateLimiter(), configOve
                     ...out,
                     activeOverlay: resolvedActiveOverlay,
                     pluginFloatingUi: resolvedFloatingUi,
+                    hostRequests: typeof pluginAdapter.drainAllHostRequests === 'function' ? pluginAdapter.drainAllHostRequests() : [],
                     snapshot: state.snapshot,
                     snapshotVersion: state.snapshotVersion,
                 }, req);
