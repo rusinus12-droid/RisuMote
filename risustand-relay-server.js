@@ -7443,9 +7443,47 @@ function auditDraftWithDeterministicGuards(draftText, { prevAssistantText = '', 
     return { ok: issues.length === 0, issues };
 }
 
-function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTail, userText, charName = '', personaName = '', isRpMode = true, intimateAssetMode = false } = {}) {
+function presetDefinesToggle(preset, toggleKey) {
+    if (!preset || typeof preset !== 'object') return false;
+    const bare = String(toggleKey || '').replace(/^toggle_/i, '').trim();
+    if (!bare) return false;
+    const full = `toggle_${bare}`;
+    const syntax = String(preset.toggleSyntax || preset.customPromptTemplateToggle || '');
+    const defVars = String(preset.defaultVariables || preset.templateDefaultVariables || '');
+    const keyRe = new RegExp(`(?:^|\\r?\\n)\\s*(?:${bare}|${full})\\s*=`, 'i');
+    if (keyRe.test(syntax) || keyRe.test(defVars)) return true;
+    const tpl = Array.isArray(preset.promptTemplate) ? preset.promptTemplate : [];
+    const macroRe = new RegExp(`\\b${full}\\b`, 'i');
+    return tpl.some((it) => it && macroRe.test(String(it.text || '')));
+}
+
+function presetSupportsNativeOocToggle(preset) {
+    return Boolean(
+        preset
+        && Array.isArray(preset.promptTemplate)
+        && preset.promptTemplate.some((it) => it && /toggle_ooc_mode\b/i.test(String(it.text || '')))
+    );
+}
+
+function hasActiveStatusDataContract(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    let sawContract = false;
+    for (const m of list) {
+        if (!m || m.role !== 'system') continue;
+        const txt = String(m.content || '');
+        if (!txt) continue;
+        if (txt.includes('STEP 2 — LEAVE HUD: Disabled')) return false;
+        if (/<statusdata>|STEP 2\s*—\s*LEAVE (?:HUD|STATE TRACKER)|STATE HUD CARD:|STATE TRACKER TAG:/i.test(txt)) {
+            sawContract = true;
+        }
+    }
+    return sawContract;
+}
+
+function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTail, userText, charName = '', personaName = '', isRpMode = true, intimateAssetMode = false, expectStatusData = undefined } = {}) {
     const baseMsgs = Array.isArray(builtMessages) ? builtMessages : [];
     const safeChar = charName || 'Character';
+    const hasStatusData = expectStatusData !== undefined ? Boolean(expectStatusData) : hasActiveStatusDataContract(baseMsgs);
     const TIER1_RE = /<ARAYA_MEMORY>|<LIBRA_MEMORY>|\[ACTIVE SCENE\]|\[STORY ARCS\]|\[AXIS SUMMARY\]|\[Memory\]|\[CHARACTER LORE\b|\[Character Description\]|\[Character:|\[USER PERSONA\b|\[User Persona:|\[Author's Note\]|\[OOC DIRECTOR NOTES\b/i;
     const TIER2_RE = /\[(?:Static World|World\s*\/\s*Module) Lorebook\]/i;
     const TIER3_AIDE_RE = /\[LEAVE ENGINE\b|\[LEAVE WRITING MODE\b|\[LEAVE CORE AIDE\b|\[LEAVE STATE HUD\b|\[SUB-AIDE:|\[LEAVE AIDE\b|\[LEAVE MATURE GUIDANCE\b|\[LEAVE BIANCA LOVE FRAME\b/i;
@@ -7512,12 +7550,19 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
         }
     }
 
+    const writingModeRule = isRpMode === null
+        ? '- WRITING MODE & AGENCY: Strictly follow the active preset\'s writing-mode, POV, and user-agency rules without inventing unauthorized user actions.'
+        : (isRpMode
+            ? '- RP AGENCY LOCK: {{user}} performs ONLY what their latest input explicitly states. Never invent unstated {{user}} dialogue, actions, feelings, or third-person proxying ("그가/그녀가" / "he/she" / "彼/彼女").'
+            : `- NOVEL MODE (ACTIVE FULL-CAST FICTION): Treat ${personaName || '{{user}}'} as an active, full lead character — NOT a silent RP observer. Actively write ${personaName || '{{user}}'}'s spoken back-and-forth dialogue, physical actions, gaze exchanges, reactions, and inner texture matching the [USER PERSONA] profile while advancing the full cast naturally and honoring explicit author reservations.`);
+    const proseOnlyRule = hasStatusData
+        ? '- PROSE ONLY: Output ONLY the raw in-world prose draft. Omit <thinking>, <statusdata>, character-card status lines, and trailing memory packets (Pass 2 will polish and append footers).'
+        : '- PROSE ONLY: Output ONLY the raw in-world prose draft. Omit reasoning tags (<thinking>), status/HUD blocks, character-card status lines, and trailing memory packets (Pass 2 will polish and append any closing blocks required by the active preset or card).';
+
     const sysPrompt = [
         `[TWO-PASS DRAFT ENGINE — PASS 1 (IN-WORLD SCENE DRAFT)]`,
         `- You are writing a clean Pass 1 scene draft for "${safeChar}"${personaName ? ` (User persona: ${personaName})` : ''}.`,
-        isRpMode
-            ? '- RP AGENCY LOCK: {{user}} performs ONLY what their latest input explicitly states. Never invent unstated {{user}} dialogue, actions, feelings, or third-person proxying ("그가/그녀가" / "he/she" / "彼/彼女").'
-            : `- NOVEL MODE (ACTIVE FULL-CAST FICTION): Treat ${personaName || '{{user}}'} as an active, full lead character — NOT a silent RP observer. Actively write ${personaName || '{{user}}'}'s spoken back-and-forth dialogue, physical actions, gaze exchanges, reactions, and inner texture matching the [USER PERSONA] profile while advancing the full cast naturally and honoring explicit author reservations.`,
+        writingModeRule,
         '- TERMINAL-FIRST CONTINUITY: Continue seamlessly from the immediately preceding scene tail without replaying earlier turns or adding sudden contrived interruptions.',
         '- CANON & LORE FIDELITY: Strictly honor [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and the latest continuity snapshot (relationships, shared residence/locations, known secrets, asset tags, and speech registers). Never treat an established neighbor, relationship, or known fact as newly discovered.',
         '- CHARACTER VOICE FIDELITY: Match each speaker\'s character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats.',
@@ -7527,7 +7572,7 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
         intimateAssetMode
             ? '- INTIMATE ASSET TAGS: During active sexual beats (foreplay, breast/nipple play, oral/manual, paizuri, toys, penetration, position shifts, climax/ejaculation), emit exact registered NSFW act/position/stage/climax image tags from the active card/lorebook protocol (strictly obeying its authorized NSFW outfit/segment mapping, exact spelling, progression stage numbers or climax suffixes, and file extensions) instead of generic SFW expression or idle tags.'
             : '',
-        '- PROSE ONLY: Output ONLY the raw in-world prose draft. Omit <thinking>, <statusdata>, character-card status lines, and trailing memory packets (Pass 2 will polish and append footers).',
+        proseOnlyRule,
         compactedContext,
         latestStatusData
             ? `[LATEST CONTINUITY SNAPSHOT (READ-ONLY — DO NOT EMIT <statusdata> IN PASS 1)]\n${latestStatusData}`
@@ -7555,15 +7600,22 @@ function buildTwoPassDraftMessages({ builtMessages, historyMessages, terminalTai
     return msgs;
 }
 
-function appendTwoPassPolishDirective(finalMsgs, { draftText = '', terminalTail = '', audit = null } = {}) {
+function appendTwoPassPolishDirective(finalMsgs, { draftText = '', terminalTail = '', audit = null, expectStatusData = undefined, isKoreanOutput = true } = {}) {
     const list = Array.isArray(finalMsgs) ? finalMsgs.slice() : [];
+    const hasStatusData = expectStatusData !== undefined ? Boolean(expectStatusData) : hasActiveStatusDataContract(list);
     const issues = (audit && Array.isArray(audit.issues)) ? audit.issues : [];
     const auditBlock = issues.length
         ? issues.map((it, idx) => `${idx + 1}. [${it.code}] ${it.message}`).join('\n')
         : 'NONE — Candidate passed all structural checks. Elevate prose cadence, sensory specificity, and strict closing footer order.';
+    const koreanNumeralClause = isKoreanOutput !== false
+        ? ', checking idiomatic Korean numeral-counter usage (e.g., `십일 층`/`11층` not `열한 층`, `열한 시` not `십일 시`)'
+        : '';
+    const closingOrderClause = hasStatusData
+        ? 'and appending all required closing blocks in exact order (Prose -> <statusdata> -> Card Status Line -> External Memory Packet).'
+        : 'and appending any closing status lines or external memory packets required by the active preset, character card, or plugins in exact order (do NOT invent an unrequested <statusdata> block).';
     const directive = [
         '[TWO-PASS EDITORIAL POLISH — PASS 2 FINISHING]',
-        'Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., "아주 천천히", "아주 작게", "아주 조금", "very slowly", "とてもゆっくり" max 1), eliminating parroted echo dialogue, checking idiomatic Korean numeral-counter usage (e.g., `십일 층`/`11층` not `열한 층`, `열한 시` not `십일 시`), balancing sentence rhythm, and appending all required closing blocks in exact order (Prose -> <statusdata> -> Card Status Line -> External Memory Packet).',
+        `Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., "아주 천천히", "아주 작게", "아주 조금", "very slowly", "とてもゆっくり" max 1), eliminating parroted echo dialogue${koreanNumeralClause}, balancing sentence rhythm, ${closingOrderClause}`,
         'Protect each speaker\'s living voice (character sheet / Voice Guard cadence, endings like "~", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash).',
         'CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue.',
         terminalTail ? `\n<terminal_scene_tail_anchor>\n${terminalTail.slice(-1200)}\n</terminal_scene_tail_anchor>` : '',
@@ -8017,11 +8069,13 @@ function resolveEffectiveToggleVars(preset, snap, remoteToggleValues = null) {
 }
 
 function resolveEffectiveWritingRpMode(preset, snap, remoteToggleValues = null) {
+    if (preset && !presetDefinesToggle(preset, 'toggle_writing_mode')) return null;
     const vars = resolveEffectiveToggleVars(preset, snap, remoteToggleValues);
     return String(vars.toggle_writing_mode ?? '0').trim() !== '1';
 }
 
 function resolveEffectiveIntimateAssetMode(preset, snap, remoteToggleValues = null) {
+    if (preset && !presetDefinesToggle(preset, 'toggle_sub_intimacy_asset')) return false;
     const vars = resolveEffectiveToggleVars(preset, snap, remoteToggleValues);
     return String(vars.toggle_sub_intimacy ?? '0').trim() === '1'
         && String(vars.toggle_sub_intimacy_asset ?? '0').trim() === '1'
@@ -8069,6 +8123,7 @@ async function executeDirectModelTurn({
         const terminalTail = extractTerminalSceneTail(historyMessages, 2400);
         const isRpMode = resolveEffectiveWritingRpMode(preset, snap, config.remoteToggleValues);
         const intimateAssetMode = resolveEffectiveIntimateAssetMode(preset, snap, config.remoteToggleValues);
+        const expectStatusData = hasActiveStatusDataContract(finalMsgs);
         const draftMsgs = buildTwoPassDraftMessages({
             builtMessages,
             historyMessages,
@@ -8078,6 +8133,7 @@ async function executeDirectModelTurn({
             personaName,
             isRpMode,
             intimateAssetMode,
+            expectStatusData,
         });
         console.log(`[DirectChat Pass1] char#${charIndex} chat#${chatIndex} via ${draftProfile.name} (${draftProfile.model}) tail=${terminalTail.length}c`);
         const draftRes = await callLLMNonStream(draftProfile, draftMsgs, {
@@ -8103,7 +8159,7 @@ async function executeDirectModelTurn({
             prevAssistantText: terminalTail,
             userText: effectiveAuditUserText,
             personaName,
-            isRpMode,
+            isRpMode: isRpMode === true,
             intimateAssetMode,
             registeredAssets: collectRegisteredAssetNames(snap),
         });
@@ -8114,6 +8170,8 @@ async function executeDirectModelTurn({
             draftText: draftRes && draftRes.text,
             terminalTail,
             audit,
+            expectStatusData,
+            isKoreanOutput,
         });
     }
 
@@ -8716,6 +8774,70 @@ async function runDirectRemoteReroll(charIndex, chatIndex, msgIndex, snapView = 
     }
 }
 
+function buildStandaloneOocPromptMessages({
+    snap = null,
+    historyMessages = [],
+    userText = '',
+    personaMode = '1',
+    outputLang = '0',
+    disabledLoreUids = [],
+    enabledModuleLoreUids = [],
+    pinnedLoreUids = [],
+    oocThreadEntries = [],
+} = {}) {
+    const pCode = String(personaMode) === '2' ? '2' : '1';
+    const langCode = String(outputLang || '0').trim();
+    const msgs = buildDirectPromptMessages({
+        preset: null,
+        snap,
+        historyMessages,
+        userText,
+        stagedUserChatId: '',
+        remoteToggleValues: { toggle_ooc_mode: pCode, toggle_output_lang: langCode },
+        disabledLoreUids,
+        enabledModuleLoreUids,
+        pinnedLoreUids,
+        oocThreadEntries,
+    });
+    const personaLine = pCode === '1'
+        ? '- ACTIVE OOC PERSONA: Warm, attentive, articulate creative co-writer assistant. Help the user brainstorm plot arcs, check character consistency, review pacing, or verify past story facts clearly and warmly.'
+        : '- ACTIVE OOC PERSONA: Objective OOC Assistant. Speak as a concise, neutral, clear OOC assistant. Answer questions, analyze plot/character continuity, and discuss writing direction directly without extra theatrical filler.';
+    const langLine = langCode === '1'
+        ? '- OUTPUT LANGUAGE: Respond in natural English.'
+        : (langCode === '2'
+            ? '- OUTPUT LANGUAGE: Respond in natural Japanese.'
+            : '- OUTPUT LANGUAGE: Respond in natural Korean.');
+    const oocHeader = [
+        '[LIBRARIAN_OOC_MODE:ACTIVE]',
+        '[RISUSTAND OOC MODE — OUT-OF-CHARACTER ASSISTANT]',
+        'Stop all in-world narrative prose, scene continuation, character roleplay, and HUD/status emission. You are now speaking directly with the user Out-Of-Character (OOC).',
+        personaLine,
+        langLine,
+        '- OOC OUTPUT ENVELOPE & FORMAT RULES:',
+        '  - Wrap your ENTIRE visible response inside <ooc>...</ooc> tags (start directly with <ooc> and end with </ooc>).',
+        '  - Do NOT write in-world story prose, do NOT emit status/HUD blocks or character-card status lines, and do NOT emit any external memory write packets.',
+        '  - Ground factual answers strictly in injected read-only memory blocks (`<ARAYA_MEMORY>`, LIBRA, HAYAKU, Flashback) and visible recent chat (citing exact dates, turn numbers, locations, or scenes when available). Never fabricate or guess unverified past dates or events.',
+    ].join('\n');
+    if (msgs.length > 0 && msgs[0] && msgs[0].role === 'system') {
+        msgs[0] = {
+            ...msgs[0],
+            content: String(msgs[0].content || '').replace(/^You are roleplaying as [^\n]*\n?/i, `${oocHeader}\n\n`),
+        };
+    } else {
+        msgs.unshift({ role: 'system', content: oocHeader });
+    }
+    msgs.push({
+        role: 'system',
+        content: [
+            '[OOC COMMITMENT LOCK — DIRECT REPLY]',
+            '- Respond directly to the user\'s latest OOC message inside <ooc>...</ooc>.',
+            '- Omit all narrative prose, <thinking>/<Thoughts> tags, status/HUD blocks, character-card status lines, and trailing memory write packets.',
+            '- Ground factual answers strictly in injected read-only memory blocks and visible recent chat; if a detail is absent, state honestly that it was not found rather than guessing.',
+        ].join('\n'),
+    });
+    return msgs;
+}
+
 async function runDirectOocTurn({
     charIndex,
     chatIndex,
@@ -8734,7 +8856,9 @@ async function runDirectOocTurn({
         throw new Error('OOC 질문 내용을 입력해 주세요.');
     }
     const snap = snapView || state.snapshot;
-    const preset = resolveDirectPreset(config.directPresetId) || loadBundledLeavePreset();
+    const activePreset = resolveDirectPreset(config.directPresetId);
+    const useNativePresetOoc = presetSupportsNativeOocToggle(activePreset);
+    const preset = useNativePresetOoc ? activePreset : null;
     const loreKey = getLoreCharKeyFromSnap(snap);
     const personaCode = String(personaMode) === '2' ? '2' : '1';
     const adapter = activePluginAdapter && (activePluginAdapter.hasEnabledPlugins() || (activeHostRpc && activeHostRpc.isConnected()))
@@ -8787,19 +8911,31 @@ async function runDirectOocTurn({
             localToggleValues: { ...(snap.localToggleValues || {}), toggle_ooc_mode: personaCode },
         } : snap;
 
-        let msgs = buildDirectPromptMessages({
-            preset,
-            snap: oocSnap,
-            historyMessages: history,
-            userText: cleanQuestion,
-            stagedUserChatId: '',
-            remoteToggleValues: effectiveRemoteToggles,
-            disabledLoreUids: (config.disabledLoreEntries && config.disabledLoreEntries[loreKey]) || [],
-            enabledModuleLoreUids: (config.enabledModuleLoreEntries && config.enabledModuleLoreEntries[loreKey]) || [],
-            pinnedLoreUids: (config.pinnedLoreEntries && config.pinnedLoreEntries[loreKey]) || [],
-            modelName: profile.model || '',
-            oocThreadEntries,
-        });
+        let msgs = useNativePresetOoc
+            ? buildDirectPromptMessages({
+                preset,
+                snap: oocSnap,
+                historyMessages: history,
+                userText: cleanQuestion,
+                stagedUserChatId: '',
+                remoteToggleValues: effectiveRemoteToggles,
+                disabledLoreUids: (config.disabledLoreEntries && config.disabledLoreEntries[loreKey]) || [],
+                enabledModuleLoreUids: (config.enabledModuleLoreEntries && config.enabledModuleLoreEntries[loreKey]) || [],
+                pinnedLoreUids: (config.pinnedLoreEntries && config.pinnedLoreEntries[loreKey]) || [],
+                modelName: profile.model || '',
+                oocThreadEntries,
+            })
+            : buildStandaloneOocPromptMessages({
+                snap: oocSnap,
+                historyMessages: history,
+                userText: cleanQuestion,
+                personaMode: personaCode,
+                outputLang: String(effectiveRemoteToggles.toggle_output_lang ?? '0'),
+                disabledLoreUids: (config.disabledLoreEntries && config.disabledLoreEntries[loreKey]) || [],
+                enabledModuleLoreUids: (config.enabledModuleLoreEntries && config.enabledModuleLoreEntries[loreKey]) || [],
+                pinnedLoreUids: (config.pinnedLoreEntries && config.pinnedLoreEntries[loreKey]) || [],
+                oocThreadEntries,
+            });
 
         msgs = await finalizeDirectRequestMessages({
             msgs,
@@ -8812,19 +8948,19 @@ async function runDirectOocTurn({
         const finalMsgs = applyPromptOverride(msgs, profile);
         const charName = String((snap && (snap.charName || (snap.charContext && snap.charContext.name))) || '');
         const narrativeScopeKey = `${charIndex}:${chatIndex}:ooc`;
-        console.log(`[DirectOOC] char#${charIndex} chat#${chatIndex} persona=${personaCode} via ${profile.name} (${profile.model}) hist=${history.length}/${sourceHistory.length}${adapter ? ' +plugins(ro)' : ''}`);
+        console.log(`[DirectOOC] char#${charIndex} chat#${chatIndex} persona=${personaCode} via ${profile.name} (${profile.model}) hist=${history.length}/${sourceHistory.length}${useNativePresetOoc ? '' : ' [standalone]'}${adapter ? ' +plugins(ro)' : ''}`);
         throwIfDirectRunCancelled(run);
 
         const result = await callLLMNonStream(profile, finalMsgs, {
             source: 'direct_ooc',
             streamProgress: true,
             remotePrompt: false,
-            presetId: preset ? String(preset.id || config.directPresetId || '') : '',
-            presetName: preset ? String(preset.name || '') : '',
+            presetId: useNativePresetOoc && activePreset ? String(activePreset.id || config.directPresetId || '') : 'standalone:ooc',
+            presetName: useNativePresetOoc && activePreset ? String(activePreset.name || '') : 'RisuStand Standalone OOC',
             narrativeScopeKey,
             charName,
-            presetTemperature: preset && preset.temperature,
-            presetMaxTokens: preset && preset.maxResponse,
+            presetTemperature: activePreset && activePreset.temperature,
+            presetMaxTokens: activePreset && activePreset.maxResponse,
             interceptBody: adapter ? (b, t) => adapter.runBodyIntercepters(b, t) : undefined,
             signal: run ? run.ctrl.signal : null,
         });
@@ -24436,7 +24572,7 @@ function renderWebApp() {
           '<div class="ooc-ask-bar">' +
             '<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">' +
               '<select class="f-inp" id="oocPersonaSel" style="width:auto; min-height:30px; padding:3px 8px; font-size:12px;">' +
-                '<option value="1"' + (oocDrawerState.personaMode === '1' ? ' selected' : '') + '>🍃 방랑 사서 리브</option>' +
+                '<option value="1"' + (oocDrawerState.personaMode === '1' ? ' selected' : '') + '>' + ((!routerCfg || !routerCfg.directPresetId || routerCfg.directPresetId === 'bundled:leave') ? '🍃 방랑 사서 리브' : '✨ 친근한 어시스턴트') + '</option>' +
                 '<option value="2"' + (oocDrawerState.personaMode === '2' ? ' selected' : '') + '>💬 담백한 어시스턴트</option>' +
               '</select>' +
               '<button type="button" class="pill" data-ooc-prefix="@기억 ">@기억 조회</button>' +
@@ -29955,6 +30091,9 @@ module.exports = {
     extractTerminalSceneTail,
     detectForeignLanguageLeaksInKoreanProse,
     auditDraftWithDeterministicGuards,
+    hasActiveStatusDataContract,
+    presetSupportsNativeOocToggle,
+    buildStandaloneOocPromptMessages,
     buildTwoPassDraftMessages,
     appendTwoPassPolishDirective,
     buildDirectPromptMessages,

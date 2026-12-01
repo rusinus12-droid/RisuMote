@@ -7291,6 +7291,45 @@ test('two_pass Pass 1 prioritizes character lore, lorebook, ARAYA memory, and la
     for (const m of unclosedPass1.slice(1)) {
         assert.ok(!m.content.includes('UNCLOSED_SNAP_MARKER') && !/<statusdata>/i.test(m.content), 'Unclosed <statusdata> must be stripped from recent chat turns in Pass 1');
     }
+
+    // 7) Two-Pass is preset-agnostic: custom non-Leave preset & Leave with HUD=OFF do not force <statusdata>
+    const customOnlyBuilt = [{ role: 'system', content: 'Custom literary novel engine.' }];
+    assert.equal(relay.hasActiveStatusDataContract(customOnlyBuilt), false);
+    const customPass1 = relay.buildTwoPassDraftMessages({
+        builtMessages: customOnlyBuilt,
+        historyMessages: [{ role: 'user', raw: '안녕' }],
+        userText: '계속',
+        charName: 'Alice',
+        personaName: 'Bob',
+        isRpMode: null,
+    });
+    assert.ok(customPass1[0].content.includes('WRITING MODE & AGENCY:'), 'Neutral isRpMode=null must defer to active preset rules');
+    assert.ok(!customPass1[0].content.includes('<statusdata>'), 'Pass 1 must not hardcode <statusdata> for non-Leave presets');
+    const customPass2 = relay.appendTwoPassPolishDirective(customOnlyBuilt, {
+        draftText: '초안',
+        terminalTail: '',
+        audit: { ok: true, issues: [] },
+        isKoreanOutput: false,
+    });
+    const customPass2Text = customPass2[customPass2.length - 1].content;
+    assert.ok(!customPass2Text.includes('Prose -> <statusdata> ->'), 'Pass 2 must not force <statusdata> order on custom presets');
+    assert.ok(customPass2Text.includes('do NOT invent an unrequested <statusdata> block'));
+    assert.ok(!customPass2Text.includes('십일 층'), 'English Pass 2 must omit Korean numeral reminder');
+
+    const leaveHudOffBuilt = relay.buildDirectPromptMessages({
+        preset: realLeave,
+        snap: { charName: 'Char', charContext: { name: 'Char', desc: 'Desc', userName: 'User', userPersona: 'Persona' } },
+        historyMessages: [{ index: 0, role: 'user', raw: 'hi' }],
+        userText: 'go',
+        remoteToggleValues: { toggle_state_tracker: '1' },
+    });
+    assert.equal(relay.hasActiveStatusDataContract(leaveHudOffBuilt), false, 'Leave with HUD=OFF must have hasActiveStatusDataContract=false');
+    const leaveHudOffPass2 = relay.appendTwoPassPolishDirective(leaveHudOffBuilt, { draftText: '초안', audit: { ok: true, issues: [] } });
+    assert.ok(!leaveHudOffPass2[leaveHudOffPass2.length - 1].content.includes('Prose -> <statusdata> ->'));
+
+    assert.equal(relay.hasActiveStatusDataContract(realBuilt), true, 'Default Leave with HUD=ON must have hasActiveStatusDataContract=true');
+    const leaveHudOnPass2 = relay.appendTwoPassPolishDirective(realBuilt, { draftText: '초안', audit: { ok: true, issues: [] } });
+    assert.ok(leaveHudOnPass2[leaveHudOnPass2.length - 1].content.includes('Prose -> <statusdata> -> Card Status Line -> External Memory Packet'));
 });
 
 test('empty input sends the continuation line, and reply requests can be cancelled (direct router + queued native)', async () => {
@@ -7684,7 +7723,7 @@ test('Per-chatroom OOC Drawer API, persistence, migration (copy & move), main OO
             const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
             captured.push(payload);
             const allTxt = (payload.messages || []).map((m) => m.content).join('\n');
-            const isOoc = /LEAVE ENGINE\s*—\s*OOC/i.test(allTxt);
+            const isOoc = /LEAVE ENGINE\s*—\s*OOC|RISUSTAND OOC MODE\s*—\s*OUT-OF-CHARACTER ASSISTANT/i.test(allTxt);
             const replyText = isOoc
                 ? '<ooc>**이중생활** 설정 확인: 낮에는 왁싱, 밤에는 인콜이며 푸딩만 알고 있습니다.</ooc>'
                 : '봄이가 조용히 고개를 끄덕였다.';
@@ -7965,6 +8004,61 @@ test('Per-chatroom OOC Drawer API, persistence, migration (copy & move), main OO
             body: JSON.stringify({ supportsBatchCommands: true }),
         });
         assert.equal((JSON.parse(pollFinal.body).commands || []).some((c) => c.type === 'append_messages'), false, 'Main OOC redirect must not append to chat.message');
+
+        // 9) Preset-agnostic OOC drawer: works with custom non-Leave preset (without toggle_ooc_mode) via standalone OOC prompt
+        assert.equal(relay.presetSupportsNativeOocToggle(relay.loadBundledLeavePreset()), true);
+        assert.equal(relay.presetSupportsNativeOocToggle({ promptTemplate: [{ type: 'plain', role: 'system', text: 'Custom RP only.' }] }), false);
+        assert.equal(relay.presetSupportsNativeOocToggle(null), false);
+
+        const standaloneMsgs = relay.buildStandaloneOocPromptMessages({
+            snap: { charName: '한봄이', charContext: { name: '한봄이', desc: 'Character Lore.' } },
+            historyMessages: [{ index: 0, role: 'user', raw: '안녕' }],
+            userText: '정리해줘',
+            personaMode: '1',
+            oocThreadEntries: [{ question: '이전 질문', answer: '이전 답변' }],
+        });
+        const standaloneAll = standaloneMsgs.map((m) => m.content).join('\n');
+        assert.ok(standaloneAll.includes('[RISUSTAND OOC MODE — OUT-OF-CHARACTER ASSISTANT]'));
+        assert.ok(standaloneAll.includes('[LIBRARIAN_OOC_MODE:ACTIVE]'));
+        assert.ok(standaloneAll.includes('<ooc>...</ooc>'));
+        assert.ok(standaloneAll.includes('Character Lore.'));
+        assert.ok(standaloneAll.includes('[RECENT OOC CONVERSATION — FOR OOC CONTINUITY ONLY]'));
+        assert.ok(!standaloneAll.includes('Wandering Librarian Leave'), 'Standalone OOC must not carry Leave branding');
+
+        const customRpPreset = {
+            name: 'Custom RP Preset',
+            temperature: 70,
+            maxResponse: 4096,
+            promptTemplate: [
+                { type: 'plain', role: 'system', text: 'CUSTOM_RP_PROSE_ONLY_SYSTEM_MARKER' },
+                { type: 'persona' },
+                { type: 'description' },
+                { type: 'chat' },
+            ],
+        };
+        const customRisupB64 = relay.encodeRisupPreset(customRpPreset).toString('base64');
+        const upCustom = await requestHttp(port, {
+            method: 'POST',
+            path: '/api/presets/custom',
+            headers: authHeaders,
+            body: JSON.stringify({ filename: 'CustomRp.risup', dataBase64: customRisupB64, registerToggle: false }),
+        });
+        assert.equal(upCustom.status, 200);
+        const capBeforeCustomOoc = captured.length;
+        const customOocRes = await requestHttp(port, {
+            method: 'POST',
+            path: '/api/ooc/ask',
+            headers: authHeaders,
+            body: JSON.stringify({ charIndex: 0, chatIndex: 0, question: '커스텀 프리셋에서 OOC 질문', personaMode: '1' }),
+        });
+        assert.equal(customOocRes.status, 200);
+        const customOocJson = JSON.parse(customOocRes.body);
+        assert.equal(customOocJson.ok, true);
+        assert.ok(customOocJson.entry.answer.includes('이중생활'));
+        assert.equal(captured.length, capBeforeCustomOoc + 1);
+        const customOocPayloadText = (captured[captured.length - 1].messages || []).map((m) => m.content).join('\n');
+        assert.ok(customOocPayloadText.includes('[RISUSTAND OOC MODE — OUT-OF-CHARACTER ASSISTANT]'), 'Custom preset OOC ask must use standalone OOC prompt');
+        assert.ok(!customOocPayloadText.includes('CUSTOM_RP_PROSE_ONLY_SYSTEM_MARKER'), 'Custom preset RP prompt must not override OOC mode');
     } finally {
         if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
         if (typeof upstream.closeAllConnections === 'function') upstream.closeAllConnections();
