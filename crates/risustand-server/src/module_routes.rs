@@ -325,17 +325,23 @@ impl ModuleHost for ServerModuleHost {
         })
     }
 
-    fn begin_activity(
-        &self,
-        _kind: &str,
-        _name: &str,
-        _phase: &str,
-    ) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async { None })
+    fn begin_activity(&self, kind: &str, name: &str, phase: &str) -> BoxFuture<'_, Option<String>> {
+        let Some(state) = self.state.upgrade() else {
+            return Box::pin(async { None });
+        };
+        let k = kind.to_string();
+        let n = name.to_string();
+        let p = phase.to_string();
+        Box::pin(async move { Some(state.activity.begin_activity(&k, "", 0, 0, &n, &p)) })
     }
 
-    fn end_activity(&self, _id: Option<String>) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+    fn end_activity(&self, id: Option<String>) -> BoxFuture<'_, ()> {
+        let Some(state) = self.state.upgrade() else {
+            return Box::pin(async {});
+        };
+        Box::pin(async move {
+            state.activity.end_activity(id.as_deref());
+        })
     }
 }
 

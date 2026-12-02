@@ -20,6 +20,7 @@ use axum::routing::{delete, get, post};
 use axum::Router;
 use base64::Engine as _;
 use futures_util::stream::Stream;
+use risustand_core::journal::is_strict_prefix_messages;
 use risustand_core::security::{
     cors_headers, extract_cookie_value, extract_request_token, safe_token_equal,
 };
@@ -54,6 +55,7 @@ use crate::state::{
     now_ms, parse_data_image_uri, AppState, CachedAsset, CachedCharAssetList, CharAssetItem,
     PC_ASSET_MAX_SINGLE_BYTES,
 };
+use crate::stores::ChatJournalStore;
 use crate::web_ui::render_web_app;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -534,6 +536,7 @@ async fn get_state(
             &full_catalog,
             Some(&full_snap),
             active_reroll.as_ref(),
+            generating || direct_generating,
         );
         let ooc_sum = state.ooc_store.read().await.get_summary_for_snapshot(
             &full_snap,
@@ -550,7 +553,7 @@ async fn get_state(
         "updateAvailable": false,
         "generating": generating,
         "directGenerating": direct_generating,
-        "liveGeneration": null,
+        "liveGeneration": state.live_generation_snapshot(),
         "lastDirectError": last_direct_error,
         "lastDirectRun": last_direct_run,
         "lastTriggerEvent": last_trigger_event,
@@ -799,12 +802,143 @@ async fn post_pc_poll(
             unpersisted,
             rec_reroll.as_ref(),
         );
+        flush_pending_auto_replays(state.clone());
     }
     if bumped_snapshot {
         state.snapshot_notify.notify_waiters();
     }
 
     json_response(StatusCode::OK, resp_json, &headers)
+}
+
+pub fn flush_pending_auto_replays(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let (pc_conn, pc_seen, is_gen, catalog) = {
+            let rt = state.runtime.read().await;
+            (
+                rt.pc_connected,
+                rt.pc_last_seen,
+                rt.generating || rt.direct_generating,
+                rt.catalog.clone(),
+            )
+        };
+        if !state.rpc.is_connected(pc_conn, pc_seen) || is_gen {
+            return;
+        }
+        let candidates = state
+            .chat_journal
+            .write()
+            .await
+            .collect_auto_replay_candidates(is_gen);
+        for (key, entry, _) in candidates {
+            let st = state.clone();
+            let cat = catalog.clone();
+            tokio::spawn(async move {
+                let (char_index, chat_index) =
+                    ChatJournalStore::resolve_target_indices(&entry, &cat);
+                if char_index < 0 || chat_index < 0 {
+                    st.chat_journal.write().await.finish_auto_replay_failure(
+                        &key,
+                        Some("invalid_indices"),
+                        false,
+                    );
+                    return;
+                }
+                let (pc_conn2, pc_seen2) = {
+                    let rt = st.runtime.read().await;
+                    (rt.pc_connected, rt.pc_last_seen)
+                };
+                let current_chat = match st
+                    .rpc
+                    .invoke(
+                        pc_conn2,
+                        pc_seen2,
+                        "db.getChat",
+                        vec![json!(char_index), json!(chat_index)],
+                        Duration::from_secs(15),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        st.chat_journal
+                            .write()
+                            .await
+                            .finish_auto_replay_failure(&key, None, true);
+                        return;
+                    }
+                };
+                let pc_msgs = current_chat
+                    .get("message")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let j_msgs = entry
+                    .chat_obj
+                    .get("message")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if !is_strict_prefix_messages(pc_msgs, j_msgs) {
+                    st.chat_journal.write().await.finish_auto_replay_failure(
+                        &key,
+                        Some("diverged"),
+                        false,
+                    );
+                    return;
+                }
+                let active_on_pc = {
+                    let j = st.chat_journal.read().await;
+                    !j.pc_char_id.is_empty() && j.pc_char_id == entry.cha_id
+                };
+                if active_on_pc {
+                    st.chat_journal
+                        .write()
+                        .await
+                        .finish_auto_replay_failure(&key, None, false);
+                    return;
+                }
+                let restored_count = j_msgs.len().saturating_sub(pc_msgs.len());
+                let (pc_conn3, pc_seen3) = {
+                    let rt = st.runtime.read().await;
+                    (rt.pc_connected, rt.pc_last_seen)
+                };
+                match st
+                    .rpc
+                    .invoke(
+                        pc_conn3,
+                        pc_seen3,
+                        "db.setChat",
+                        vec![json!(char_index), json!(chat_index), entry.chat_obj.clone()],
+                        Duration::from_secs(20),
+                    )
+                    .await
+                {
+                    Ok(rpc_res) => {
+                        st.plugins.invalidate_read_cache().await;
+                        let persisted_to_disk = rpc_res
+                            .get("persistedToDisk")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        st.chat_journal.write().await.finish_auto_replay_success(
+                            &key,
+                            persisted_to_disk,
+                            restored_count,
+                        );
+                        st.runtime.write().await.snapshot_version += 1;
+                        st.snapshot_notify.notify_waiters();
+                    }
+                    Err(_) => {
+                        st.chat_journal
+                            .write()
+                            .await
+                            .finish_auto_replay_failure(&key, None, true);
+                    }
+                }
+            });
+        }
+    });
 }
 
 async fn post_pc_rpc_wait(
@@ -915,7 +1049,7 @@ async fn get_activity_stream(
     }
 
     let initial = state.activity_snapshot();
-    let rx = state.activity_tx.subscribe();
+    let rx = state.activity.subscribe();
 
     let initial_stream = tokio_stream::once(Ok::<Event, Infallible>(
         Event::default().data(serde_json::to_string(&initial).unwrap_or_default()),

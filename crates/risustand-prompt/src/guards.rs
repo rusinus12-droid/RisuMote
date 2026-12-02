@@ -119,7 +119,7 @@ pub fn select_cache_friendly_history(
         .take(end_pos + 1)
         .skip(min_cut_pos)
     {
-        let ref_idx = m.index.unwrap_or(pos);
+        let ref_idx = m.index.and_then(|i| usize::try_from(i).ok()).unwrap_or(pos);
         if ref_idx.is_multiple_of(step) {
             return messages[pos..].to_vec();
         }
@@ -167,7 +167,7 @@ pub fn normalize_chat_obj_messages_for_history(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         out.push(ChatHistoryMessage {
-            index: Some(idx),
+            index: Some(idx as isize),
             role: if is_user {
                 "user".to_string()
             } else {

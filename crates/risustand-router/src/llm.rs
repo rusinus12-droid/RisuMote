@@ -35,9 +35,178 @@ const ECMA_URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'(')
     .remove(b')');
 
+#[derive(Debug, Clone)]
+pub struct GenerationStartInfo {
+    pub source: String,
+    pub provider: String,
+    pub profile_name: String,
+    pub provider_type: String,
+    pub model: String,
+}
+
+pub trait GenerationTracker: Send + Sync {
+    fn begin_generation(&self, info: GenerationStartInfo) -> u64;
+    fn progress_generation(&self, id: u64, text: &str, model: Option<&str>, usage: Option<&Value>);
+    fn end_generation(
+        &self,
+        id: u64,
+        ok: bool,
+        text: &str,
+        model: Option<&str>,
+        usage: Option<&Value>,
+        error: &str,
+    );
+}
+
+pub fn estimate_output_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut total_utf16 = 0usize;
+    let mut cjk_count = 0usize;
+    for cu in text.encode_utf16() {
+        total_utf16 += 1;
+        if (0x3000..=0x9FFF).contains(&cu)
+            || (0xAC00..=0xD7AF).contains(&cu)
+            || (0xF900..=0xFAFF).contains(&cu)
+        {
+            cjk_count += 1;
+        }
+    }
+    let other_count = total_utf16.saturating_sub(cjk_count);
+    (((cjk_count as f64) * 1.15) + ((other_count as f64) / 3.8))
+        .round()
+        .max(1.0) as u64
+}
+
+pub fn extract_completion_tokens(usage: Option<&Value>) -> Option<u64> {
+    let u = usage?.as_object()?;
+    for key in ["completion_tokens", "output_tokens", "candidatesTokenCount"] {
+        if let Some(v) = u.get(key) {
+            let n = v
+                .as_u64()
+                .or_else(|| v.as_f64().map(|f| f.max(0.0).round() as u64))
+                .unwrap_or(0);
+            return Some(n);
+        }
+    }
+    None
+}
+
+pub fn should_track_live_generation(source: &str) -> bool {
+    source != "translate" && source != "tts" && source != "tts_parse"
+}
+
+pub fn format_provider_label(profile: &ModelProfile) -> String {
+    let pt = profile.provider_type.to_ascii_lowercase();
+    if pt == "anthropic" {
+        return "Anthropic".to_string();
+    }
+    if pt == "gemini" {
+        return "Gemini".to_string();
+    }
+    let raw_url = profile.base_url.trim();
+    if !raw_url.is_empty() {
+        let with_scheme = if raw_url.contains("://") {
+            raw_url.to_string()
+        } else {
+            format!("http://{raw_url}")
+        };
+        if let Ok(u) = url::Url::parse(&with_scheme) {
+            if let Some(h_raw) = u.host_str() {
+                let h = h_raw.to_ascii_lowercase();
+                if h.contains("openrouter.ai") {
+                    return "OpenRouter".to_string();
+                }
+                if h == "api.openai.com" {
+                    return "OpenAI".to_string();
+                }
+                if h.contains("deepseek.com") {
+                    return "DeepSeek".to_string();
+                }
+                if h.contains("anthropic.com") {
+                    return "Anthropic".to_string();
+                }
+                if h.contains("generativelanguage.googleapis.com") {
+                    return "Gemini".to_string();
+                }
+                if h.contains("ollama.com") || u.port() == Some(11434) {
+                    return "Ollama".to_string();
+                }
+                if h == "api.x.ai" {
+                    return "xAI".to_string();
+                }
+                if h == "api.groq.com" {
+                    return "Groq".to_string();
+                }
+                if h.contains("together.xyz") {
+                    return "Together".to_string();
+                }
+                if h.contains("mistral.ai") {
+                    return "Mistral".to_string();
+                }
+                if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+                    if !profile.name.is_empty() {
+                        return profile.name.clone();
+                    }
+                    return h_raw.to_string();
+                }
+                return h_raw.to_string();
+            }
+        }
+    }
+    if !profile.name.is_empty() {
+        profile.name.clone()
+    } else {
+        "OpenAI-Compat".to_string()
+    }
+}
+
+struct GenerationGuard {
+    tracker: Arc<dyn GenerationTracker>,
+    id: u64,
+    finished: bool,
+}
+
+impl GenerationGuard {
+    fn progress(&self, text: &str, model: Option<&str>, usage: Option<&Value>) {
+        if !self.finished {
+            self.tracker
+                .progress_generation(self.id, text, model, usage);
+        }
+    }
+
+    fn end(
+        &mut self,
+        ok: bool,
+        text: &str,
+        model: Option<&str>,
+        usage: Option<&Value>,
+        error: &str,
+    ) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.tracker
+            .end_generation(self.id, ok, text, model, usage, error);
+    }
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.tracker
+                .end_generation(self.id, false, "", None, None, "요청이 취소되었습니다.");
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: Client,
+    generation_tracker: Option<Arc<dyn GenerationTracker>>,
 }
 
 impl Default for LlmClient {
@@ -52,7 +221,35 @@ impl LlmClient {
             .connect_timeout(Duration::from_secs(20))
             .build()
             .expect("build reqwest client");
-        Self { http }
+        Self {
+            http,
+            generation_tracker: None,
+        }
+    }
+
+    pub fn with_generation_tracker(tracker: Arc<dyn GenerationTracker>) -> Self {
+        let mut client = Self::new();
+        client.generation_tracker = Some(tracker);
+        client
+    }
+
+    fn begin_generation(&self, source: &str, profile: &ModelProfile) -> Option<GenerationGuard> {
+        let tracker = self.generation_tracker.as_ref()?.clone();
+        if !should_track_live_generation(source) {
+            return None;
+        }
+        let id = tracker.begin_generation(GenerationStartInfo {
+            source: source.to_string(),
+            provider: format_provider_label(profile),
+            profile_name: profile.name.clone(),
+            provider_type: profile.provider_type.clone(),
+            model: profile.model.clone(),
+        });
+        Some(GenerationGuard {
+            tracker,
+            id,
+            finished: false,
+        })
     }
 
     pub fn http(&self) -> &Client {
@@ -216,6 +413,8 @@ pub async fn call_llm_non_stream(
     let mut log_status: u16 = 0;
     let mut log_resp_data: Option<Value> = None;
     let mut log_model = profile.model.clone();
+    let mut gen_guard = llm.begin_generation(&source, profile);
+    let tracker_ref = gen_guard.as_ref();
 
     let res: Result<LlmCallResult, RouterError> = async {
         if profile.api_key.is_empty() && profile.provider_type != "openai_compat" {
@@ -388,10 +587,16 @@ pub async fn call_llm_non_stream(
                                 .and_then(|v| v.as_str())
                             {
                                 out.push_str(txt);
+                                if let Some(g) = tracker_ref {
+                                    g.progress(&out, Some(&log_model), usage_obj.as_ref());
+                                }
                             }
                         } else if ev_type == "message_delta" {
                             if let Some(u) = ev.get("usage") {
                                 usage_obj = merge_stream_usage(usage_obj.as_ref(), Some(u));
+                                if let Some(g) = tracker_ref {
+                                    g.progress(&out, Some(&log_model), usage_obj.as_ref());
+                                }
                             }
                         }
                     })
@@ -525,6 +730,11 @@ pub async fn call_llm_non_stream(
                         }
                         if let Some(mv) = ev.get("modelVersion").and_then(|v| v.as_str()) {
                             log_model = mv.to_string();
+                        }
+                        if let Some(g) = tracker_ref {
+                            if !out.is_empty() || usage_obj.is_some() {
+                                g.progress(&out, Some(&log_model), usage_obj.as_ref());
+                            }
                         }
                     })
                     .await
@@ -671,6 +881,15 @@ pub async fn call_llm_non_stream(
                                 .or_else(|| delta.get("reasoning_content").and_then(|v| v.as_str()))
                                 .unwrap_or("");
                             out.push_str(piece);
+                            if (!piece.is_empty() || u_obj.is_some()) && tracker_ref.is_some() {
+                                if let Some(g) = tracker_ref {
+                                    g.progress(&out, Some(&log_model), usage_obj.as_ref());
+                                }
+                            }
+                        } else if u_obj.is_some() {
+                            if let Some(g) = tracker_ref {
+                                g.progress(&out, Some(&log_model), usage_obj.as_ref());
+                            }
                         }
                     })
                     .await
@@ -728,6 +947,15 @@ pub async fn call_llm_non_stream(
 
     match &res {
         Ok(ok_res) => {
+            if let Some(g) = gen_guard.as_mut() {
+                g.end(
+                    true,
+                    &ok_res.text,
+                    Some(&ok_res.model),
+                    ok_res.usage.as_ref(),
+                    "",
+                );
+            }
             log_store.record(
                 RequestLogInput {
                     source,
@@ -759,6 +987,10 @@ pub async fn call_llm_non_stream(
             );
         }
         Err(err) => {
+            let err_s = err.to_string();
+            if let Some(g) = gen_guard.as_mut() {
+                g.end(false, "", Some(&log_model), None, &err_s);
+            }
             log_store.record(
                 RequestLogInput {
                     source,
@@ -798,6 +1030,7 @@ pub struct PassthroughStreamState {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     sse_buf: String,
     stream_text: String,
+    stream_accum_text: String,
     stream_truncated: bool,
     stream_usage: Option<Value>,
     stream_model: String,
@@ -813,6 +1046,7 @@ pub struct PassthroughStreamState {
     up_body: Value,
     log_store: Arc<RequestLogStore>,
     lore_entries: Vec<Value>,
+    gen_guard: Option<GenerationGuard>,
 }
 
 impl PassthroughStreamState {
@@ -838,6 +1072,7 @@ impl PassthroughStreamState {
         if let Some(u) = u_obj {
             self.stream_usage = merge_stream_usage(self.stream_usage.as_ref(), Some(u));
         }
+        let mut piece_str = String::new();
         if let Some(delta) = parsed
             .get("choices")
             .and_then(|c| c.get(0))
@@ -849,6 +1084,8 @@ impl PassthroughStreamState {
                 .or_else(|| delta.get("reasoning_content").and_then(|v| v.as_str()))
                 .unwrap_or("");
             if !piece.is_empty() {
+                piece_str = piece.to_string();
+                self.stream_accum_text.push_str(piece);
                 if self.stream_text.len() < REQUEST_LOG_RESP_CHAR_LIMIT {
                     let remain = REQUEST_LOG_RESP_CHAR_LIMIT - self.stream_text.len();
                     if piece.len() > remain {
@@ -867,6 +1104,15 @@ impl PassthroughStreamState {
                 }
             }
         }
+        if (!piece_str.is_empty() || u_obj.is_some()) && self.gen_guard.is_some() {
+            if let Some(g) = self.gen_guard.as_ref() {
+                g.progress(
+                    &self.stream_accum_text,
+                    Some(&self.stream_model),
+                    self.stream_usage.as_ref(),
+                );
+            }
+        }
     }
 
     fn flush_log(&mut self, aborted: bool) {
@@ -883,6 +1129,16 @@ impl PassthroughStreamState {
             String::new()
         };
         let ok = err_msg.is_empty() && (200..300).contains(&self.up_status);
+
+        if let Some(g) = self.gen_guard.as_mut() {
+            g.end(
+                ok,
+                &self.stream_accum_text,
+                Some(&self.stream_model),
+                self.stream_usage.as_ref(),
+                &err_msg,
+            );
+        }
 
         self.log_store.record(
             RequestLogInput {
@@ -1003,6 +1259,7 @@ pub async fn start_openai_passthrough(
     let up_body = Value::Object(up_map);
 
     let started = Instant::now();
+    let mut gen_guard = llm.begin_generation("proxy", profile);
     let resp = match llm
         .http
         .post(&endpoint)
@@ -1015,6 +1272,9 @@ pub async fn start_openai_passthrough(
         Ok(r) => r,
         Err(e) => {
             let msg = e.to_string();
+            if let Some(g) = gen_guard.as_mut() {
+                g.end(false, "", Some(&profile.model), None, &msg);
+            }
             log_store.record(
                 RequestLogInput {
                     source: "proxy".into(),
@@ -1056,6 +1316,9 @@ pub async fn start_openai_passthrough(
         } else {
             err_text.clone()
         };
+        if let Some(g) = gen_guard.as_mut() {
+            g.end(false, "", Some(&profile.model), None, &err_msg);
+        }
         log_store.record(
             RequestLogInput {
                 source: "proxy".into(),
@@ -1092,6 +1355,7 @@ pub async fn start_openai_passthrough(
         inner: Box::pin(resp.bytes_stream()),
         sse_buf: String::new(),
         stream_text: String::new(),
+        stream_accum_text: String::new(),
         stream_truncated: false,
         stream_usage: None,
         stream_model: profile.model.clone(),
@@ -1107,5 +1371,6 @@ pub async fn start_openai_passthrough(
         up_body,
         log_store,
         lore_entries,
+        gen_guard,
     })
 }

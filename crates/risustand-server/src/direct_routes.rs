@@ -139,6 +139,16 @@ fn collect_registered_asset_names(snap: &Value) -> Vec<String> {
     out
 }
 
+fn parse_prompt_snapshot(snap_val: &Value) -> PromptSnapshot {
+    match serde_json::from_value::<PromptSnapshot>(snap_val.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("[DirectPrompt] PromptSnapshot deserialization failed: {e}");
+            PromptSnapshot::default()
+        }
+    }
+}
+
 async fn call_non_stream_cancellable(
     state: &AppState,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -601,8 +611,7 @@ async fn run_direct_remote_chat(
             .read()
             .await
             .resolve_direct_preset(&cfg.direct_preset_id);
-        let mut prompt_snap: PromptSnapshot =
-            serde_json::from_value(snap_val.clone()).unwrap_or_default();
+        let mut prompt_snap = parse_prompt_snapshot(&snap_val);
         let lore_key = get_lore_char_key_from_snap(Some(&prompt_snap));
 
         let (mut char_obj_opt, mut chat_obj_opt, _) =
@@ -1029,8 +1038,7 @@ async fn run_direct_remote_reroll(
             .read()
             .await
             .resolve_direct_preset(&cfg.direct_preset_id);
-        let mut prompt_snap: PromptSnapshot =
-            serde_json::from_value(snap_val.clone()).unwrap_or_default();
+        let mut prompt_snap = parse_prompt_snapshot(&snap_val);
         let lore_key = get_lore_char_key_from_snap(Some(&prompt_snap));
 
         let (mut char_obj_opt, mut chat_obj_opt, _) =
@@ -1416,8 +1424,7 @@ async fn run_direct_ooc_turn(
                 obj.insert(k.into(), Value::Object(map));
             }
         }
-        let ooc_snap: PromptSnapshot =
-            serde_json::from_value(ooc_snap_val.clone()).unwrap_or_default();
+        let ooc_snap = parse_prompt_snapshot(&ooc_snap_val);
         let lore_key = get_lore_char_key_from_snap(Some(&ooc_snap));
 
         let (char_obj_opt, chat_obj_opt, _) =
@@ -1967,7 +1974,7 @@ pub async fn get_lorebook(
         return resp;
     }
     let snap_val = { state.runtime.read().await.snapshot.clone() };
-    let snap_typed: PromptSnapshot = serde_json::from_value(snap_val.clone()).unwrap_or_default();
+    let snap_typed = parse_prompt_snapshot(&snap_val);
     let char_key = get_lore_char_key_from_snap(Some(&snap_typed));
     let raw_entries = snap_val
         .get("charContext")
@@ -2085,7 +2092,7 @@ pub async fn post_lorebook_selection(
         Err(resp) => return resp,
     };
     let snap_val = { state.runtime.read().await.snapshot.clone() };
-    let snap_typed: PromptSnapshot = serde_json::from_value(snap_val.clone()).unwrap_or_default();
+    let snap_typed = parse_prompt_snapshot(&snap_val);
     let char_key = body
         .get("charKey")
         .and_then(Value::as_str)
@@ -3103,7 +3110,7 @@ pub async fn post_chat_send(
         .read()
         .await
         .resolve_direct_preset(&cfg.direct_preset_id);
-    let prompt_snap: PromptSnapshot = serde_json::from_value(snap_val.clone()).unwrap_or_default();
+    let prompt_snap = parse_prompt_snapshot(&snap_val);
     let eff_send_vars = resolve_effective_toggle_vars(
         preset.as_ref(),
         Some(&prompt_snap),
@@ -3416,19 +3423,26 @@ pub async fn get_chat_journal_status(
     if let Err(resp) = require_auth(&state, &headers, peer) {
         return resp;
     }
-    let (catalog, snap, active_reroll) = {
+    let (catalog, snap, active_reroll, suppress_araya) = {
         let rt = state.runtime.read().await;
+        let native_pending = rt.native_request_pending_since > 0
+            && (crate::state::now_ms().saturating_sub(rt.native_request_pending_since) < 120_000);
         (
             rt.catalog.clone(),
             rt.base_snapshot
                 .clone()
                 .unwrap_or_else(|| rt.snapshot.clone()),
             rt.active_reroll.clone(),
+            rt.generating || rt.direct_generating || native_pending,
         )
     };
     let mut journal = state.chat_journal.write().await;
-    let mut payload =
-        journal.build_public_persistence_state(&catalog, Some(&snap), active_reroll.as_ref());
+    let mut payload = journal.build_public_persistence_state(
+        &catalog,
+        Some(&snap),
+        active_reroll.as_ref(),
+        suppress_araya,
+    );
     let summaries = journal.list_journal_summaries();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("ok".into(), Value::Bool(true));
@@ -3585,6 +3599,7 @@ pub async fn post_chat_journal_restore(
             &new_cat,
             Some(&new_snap),
             new_reroll.as_ref().or(active_reroll.as_ref()),
+            false,
         );
     json_response(
         StatusCode::OK,
@@ -3640,7 +3655,7 @@ pub async fn post_chat_journal_dismiss(
     let chat_persistence = {
         let mut journal = state.chat_journal.write().await;
         journal.dismiss(key, araya_chat_key, updated_at, last_idx);
-        journal.build_public_persistence_state(&catalog, Some(&snap), active_reroll.as_ref())
+        journal.build_public_persistence_state(&catalog, Some(&snap), active_reroll.as_ref(), false)
     };
     json_response(
         StatusCode::OK,
@@ -4007,7 +4022,7 @@ pub async fn post_chat_journal_recover_araya(
         .chat_journal
         .write()
         .await
-        .build_public_persistence_state(&new_cat, Some(&new_snap), new_reroll.as_ref());
+        .build_public_persistence_state(&new_cat, Some(&new_snap), new_reroll.as_ref(), false);
 
     json_response(
         StatusCode::OK,

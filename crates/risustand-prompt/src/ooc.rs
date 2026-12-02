@@ -14,8 +14,13 @@ use crate::lorebook::regex_replace_all;
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatHistoryMessage {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub index: Option<usize>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::types::lenient_serde::opt_isize"
+    )]
+    pub index: Option<isize>,
+    #[serde(deserialize_with = "crate::types::lenient_serde::null_or_default")]
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<String>,
@@ -29,10 +34,17 @@ pub struct ChatHistoryMessage {
     pub chat_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memo: Option<String>,
+    #[serde(deserialize_with = "crate::types::lenient_serde::bool_default_false")]
     pub disabled: bool,
+    #[serde(deserialize_with = "crate::types::lenient_serde::bool_default_false")]
     pub is_comment: bool,
+    #[serde(deserialize_with = "crate::types::lenient_serde::bool_default_false")]
     pub is_first_message: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::types::lenient_serde::opt_i64"
+    )]
     pub time: Option<i64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -291,7 +303,7 @@ pub fn extract_legacy_ooc_turns(messages: &[ChatHistoryMessage]) -> Vec<OocThrea
         if answer.is_empty() {
             continue;
         }
-        let assistant_msg_index = m.index.unwrap_or(i) as isize;
+        let assistant_msg_index = m.index.unwrap_or(i as isize);
         let mut user_msg_index = -1isize;
         let mut user_chat_id = String::new();
         let mut question = String::new();
@@ -302,7 +314,7 @@ pub fn extract_legacy_ooc_turns(messages: &[ChatHistoryMessage]) -> Vec<OocThrea
                 && !prev.is_comment
                 && !prev.is_first_message
             {
-                user_msg_index = prev.index.unwrap_or(i - 1) as isize;
+                user_msg_index = prev.index.unwrap_or((i - 1) as isize);
                 user_chat_id = prev.chat_id.clone().unwrap_or_default();
                 question = prev.body_data_first().trim().to_string();
             }

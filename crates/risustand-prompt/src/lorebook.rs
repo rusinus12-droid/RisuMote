@@ -12,17 +12,29 @@ use crate::cbs::{clean_preset_prompt_text, eval_preset_cbs, CbsChatItem, CbsCont
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LoreEntry {
+    #[serde(deserialize_with = "crate::types::lenient_serde::null_or_default")]
     pub uid: String,
+    #[serde(deserialize_with = "crate::types::lenient_serde::null_or_default")]
     pub key: String,
+    #[serde(deserialize_with = "crate::types::lenient_serde::null_or_default")]
     pub secondkey: String,
+    #[serde(deserialize_with = "crate::types::lenient_serde::null_or_default")]
     pub comment: String,
+    #[serde(deserialize_with = "crate::types::lenient_serde::null_or_default")]
     pub content: String,
+    #[serde(deserialize_with = "crate::types::lenient_serde::null_or_default")]
     pub source: String,
+    #[serde(deserialize_with = "crate::types::lenient_serde::null_or_default")]
     pub mode: String,
+    #[serde(deserialize_with = "crate::types::lenient_serde::bool_default_true")]
     pub enabled: bool,
+    #[serde(deserialize_with = "crate::types::lenient_serde::bool_default_false")]
     pub always_active: bool,
+    #[serde(deserialize_with = "crate::types::lenient_serde::bool_default_false")]
     pub selective: bool,
+    #[serde(deserialize_with = "crate::types::lenient_serde::bool_default_false")]
     pub use_regex: bool,
+    #[serde(deserialize_with = "crate::types::lenient_serde::i64_default_100")]
     pub insertorder: i64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,

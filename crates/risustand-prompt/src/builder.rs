@@ -188,7 +188,7 @@ pub fn select_source_history_for_turn(
                 .iter()
                 .filter(|m| {
                     if let (Some(lim), Some(idx)) = (before_index, m.index) {
-                        idx < lim
+                        idx < (lim as isize)
                     } else {
                         true
                     }
@@ -1121,5 +1121,124 @@ mod tests {
             .expect("lock")
             .content
             .contains("[OOC COMMITMENT LOCK — DIRECT REPLY]"));
+    }
+
+    #[test]
+    fn deserializes_real_pc_snapshot_with_negative_first_message_index_and_nulls() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap_json: serde_json::Value = serde_json::from_str(
+            r#"{
+            "charName": "Kaguya",
+            "charIndex": 15,
+            "chatIndex": 0,
+            "fmIndex": -1,
+            "totalMessages": 2,
+            "globalToggleValues": null,
+            "localToggleValues": {},
+            "customToggleBlocks": [{ "syntax": null }],
+            "useLocallySetGlobalVariables": false,
+            "chatVariables": {},
+            "messages": [
+                {
+                    "index": -1,
+                    "role": "char",
+                    "text": "Opening greeting",
+                    "raw": "Opening greeting",
+                    "isFirstMessage": true,
+                    "disabled": null
+                },
+                {
+                    "index": 0,
+                    "role": "user",
+                    "text": "Visit with cake",
+                    "raw": "Visit with cake",
+                    "chatId": "u0"
+                }
+            ],
+            "charContext": {
+                "charId": "1411b676",
+                "name": "Kaguya",
+                "desc": "{{char}} lives on the moon and plays games.",
+                "personality": null,
+                "scenario": null,
+                "systemPrompt": null,
+                "note": null,
+                "memory": null,
+                "depthPrompt": null,
+                "loreDepth": 10.0,
+                "loreTokenBudget": 16000.0,
+                "loreRecursive": true,
+                "loreFullWord": false,
+                "fmIndex": -1,
+                "totalChatMessages": 2.0,
+                "personaName": "Iroha",
+                "personaPrompt": "Music producer living in Tokyo.",
+                "charAssetNames": ["kaguya_smile.png", "kaguya_cake.png"],
+                "emotionNames": null,
+                "moduleAssetMap": { "lightboard": ["lb_bg.png"] },
+                "loreEntries": [
+                    {
+                        "uid": "char:asset-guide",
+                        "source": "char",
+                        "key": "",
+                        "secondkey": null,
+                        "comment": "Asset Guide",
+                        "content": "Available images: kaguya_smile.png, kaguya_cake.png. Assets JSON={{assetlist}}",
+                        "insertorder": 100.0,
+                        "alwaysActive": true,
+                        "selective": false,
+                        "useRegex": false,
+                        "enabled": true
+                    }
+                ]
+            }
+        }"#,
+        )
+        .expect("valid JSON fixture");
+
+        let snap: PromptSnapshot =
+            serde_json::from_value(snap_json).expect("real PC snapshot must deserialize cleanly");
+        assert_eq!(snap.messages[0].index, Some(-1));
+        assert!(snap.char_context.is_some());
+
+        let history = select_source_history_for_turn(None, Some(&snap), None);
+        let msgs = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &history,
+            user_text: "",
+            model_name: "deepseek-v4.1-flash:1017-cloud",
+            ..Default::default()
+        });
+
+        let joined = msgs
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("[Character Description]")
+                && joined.contains("Kaguya lives on the moon"),
+            "missing character description in assembled prompt"
+        );
+        assert!(
+            joined.contains("Available images: kaguya_smile.png, kaguya_cake.png"),
+            "missing asset lorebook entry in assembled prompt"
+        );
+        assert!(
+            joined.contains("kaguya_smile.png") && joined.contains("kaguya_cake.png"),
+            "missing charAssetNames evaluation"
+        );
+        assert!(
+            joined.contains("Iroha") && joined.contains("Music producer living in Tokyo."),
+            "missing persona prompt"
+        );
     }
 }

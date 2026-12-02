@@ -1480,6 +1480,8 @@ pub struct ChatJournalStore {
     pub pc_unpersisted_chars: Vec<Value>,
     pub rollbacks_by_key: BTreeMap<String, Value>,
     pub last_auto_synced: Option<Value>,
+    auto_replay_in_flight: BTreeSet<String>,
+    auto_replay_attempts: BTreeMap<String, (String, u32)>,
     araya_cache: Option<(u64, Vec<ArayaRecoverableChat>)>,
 }
 
@@ -1501,6 +1503,8 @@ impl ChatJournalStore {
             pc_unpersisted_chars: Vec::new(),
             rollbacks_by_key: BTreeMap::new(),
             last_auto_synced: None,
+            auto_replay_in_flight: BTreeSet::new(),
+            auto_replay_attempts: BTreeMap::new(),
             araya_cache: None,
         }
     }
@@ -1600,6 +1604,7 @@ impl ChatJournalStore {
         self.disk.entries.insert(key.clone(), entry.clone());
         self.disk.dismissed_rollbacks.remove(&key);
         self.rollbacks_by_key.remove(&key);
+        self.auto_replay_attempts.remove(&key);
         self.save();
         Some(entry)
     }
@@ -1610,6 +1615,7 @@ impl ChatJournalStore {
             entry.pc_persisted_at = if persisted { now_ms() } else { 0 };
             self.disk.dismissed_rollbacks.remove(key);
             self.rollbacks_by_key.remove(key);
+            self.auto_replay_attempts.remove(key);
             self.save();
         }
     }
@@ -1624,6 +1630,7 @@ impl ChatJournalStore {
             changed = true;
         }
         self.rollbacks_by_key.remove(&key);
+        self.auto_replay_attempts.remove(&key);
         if changed {
             self.save();
         }
@@ -1953,7 +1960,7 @@ impl ChatJournalStore {
             }
 
             let dismissed = self.disk.dismissed_rollbacks.get(&key);
-            if let Some(rb) = detect_chat_rollback_against_journal(
+            if let Some(mut rb) = detect_chat_rollback_against_journal(
                 entry,
                 matched_char_idx,
                 matched_chat_idx,
@@ -1962,6 +1969,22 @@ impl ChatJournalStore {
                 if snap_matches { snapshot } else { None },
                 dismissed,
             ) {
+                if let Some(obj) = rb.as_object_mut() {
+                    if self.auto_replay_in_flight.contains(&key) {
+                        obj.insert("autoReplaying".into(), Value::Bool(true));
+                    } else if let Some(prev) = self.rollbacks_by_key.get(&key) {
+                        let same_counts = prev.get("pcMsgCount") == obj.get("pcMsgCount")
+                            && prev.get("journalMsgCount") == obj.get("journalMsgCount");
+                        if same_counts {
+                            if let Some(skipped) = prev.get("autoReplaySkipped") {
+                                obj.insert("autoReplaySkipped".into(), skipped.clone());
+                            }
+                            if let Some(failed) = prev.get("autoReplayFailed") {
+                                obj.insert("autoReplayFailed".into(), failed.clone());
+                            }
+                        }
+                    }
+                }
                 self.rollbacks_by_key.insert(key, rb);
             } else {
                 self.rollbacks_by_key.remove(&key);
@@ -1973,11 +1996,119 @@ impl ChatJournalStore {
         }
     }
 
+    pub fn collect_auto_replay_candidates(
+        &mut self,
+        is_generating: bool,
+    ) -> Vec<(String, JournalEntry, usize)> {
+        if is_generating {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (key, rb) in self.rollbacks_by_key.iter_mut() {
+            let Some(entry) = self.disk.entries.get(key) else {
+                continue;
+            };
+            if entry.pc_persisted {
+                continue;
+            }
+            if !entry.chat_obj.get("message").is_some_and(Value::is_array) {
+                continue;
+            }
+            if rb.get("prefixVerified").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if rb
+                .get("autoReplaySkipped")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                continue;
+            }
+            if rb.get("autoReplaying").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if !self.pc_char_id.is_empty() && self.pc_char_id == entry.cha_id {
+                continue;
+            }
+            if self.auto_replay_in_flight.contains(key) {
+                continue;
+            }
+            let pc_msg_count = rb.get("pcMsgCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let sig = format!("{}:{pc_msg_count}", entry.updated_at);
+            let prev_count = match self.auto_replay_attempts.get(key) {
+                Some((prev_sig, c)) if prev_sig == &sig => *c,
+                _ => 0,
+            };
+            if prev_count >= 2 {
+                continue;
+            }
+            self.auto_replay_attempts
+                .insert(key.clone(), (sig, prev_count + 1));
+            if let Some(obj) = rb.as_object_mut() {
+                obj.insert("autoReplaying".into(), Value::Bool(true));
+            }
+            self.auto_replay_in_flight.insert(key.clone());
+            out.push((key.clone(), entry.clone(), pc_msg_count));
+        }
+        out
+    }
+
+    pub fn finish_auto_replay_success(
+        &mut self,
+        key: &str,
+        persisted_to_disk: bool,
+        restored_messages: usize,
+    ) {
+        self.auto_replay_in_flight.remove(key);
+        self.rollbacks_by_key.remove(key);
+        self.disk.dismissed_rollbacks.remove(key);
+        if let Some(entry) = self.disk.entries.get_mut(key) {
+            let now = now_ms();
+            entry.pc_persisted = persisted_to_disk;
+            entry.pc_persisted_at = if persisted_to_disk { now } else { 0 };
+            self.last_auto_synced = Some(json!({
+                "key": key,
+                "chaId": entry.cha_id,
+                "charName": entry.char_name,
+                "chatName": entry.chat_name,
+                "restoredMessages": restored_messages,
+                "at": now,
+            }));
+        }
+        self.save();
+    }
+
+    pub fn finish_auto_replay_failure(
+        &mut self,
+        key: &str,
+        skipped_reason: Option<&str>,
+        mark_failed: bool,
+    ) {
+        self.auto_replay_in_flight.remove(key);
+        if let Some(rb) = self
+            .rollbacks_by_key
+            .get_mut(key)
+            .and_then(Value::as_object_mut)
+        {
+            rb.insert("autoReplaying".into(), Value::Bool(false));
+            if let Some(reason) = skipped_reason {
+                rb.insert(
+                    "autoReplaySkipped".into(),
+                    Value::String(reason.to_string()),
+                );
+            }
+            if mark_failed {
+                rb.insert("autoReplayFailed".into(), Value::Bool(true));
+            }
+        }
+    }
+
     pub fn build_public_persistence_state(
         &mut self,
         catalog: &Value,
         snapshot: Option<&Value>,
         active_reroll: Option<&Value>,
+        suppress_open_char_araya: bool,
     ) -> Value {
         let mut unpersisted_map: BTreeMap<String, Value> = BTreeMap::new();
         for u in &self.pc_unpersisted_chars {
@@ -2067,6 +2198,9 @@ impl ChatJournalStore {
                     .and_then(Value::as_i64)
                     == mc.get("index").and_then(Value::as_i64)
             });
+            if open_is_this_char && suppress_open_char_araya {
+                continue;
+            }
 
             let mut matched_chat_idx = 0usize;
             let mut pc_turn_count: Option<usize> = None;
@@ -2642,13 +2776,18 @@ pub fn extract_araya_recoverable_chats(storage_path: &Path) -> Vec<ArayaRecovera
         }
 
         let mut max_active_turn_idx = -1isize;
+        let mut live_root_created_at = 0u64;
         let mut dormant_count = 0usize;
         for r in &all_records {
             let rid = r.get("id").and_then(Value::as_str).unwrap_or("");
             let t_idx = r.get("turnIdx").and_then(Value::as_i64);
+            let c_at = r.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
             if live_chain_set.contains(rid) {
                 if let Some(ti) = t_idx {
                     max_active_turn_idx = max_active_turn_idx.max(ti as isize);
+                }
+                if c_at > 0 && (live_root_created_at == 0 || c_at < live_root_created_at) {
+                    live_root_created_at = c_at;
                 }
             } else if !active_set.contains(rid) {
                 dormant_count += 1;
@@ -2689,6 +2828,9 @@ pub fn extract_araya_recoverable_chats(storage_path: &Path) -> Vec<ArayaRecovera
                 continue;
             }
             let created_at = r.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
+            if live_root_created_at > 0 && created_at > 0 && created_at < live_root_created_at {
+                continue;
+            }
             let msg_chat_ids = r
                 .get("msgChatIds")
                 .and_then(Value::as_array)

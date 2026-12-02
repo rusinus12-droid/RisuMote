@@ -816,7 +816,7 @@ async fn chat_journal_rpc_commit_rollback_restore_and_dismiss() {
     // Wait briefly for recordCommit to complete
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    // Simulate PC rollback (only 2 msgs on PC)
+    // Simulate PC rollback while character is still open on PC (manual dismiss/restore)
     *pc_chat.lock().unwrap() = json!({
         "id": "chat-j1",
         "name": "Room 1",
@@ -829,12 +829,15 @@ async fn chat_journal_rpc_commit_rollback_restore_and_dismiss() {
         .post(format!("{base}/api/pc/poll"))
         .header("x-risustand-token", token)
         .json(&json!({
+            "pcCharIndex": 0,
+            "pcCharId": "cha-j1",
             "catalog": {
-                "pcActiveCharIndex": -1,
+                "pcActiveCharIndex": 0,
                 "characters": [{
                     "index": 0,
                     "chaId": "cha-j1",
                     "name": "Seoyeon",
+                    "isPcActive": true,
                     "chats": [{ "index": 0, "id": "chat-j1", "name": "Room 1", "msgCount": 2, "turnCount": 1 }]
                 }]
             }
@@ -892,6 +895,249 @@ async fn chat_journal_rpc_commit_rollback_restore_and_dismiss() {
     assert_eq!(
         pc_chat.lock().unwrap()["message"].as_array().unwrap().len(),
         4
+    );
+
+    rpc_worker.abort();
+    handle.abort();
+    mock_h.abort();
+}
+
+#[tokio::test]
+async fn chat_journal_auto_replay_and_araya_abandoned_timeline_filter() {
+    let dir = temp_test_dir("rs_p3_autoreplay");
+    let _cleanup = DirCleanup(dir.clone());
+
+    // 1) ARAYA abandoned-timeline filter: dormant records created before the live chain's root turn
+    //    must be ignored, while dormant turns created after the live chain's root are still found.
+    let storage_path = dir.join(".risustand-plugin-storage.json");
+    let araya_fixture = json!({
+        "version": 1,
+        "fallbackPluginStore": {
+            "araya:v1:chats": serde_json::to_string(&json!({
+                "chatkey1": { "label": "Kaguya #1", "updatedAt": 6000 }
+            })).unwrap(),
+            "araya:v1:c:chatkey1:manifest": serde_json::to_string(&json!({
+                "chatKey": "chatkey1",
+                "updatedAt": 6000,
+                "activeChain": ["live_t0"],
+                "inheritedIds": [],
+                "chunkIds": [0]
+            })).unwrap(),
+            "araya:v1:c:chatkey1:chunk:0": serde_json::to_string(&json!({
+                "chunkId": 0,
+                "records": [
+                    { "id": "old_t0", "turnIdx": 0, "createdAt": 1000, "rawU": "old0", "rawA": "oldA0", "msgChatIds": ["ou0", "oa0"] },
+                    { "id": "old_t1", "turnIdx": 1, "createdAt": 2000, "rawU": "old1", "rawA": "oldA1", "msgChatIds": ["ou1", "oa1"] },
+                    { "id": "live_t0", "turnIdx": 0, "createdAt": 5000, "rawU": "new0", "rawA": "newA0", "msgChatIds": ["nu0", "na0"] }
+                ]
+            })).unwrap()
+        }
+    });
+    std::fs::write(&storage_path, serde_json::to_vec(&araya_fixture).unwrap()).unwrap();
+    let only_abandoned = risustand_server::stores::extract_araya_recoverable_chats(&storage_path);
+    assert!(
+        only_abandoned.is_empty(),
+        "abandoned timeline turns created before live root should be ignored: {only_abandoned:?}"
+    );
+
+    let araya_fixture_with_real_lost = json!({
+        "version": 1,
+        "fallbackPluginStore": {
+            "araya:v1:chats": serde_json::to_string(&json!({
+                "chatkey1": { "label": "Kaguya #1", "updatedAt": 6500 }
+            })).unwrap(),
+            "araya:v1:c:chatkey1:manifest": serde_json::to_string(&json!({
+                "chatKey": "chatkey1",
+                "updatedAt": 6500,
+                "activeChain": ["live_t0"],
+                "inheritedIds": [],
+                "chunkIds": [0]
+            })).unwrap(),
+            "araya:v1:c:chatkey1:chunk:0": serde_json::to_string(&json!({
+                "chunkId": 0,
+                "records": [
+                    { "id": "old_t1", "turnIdx": 1, "createdAt": 2000, "rawU": "old1", "rawA": "oldA1", "msgChatIds": ["ou1", "oa1"] },
+                    { "id": "live_t0", "turnIdx": 0, "createdAt": 5000, "rawU": "new0", "rawA": "newA0", "msgChatIds": ["nu0", "na0"] },
+                    { "id": "lost_t1", "turnIdx": 1, "createdAt": 6000, "rawU": "new1", "rawA": "newA1", "msgChatIds": ["nu1", "na1"] }
+                ]
+            })).unwrap()
+        }
+    });
+    std::fs::write(
+        &storage_path,
+        serde_json::to_vec(&araya_fixture_with_real_lost).unwrap(),
+    )
+    .unwrap();
+    let with_real = risustand_server::stores::extract_araya_recoverable_chats(&storage_path);
+    assert_eq!(with_real.len(), 1);
+    assert_eq!(with_real[0].turns.len(), 1);
+    assert_eq!(with_real[0].turns[0].id, "lost_t1");
+
+    // 2) WAL background auto-replay when PC leaves the character and drops 2 messages
+    let (mock_base, _ms, mock_h) = spawn_mock_openai().await;
+    let token = "tok-ar-1234";
+    let (base, _state, handle) =
+        spawn_relay(&dir, token, false, make_cfg_for_mock(&mock_base)).await;
+    let client = Client::new();
+
+    let pc_chat = Arc::new(Mutex::new(json!({
+        "id": "chat-ar1",
+        "name": "Room 1",
+        "message": [
+            { "role": "user", "data": "Hello", "chatId": "m0" },
+            { "role": "char", "data": "Hi", "chatId": "m1" }
+        ]
+    })));
+    let rpc_persisted_flag = Arc::new(Mutex::new(false));
+    let poll_payload = json!({
+        "catalog": {
+            "pcActiveCharIndex": 0,
+            "pcActiveChatIndex": 0,
+            "characters": [{
+                "index": 0,
+                "chaId": "cha-ar1",
+                "name": "Seoyeon",
+                "chats": [{ "index": 0, "id": "chat-ar1", "name": "Room 1", "msgCount": 2, "turnCount": 1 }]
+            }]
+        },
+        "snapshot": {
+            "charName": "Seoyeon",
+            "charIndex": 0,
+            "chatIndex": 0,
+            "chatUuid": "chat-ar1",
+            "charContext": { "charId": "cha-ar1", "name": "Seoyeon" },
+            "messages": [
+                { "index": 0, "role": "user", "raw": "Hello", "chatId": "m0" },
+                { "index": 1, "role": "char", "raw": "Hi", "chatId": "m1" }
+            ]
+        }
+    });
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&poll_payload)
+        .send()
+        .await
+        .unwrap();
+
+    let rpc_chat = pc_chat.clone();
+    let rpc_flag = rpc_persisted_flag.clone();
+    let rpc_base = base.clone();
+    let rpc_worker = tokio::spawn(async move {
+        let cli = Client::new();
+        loop {
+            let Ok(resp) = cli
+                .post(format!("{rpc_base}/api/pc/rpc-wait"))
+                .header("x-risustand-token", token)
+                .json(&json!({ "timeoutMs": 5000 }))
+                .send()
+                .await
+            else {
+                break;
+            };
+            let Ok(v) = resp.json::<Value>().await else {
+                break;
+            };
+            for call in v["calls"].as_array().cloned().unwrap_or_default() {
+                let id = call["id"].as_str().unwrap_or("").to_string();
+                let op = call["op"].as_str().unwrap_or("");
+                let result = match op {
+                    "db.getCharacter" => json!({ "chaId": "cha-ar1", "name": "Seoyeon" }),
+                    "db.getChat" => rpc_chat.lock().unwrap().clone(),
+                    "db.setChat" => {
+                        *rpc_chat.lock().unwrap() = call["args"][2].clone();
+                        let p = *rpc_flag.lock().unwrap();
+                        json!({ "ok": true, "persistedToDisk": p })
+                    }
+                    _ => Value::Null,
+                };
+                let _ = cli
+                    .post(format!("{rpc_base}/api/pc/rpc-result"))
+                    .header("x-risustand-token", token)
+                    .json(&json!({ "results": [{ "id": id, "ok": true, "value": result }] }))
+                    .send()
+                    .await;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    client
+        .post(format!("{base}/api/chat/send"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "text": "New message" }))
+        .send()
+        .await
+        .unwrap();
+
+    for _ in 0..60 {
+        if pc_chat.lock().unwrap()["message"].as_array().unwrap().len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        pc_chat.lock().unwrap()["message"].as_array().unwrap().len(),
+        4
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Simulate PC dropping 2 messages after closing the character (pcActiveCharIndex: -1)
+    *rpc_persisted_flag.lock().unwrap() = true;
+    *pc_chat.lock().unwrap() = json!({
+        "id": "chat-ar1",
+        "name": "Room 1",
+        "message": [
+            { "role": "user", "data": "Hello", "chatId": "m0" },
+            { "role": "char", "data": "Hi", "chatId": "m1" }
+        ]
+    });
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "pcCharIndex": -1,
+            "pcCharId": "",
+            "catalog": {
+                "pcActiveCharIndex": -1,
+                "characters": [{
+                    "index": 0,
+                    "chaId": "cha-ar1",
+                    "name": "Seoyeon",
+                    "isPcActive": false,
+                    "chats": [{ "index": 0, "id": "chat-ar1", "name": "Room 1", "msgCount": 2, "turnCount": 1 }]
+                }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Auto-replay should restore all 4 messages back to PC in background
+    let mut restored_ok = false;
+    for _ in 0..80 {
+        if pc_chat.lock().unwrap()["message"].as_array().unwrap().len() == 4 {
+            let st: Value = client
+                .get(format!("{base}/api/chat-journal/status"))
+                .header("x-risustand-token", token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["rollbacks"].as_array().unwrap().is_empty()
+                && st["lastAutoSynced"]["restoredMessages"] == json!(2)
+            {
+                restored_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        restored_ok,
+        "expected WAL background auto-replay to restore 2 lost messages"
     );
 
     rpc_worker.abort();

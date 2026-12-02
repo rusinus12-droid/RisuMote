@@ -381,16 +381,23 @@ impl PluginHost for ServerPluginHost {
             return Box::pin(async { None });
         };
         Box::pin(async move {
-            let seq = state.activity_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let id = format!("act_{seq}");
-            let _ = state.activity_tx.send(json!({
-                "type": "activity",
-                "action": "begin",
-                "id": id,
-                "seq": seq,
-                "payload": payload,
-            }));
-            Some(id)
+            let kind = payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("plugin_hook");
+            let stage = payload.get("stage").and_then(Value::as_str).unwrap_or("");
+            let step = payload.get("step").and_then(Value::as_u64).unwrap_or(0);
+            let total = payload.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("플러그인");
+            let phase = payload.get("phase").and_then(Value::as_str).unwrap_or("");
+            Some(
+                state
+                    .activity
+                    .begin_activity(kind, stage, step, total, name, phase),
+            )
         })
     }
 
@@ -401,14 +408,9 @@ impl PluginHost for ServerPluginHost {
         let id_owned = id.to_string();
         let phase_owned = phase.to_string();
         Box::pin(async move {
-            let seq = state.activity_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = state.activity_tx.send(json!({
-                "type": "activity",
-                "action": "update",
-                "id": id_owned,
-                "phase": phase_owned,
-                "seq": seq,
-            }));
+            state
+                .activity
+                .update_activity(&id_owned, Some(&phase_owned), None);
         })
     }
 
@@ -417,13 +419,7 @@ impl PluginHost for ServerPluginHost {
             return Box::pin(async {});
         };
         Box::pin(async move {
-            let seq = state.activity_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = state.activity_tx.send(json!({
-                "type": "activity",
-                "action": "end",
-                "id": id,
-                "seq": seq,
-            }));
+            state.activity.end_activity(id.as_deref());
         })
     }
 

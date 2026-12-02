@@ -5047,9 +5047,8 @@
     const bannerEl = document.getElementById('chatSyncBanner');
     if (bannerEl) {
       const hasRollback = visibleRollbacks.length > 0;
-      const hasAraya = arayaRec.length > 0;
       const showUnpersisted = walFailedUnpersisted.length > 0 && unpersistedSig !== unpersistedBannerSnoozeSig;
-      if (!hasRollback && !hasAraya && !showUnpersisted) {
+      if (!hasRollback && !showUnpersisted) {
         bannerEl.style.display = 'none';
         bannerEl.innerHTML = '';
         bannerEl.classList.remove('is-rollback');
@@ -5066,17 +5065,6 @@
             '</div>'
           );
         }
-        for (const ar of arayaRec) {
-          rows.push(
-            '<div class="rs-sync-banner-row">' +
-              '<div class="rs-sync-banner-msg"><b>🩹 ARAYA 유실 턴 발견:</b> ' + esc(ar.label) + ' — ' + ar.recoverableTurnCount + '턴 (' + (ar.firstRecoverableTurnIdx + 1) + '~' + (ar.lastRecoverableTurnIdx + 1) + '턴) 복구 가능</div>' +
-              '<div class="rs-sync-banner-actions">' +
-                '<button type="button" class="btn sm" data-cp-araya="' + esc(ar.arayaChatKey) + '" data-cp-char="' + ar.matchedCharIndex + '" data-cp-chat="' + ar.matchedChatIndex + '">유실 턴 복구</button>' +
-                '<button type="button" class="pill" style="min-height:28px; padding:0 9px; font-size:11.5px;" data-cp-araya-dismiss="' + esc(ar.arayaChatKey) + '">무시</button>' +
-              '</div>' +
-            '</div>'
-          );
-        }
         if (showUnpersisted) {
           const names = walFailedUnpersisted.map((u) => esc(u.charName || u.chaId)).join(', ');
           rows.push(
@@ -5088,7 +5076,7 @@
             '</div>'
           );
         }
-        bannerEl.classList.toggle('is-rollback', hasRollback || hasAraya);
+        bannerEl.classList.toggle('is-rollback', hasRollback);
         bannerEl.innerHTML = rows.join('');
         bannerEl.style.display = 'flex';
         wireChatPersistenceButtons(bannerEl);

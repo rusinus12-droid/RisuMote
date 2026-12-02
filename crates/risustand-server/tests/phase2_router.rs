@@ -559,3 +559,169 @@ async fn router_providers_openai_anthropic_gemini_logs_and_translation() {
     handle.abort();
     up_handle.abort();
 }
+
+#[tokio::test]
+async fn activity_stream_and_live_generation_tracking() {
+    let (up_base, _up_state, up_handle) = spawn_mock_upstream().await;
+    let cfg = RelayConfig {
+        active_profile_id: "p-stream".into(),
+        profiles: vec![ModelProfile {
+            id: "p-stream".into(),
+            name: "LocalMock".into(),
+            provider_type: "openai_compat".into(),
+            base_url: format!("{up_base}/v1/chat/completions"),
+            api_key: "sk-test".into(),
+            model: "gpt-initial".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let (base, state, handle) = spawn_relay_with_config("tok-act-1234", cfg).await;
+    let client = Client::new();
+
+    let mut sse_resp = client
+        .get(format!("{base}/api/activity/stream"))
+        .header("X-RisuStand-Token", "tok-act-1234")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+
+    let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let events_bg = events.clone();
+    let notify_bg = notify.clone();
+    let reader_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        while let Ok(Some(chunk)) = sse_resp.chunk().await {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                if let Some(rest) = line.strip_prefix("data:") {
+                    let raw = rest.trim();
+                    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                        events_bg.lock().unwrap().push(v);
+                        notify_bg.notify_waiters();
+                    }
+                }
+            }
+        }
+    });
+
+    async fn wait_for_event(
+        events: &Arc<Mutex<Vec<Value>>>,
+        notify: &Arc<tokio::sync::Notify>,
+        pred: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(found) = events.lock().unwrap().iter().find(|v| pred(v)).cloned() {
+                return found;
+            }
+            let notified = notify.notified();
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for SSE activity event; seen={:?}",
+                    events.lock().unwrap().as_slice()
+                );
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), notified).await;
+        }
+    }
+
+    // 1) Initial snapshot arrives cleanly
+    let init_ev = wait_for_event(&events, &notify, |v| {
+        v.get("seq").is_some() && v.get("active").is_some()
+    })
+    .await;
+    assert_eq!(init_ev["active"], json!([]));
+    assert_eq!(init_ev["generation"], Value::Null);
+
+    // 2) Plugin/module hook activity begin -> update -> end emits standard snapshots
+    let act_id =
+        state
+            .activity
+            .begin_activity("plugin_hook", "beforeRequest", 1, 2, "MyPlugin", "전처리");
+    let act_begin = wait_for_event(&events, &notify, |v| {
+        v["active"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["name"] == "MyPlugin"))
+    })
+    .await;
+    assert_eq!(act_begin["active"][0]["stage"], "beforeRequest");
+    assert_eq!(act_begin["active"][0]["step"], 1);
+    assert_eq!(act_begin["active"][0]["total"], 2);
+
+    state
+        .activity
+        .update_activity(&act_id, Some("세부 처리"), None);
+    let _act_upd = wait_for_event(&events, &notify, |v| {
+        v["active"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["phase"] == "세부 처리"))
+    })
+    .await;
+
+    state.activity.end_activity(Some(&act_id));
+    let act_end = wait_for_event(&events, &notify, |v| {
+        v["active"].as_array().is_some_and(|a| a.is_empty())
+            && v["recent"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|e| e["name"] == "MyPlugin"))
+    })
+    .await;
+    assert_eq!(act_end["recent"][0]["phase"], "세부 처리");
+
+    // 3) Streaming /v1/chat/completions updates liveGeneration start -> done
+    let proxy_res = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxy_res.status(), 200);
+    let sse_text = proxy_res.text().await.unwrap();
+    assert!(sse_text.contains("World"));
+
+    let gen_start = wait_for_event(&events, &notify, |v| {
+        v["generation"].is_object()
+            && v["generation"]["active"] == json!(true)
+            && v["generation"]["status"] == json!("generating")
+    })
+    .await;
+    assert_eq!(gen_start["generation"]["provider"], "LocalMock");
+    assert_eq!(gen_start["generation"]["model"], "gpt-initial");
+
+    let gen_done = wait_for_event(&events, &notify, |v| {
+        v["generation"].is_object()
+            && v["generation"]["active"] == json!(false)
+            && v["generation"]["status"] == json!("done")
+    })
+    .await;
+    assert_eq!(gen_done["generation"]["model"], "gpt-mock");
+    assert_eq!(gen_done["generation"]["outputTokens"], 2);
+    assert_eq!(gen_done["generation"]["tokenEstimated"], false);
+
+    // 4) /api/state reflects liveGeneration and runtimeActivity
+    let st: Value = client
+        .get(format!("{base}/api/state"))
+        .header("X-RisuStand-Token", "tok-act-1234")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["liveGeneration"]["status"], "done");
+    assert_eq!(st["liveGeneration"]["outputTokens"], 2);
+    assert_eq!(st["runtimeActivity"]["generation"]["status"], "done");
+
+    reader_task.abort();
+    handle.abort();
+    up_handle.abort();
+}
