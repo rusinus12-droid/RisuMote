@@ -7,7 +7,16 @@ echo ======================================================
 echo   RisuStand Remote Relay Launcher
 echo ======================================================
 
-if not exist "risustand.exe" (
+set "RISU_BIN="
+if exist "risustand.exe" (
+    set "RISU_BIN=risustand.exe"
+) else if exist "target\release\risustand.exe" (
+    set "RISU_BIN=target\release\risustand.exe"
+) else if exist "target\debug\risustand.exe" (
+    set "RISU_BIN=target\debug\risustand.exe"
+)
+
+if "%RISU_BIN%"=="" (
     echo [ERROR] risustand.exe was not found in:
     echo         %cd%
     echo.
@@ -33,6 +42,6 @@ if not "!TS_IP!"=="" (
 echo   Keep this window open while using Remote Access.
 echo.
 
-"risustand.exe" serve %*
+"%RISU_BIN%" serve %*
 echo.
 pause

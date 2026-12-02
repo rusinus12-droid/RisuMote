@@ -2,10 +2,19 @@
 set -e
 cd "$(dirname "$0")"
 
-if [ ! -f "./risustand" ]; then
+RISU_BIN=""
+if [ -f "./risustand" ]; then
+  RISU_BIN="./risustand"
+elif [ -f "./target/release/risustand" ]; then
+  RISU_BIN="./target/release/risustand"
+elif [ -f "./target/debug/risustand" ]; then
+  RISU_BIN="./target/debug/risustand"
+fi
+
+if [ -z "$RISU_BIN" ]; then
   echo "[ERROR] ./risustand not found in $(pwd)"
   exit 1
 fi
-chmod +x ./risustand 2>/dev/null || true
+chmod +x "$RISU_BIN" 2>/dev/null || true
 
-./risustand admin token "$@"
+"$RISU_BIN" admin token "$@"

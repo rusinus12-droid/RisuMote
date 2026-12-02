@@ -627,4 +627,119 @@ console.log('hi');
 
         adapter.dispose().await;
     }
+
+    #[tokio::test]
+    async fn quickjs_intl_and_web_api_shims() {
+        let host = MockHost::new(false);
+        let adapter = PluginAdapter::new(
+            host.clone(),
+            PluginAdapterOptions {
+                persist_disabled: true,
+                ..Default::default()
+            },
+        );
+
+        let intl_plugin = r#"
+//@name intl-shim-test
+//@api 3.0
+(() => {
+  const tzNoNew = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const dtfUtc = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'UTC',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const formattedDate = dtfUtc.format(0);
+  const datePartsCount = dtfUtc.formatToParts(0).length;
+
+  const nfDetached = Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+  }).format;
+  const formattedCurrency = nfDetached(1234.5);
+
+  const collatorOk = new Intl.Collator('en', { numeric: true }).compare('item2', 'item10') < 0;
+
+  const words = Array.from(
+    new Intl.Segmenter('ko', { granularity: 'word' }).segment('안녕 world')
+  )
+    .filter((s) => s.isWordLike)
+    .map((s) => s.segment);
+
+  const pr1 = new Intl.PluralRules('en').select(1);
+  const pr2 = new Intl.PluralRules('en').select(2);
+  const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-1, 'day');
+  const lf = new Intl.ListFormat('en').format(['a', 'b', 'c']);
+  const dn = new Intl.DisplayNames('en', { type: 'language' }).of('ko');
+  const localeRegion = new Intl.Locale('ko-KR').region;
+  const canonLocales = Intl.getCanonicalLocales(['en_us', 'KO-kr']);
+
+  const canParseOk = URL.canParse('https://example.com') && !URL.canParse('not a url');
+  const jsonResp = Response.json({ ok: true });
+
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const combined = AbortSignal.any([c1.signal, c2.signal]);
+  c2.abort('boom');
+
+  const snapshot = {
+    tzOk: typeof tzNoNew === 'string' && tzNoNew.length > 0,
+    formattedDate,
+    datePartsOk: datePartsCount >= 5,
+    formattedCurrency,
+    collatorOk,
+    words,
+    pr1,
+    pr2,
+    rtf,
+    lf,
+    dn,
+    localeRegion,
+    canonLocales,
+    canParseOk,
+    jsonContentType: jsonResp.headers.get('content-type'),
+    anyAborted: combined.aborted === true && combined.reason === 'boom',
+  };
+
+  risuai.addRisuScriptHandler('input', async () => {
+    const body = await jsonResp.json();
+    return JSON.stringify({ ...snapshot, jsonOk: body && body.ok === true });
+  });
+})();
+"#;
+
+        let list = adapter
+            .add_custom_plugin("intl.js", intl_plugin, true)
+            .await
+            .unwrap();
+        let item = list.iter().find(|p| p.name == "intl-shim-test").unwrap();
+        assert!(
+            item.loaded && item.last_error.is_empty(),
+            "plugin failed to load: {}",
+            item.last_error
+        );
+
+        let out_str = adapter.run_edit_input("").await;
+        let out: Value = serde_json::from_str(&out_str).expect("expected JSON report");
+        assert_eq!(out["tzOk"], json!(true));
+        assert_eq!(out["formattedDate"], json!("01/01/1970"));
+        assert_eq!(out["datePartsOk"], json!(true));
+        assert_eq!(out["formattedCurrency"], json!("$1,234.50"));
+        assert_eq!(out["collatorOk"], json!(true));
+        assert_eq!(out["words"], json!(["안녕", "world"]));
+        assert_eq!(out["pr1"], json!("one"));
+        assert_eq!(out["pr2"], json!("other"));
+        assert_eq!(out["rtf"], json!("yesterday"));
+        assert_eq!(out["lf"], json!("a, b, and c"));
+        assert_eq!(out["dn"], json!("Korean"));
+        assert_eq!(out["localeRegion"], json!("KR"));
+        assert_eq!(out["canonLocales"], json!(["en-US", "ko-KR"]));
+        assert_eq!(out["canParseOk"], json!(true));
+        assert_eq!(out["jsonContentType"], json!("application/json"));
+        assert_eq!(out["anyAborted"], json!(true));
+        assert_eq!(out["jsonOk"], json!(true));
+
+        adapter.dispose().await;
+    }
 }

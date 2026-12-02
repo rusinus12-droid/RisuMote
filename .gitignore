@@ -26,6 +26,8 @@ RELEASES/
 
 # ── Rust build output ──
 /target/
+/risustand.exe
+/risustand
 
 # ── OS / editor noise ──
 .DS_Store
