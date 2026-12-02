@@ -349,7 +349,11 @@ async fn sse_activity_stream_and_web_index() {
     let html_resp = client.get(format!("{base}/")).send().await.unwrap();
     assert_eq!(html_resp.status(), 200);
     let html = html_resp.text().await.unwrap();
-    assert!(html.contains("<title>RisuStand Remote v1.3.0</title>"));
+    let expected_title = format!(
+        "<title>RisuStand Remote v{}</title>",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(html.contains(&expected_title));
 
     let mut sse_resp = client
         .get(format!("{base}/api/activity/stream"))

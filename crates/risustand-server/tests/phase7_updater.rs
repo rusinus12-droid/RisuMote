@@ -176,6 +176,14 @@ async fn spawn_relay(
     (format!("http://{addr}"), state, handle)
 }
 
+fn next_patch_version(ver: &str) -> String {
+    let mut parts = ver.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    let major = parts.next().unwrap_or(1);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    format!("{major}.{minor}.{}", patch + 1)
+}
+
 #[tokio::test]
 async fn http_update_status_check_apply_and_rollback_journal() {
     let _env_guard = ENV_LOCK.lock().await;
@@ -183,19 +191,22 @@ async fn http_update_status_check_apply_and_rollback_journal() {
     let _cleanup = DirCleanup(dir.clone());
     let plat = current_platform();
     let bin_name = binary_name_for_platform(plat);
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let next_ver = next_patch_version(cur_ver);
 
-    fs::write(dir.join("VERSION"), "1.3.0\n").unwrap();
-    fs::write(dir.join(bin_name), fake_binary_for(plat, "1.3.0")).unwrap();
+    fs::write(dir.join("VERSION"), format!("{cur_ver}\n")).unwrap();
+    fs::write(dir.join(bin_name), fake_binary_for(plat, cur_ver)).unwrap();
     fs::write(dir.join("01-start-risustand-remote.bat"), "@echo old\r\n").unwrap();
     fs::write(dir.join(".risustand-token"), "tok-keep-secret\n").unwrap();
     fs::write(dir.join(".risustand-config.json"), r#"{"keep":true}"#).unwrap();
 
-    let zip = build_release_zip("1.4.0", plat);
+    let zip = build_release_zip(&next_ver, plat);
     let zip_sha = sha256_hex(&zip);
-    let asset_name = expected_asset_name("1.4.0", plat);
+    let asset_name = expected_asset_name(&next_ver, plat);
 
     #[derive(Clone)]
     struct MockGh {
+        version: String,
         asset_name: String,
         zip: Vec<u8>,
         sha: String,
@@ -203,6 +214,7 @@ async fn http_update_status_check_apply_and_rollback_journal() {
     }
 
     let mock_gh = MockGh {
+        version: next_ver.clone(),
         asset_name,
         zip,
         sha: zip_sha,
@@ -212,12 +224,12 @@ async fn http_update_status_check_apply_and_rollback_journal() {
     async fn gh_latest(State(st): State<MockGh>) -> axum::Json<Value> {
         let base = st.self_base.lock().unwrap().clone();
         axum::Json(json!({
-            "tag_name": "v1.4.0",
+            "tag_name": format!("v{}", st.version),
             "draft": false,
             "prerelease": false,
-            "html_url": "https://github.com/rusinus12-droid/RisuStand/releases/tag/v1.4.0",
+            "html_url": format!("https://github.com/rusinus12-droid/RisuStand/releases/tag/v{}", st.version),
             "published_at": "2026-12-02T00:00:00Z",
-            "body": "v1.4.0 notes",
+            "body": format!("v{} notes", st.version),
             "assets": [{
                 "name": st.asset_name,
                 "browser_download_url": format!("{base}/download.zip"),
@@ -277,7 +289,7 @@ async fn http_update_status_check_apply_and_rollback_journal() {
         .await
         .unwrap();
     assert_eq!(st0["available"], true);
-    assert_eq!(st0["relayVersion"], "1.3.0");
+    assert_eq!(st0["relayVersion"], cur_ver);
     assert_eq!(st0["phase"], "idle");
 
     let chk: Value = cli
@@ -290,7 +302,7 @@ async fn http_update_status_check_apply_and_rollback_journal() {
         .json()
         .await
         .unwrap();
-    assert_eq!(chk["latest"]["version"], "1.4.0");
+    assert_eq!(chk["latest"]["version"], next_ver);
     assert_eq!(chk["latest"]["updateAvailable"], true);
     assert_eq!(chk["latest"]["hasAsset"], true);
 
@@ -309,7 +321,7 @@ async fn http_update_status_check_apply_and_rollback_journal() {
         .expect("restart channel closed");
     assert!(guard_flag);
 
-    assert_eq!(read_installed_version(&dir, "0.0.0"), "1.4.0");
+    assert_eq!(read_installed_version(&dir, "0.0.0"), next_ver);
     assert_eq!(
         fs::read_to_string(dir.join(".risustand-token")).unwrap(),
         "tok-keep-secret\n"
@@ -329,8 +341,8 @@ async fn http_update_status_check_apply_and_rollback_journal() {
         .json()
         .await
         .unwrap();
-    assert_eq!(st_rb["lastRollback"]["failedVersion"], "1.4.0");
-    assert_eq!(st_rb["lastRollback"]["restoredVersion"], "1.3.0");
+    assert_eq!(st_rb["lastRollback"]["failedVersion"], next_ver);
+    assert_eq!(st_rb["lastRollback"]["restoredVersion"], cur_ver);
 
     std::env::remove_var("RISUSTAND_UPDATE_API_BASE");
     state.plugins.dispose().await;
@@ -349,7 +361,7 @@ fn cli_binary_admin_and_offline_release_zip_and_recover() {
     // --version
     let ver_out = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver_out.status.success());
-    assert!(String::from_utf8_lossy(&ver_out.stdout).contains("1.3.0"));
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     // admin port set / get / --reset
     assert!(Command::new(bin)
