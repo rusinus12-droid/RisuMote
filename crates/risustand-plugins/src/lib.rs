@@ -742,4 +742,104 @@ console.log('hi');
 
         adapter.dispose().await;
     }
+
+    #[tokio::test]
+    async fn webcrypto_extended_undefined_arg_and_lenient_custom_plugin_storage() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rs_plg_lenient_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plugins_path = dir.join("plugins.json");
+
+        let valid_script = r#"
+//@name crypto-and-arg-test
+//@api 3.0
+//@version 1.0.0
+//@arg threshold int Threshold
+(() => {
+  risuai.addRisuScriptHandler('input', async () => {
+    const missingArg = await risuai.getArgument('does_not_exist');
+    const enc = new TextEncoder();
+
+    const hmacKey = await crypto.subtle.importKey(
+      'raw',
+      enc.encode('secret-key'),
+      { name: 'HMAC', hash: 'SHA-1' },
+      true,
+      ['sign', 'verify']
+    );
+    const sig = await crypto.subtle.sign('HMAC', hmacKey, enc.encode('hello'));
+    const hmacOk = await crypto.subtle.verify('HMAC', hmacKey, sig, enc.encode('hello'));
+
+    const pwKey = await crypto.subtle.importKey('raw', enc.encode('pass'), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+    const derivedBits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: enc.encode('salty'), iterations: 10, hash: 'SHA-256' }, pwKey, 256);
+    const aesDerived = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: enc.encode('salty'), iterations: 10, hash: 'SHA-256' }, pwKey, { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey']);
+
+    const hkdfBase = await crypto.subtle.importKey('raw', enc.encode('ikm-material'), 'HKDF', false, ['deriveBits']);
+    const hkdfBits = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: enc.encode('salt'), info: enc.encode('info') }, hkdfBase, 128);
+
+    const jwkOut = await crypto.subtle.exportKey('jwk', hmacKey);
+    const jwkBack = await crypto.subtle.importKey('jwk', jwkOut, { name: 'HMAC', hash: 'SHA-1' }, true, ['verify']);
+    const jwkVerifyOk = await crypto.subtle.verify('HMAC', jwkBack, sig, enc.encode('hello'));
+
+    const iv = new Uint8Array(12);
+    const wrapped = await crypto.subtle.wrapKey('raw', hmacKey, aesDerived, { name: 'AES-GCM', iv });
+    const unwrapped = await crypto.subtle.unwrapKey('raw', wrapped, aesDerived, { name: 'AES-GCM', iv }, { name: 'HMAC', hash: 'SHA-1' }, true, ['verify']);
+    const unwrapOk = await crypto.subtle.verify('HMAC', unwrapped, sig, enc.encode('hello'));
+
+    return JSON.stringify({
+      missingIsUndefined: missingArg === undefined,
+      hmacSigLen: sig.byteLength,
+      hmacOk,
+      derivedLen: derivedBits.byteLength,
+      hkdfLen: hkdfBits.byteLength,
+      jwkKty: jwkOut.kty,
+      jwkVerifyOk,
+      unwrapOk,
+    });
+  });
+})();
+"#;
+        // Include one broken item + one valid item with null optional fields
+        let raw_plugins = json!([
+            "not-an-object",
+            {
+                "name": "crypto-and-arg-test",
+                "displayName": null,
+                "version": null,
+                "filename": null,
+                "script": valid_script,
+                "defaultEnabled": "true",
+                "updatedAt": 1234.0
+            }
+        ]);
+        std::fs::write(&plugins_path, serde_json::to_string(&raw_plugins).unwrap()).unwrap();
+
+        let host = MockHost::new(false);
+        let adapter = PluginAdapter::new(
+            host,
+            PluginAdapterOptions {
+                plugins_path: Some(plugins_path),
+                persist_disabled: false,
+                ..Default::default()
+            },
+        );
+        adapter.reconcile_enabled_plugins().await;
+
+        let out_str = adapter.run_edit_input("").await;
+        let out: Value = serde_json::from_str(&out_str).expect("expected crypto JSON report");
+        assert_eq!(out["missingIsUndefined"], json!(true));
+        assert_eq!(out["hmacSigLen"], json!(20));
+        assert_eq!(out["hmacOk"], json!(true));
+        assert_eq!(out["derivedLen"], json!(32));
+        assert_eq!(out["hkdfLen"], json!(16));
+        assert_eq!(out["jwkKty"], json!("oct"));
+        assert_eq!(out["jwkVerifyOk"], json!(true));
+        assert_eq!(out["unwrapOk"], json!(true));
+
+        adapter.dispose().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

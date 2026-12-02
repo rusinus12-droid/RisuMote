@@ -4,11 +4,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use url::Url;
 
 use crate::atomic_fs::write_atomic_private;
+use crate::lenient_serde;
+
+const BOOTSTRAP_CONSTANTS_JSON: &str = include_str!("../../../web/bootstrap-constants.json");
 
 pub const CONFIG_FILE: &str = ".risustand-config.json";
 pub const DEFAULT_NEGATIVE_BASE: &str = "nsfw, lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone";
@@ -29,17 +34,28 @@ pub fn mask_key(k: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelProfile {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub id: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_string"
+    )]
     pub provider: Option<String>,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub provider_type: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub base_url: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub api_key: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub model: String,
     pub temperature: Value,
     pub max_tokens: Value,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub override_mode: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub system_override: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -67,17 +83,29 @@ impl Default for ModelProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TranslatorConfig {
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub enabled: bool,
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub use_active_profile: bool,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub profile_id: String,
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub auto_translate_output: bool,
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub auto_translate_input: bool,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub target_lang: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub provider_type: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub base_url: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub api_key: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub model: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub prompt: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub input_prompt: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -106,28 +134,51 @@ impl Default for TranslatorConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ImageGenConfig {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub source: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub provider: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub api_url: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub api_key: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub model: String,
+    #[serde(deserialize_with = "lenient_serde::u32_or_default")]
     pub width: u32,
+    #[serde(deserialize_with = "lenient_serde::u32_or_default")]
     pub height: u32,
+    #[serde(deserialize_with = "lenient_serde::u32_or_default")]
     pub steps: u32,
+    #[serde(deserialize_with = "lenient_serde::f64_or_default")]
     pub scale: f64,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub sampler: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub noise_schedule: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub negative_base: String,
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub variety_plus: bool,
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub sm: bool,
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub sm_dyn: bool,
+    #[serde(deserialize_with = "lenient_serde::f64_or_default")]
     pub cfg_rescale: f64,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub comfy_workflow_json: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub comfy_pos_node_id: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub comfy_pos_input_name: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub comfy_neg_node_id: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub comfy_neg_input_name: String,
+    #[serde(deserialize_with = "lenient_serde::u64_or_default")]
     pub comfy_timeout_ms: u64,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub openai_quality: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -167,15 +218,25 @@ impl Default for ImageGenConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TtsConfig {
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub enabled: bool,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub provider: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub api_url: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub api_key: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub model: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub fish_tag_style: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub format: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub parse_mode: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub llm_source: String,
+    #[serde(deserialize_with = "lenient_serde::u64_or_default")]
     pub timeout_ms: u64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -202,21 +263,35 @@ impl Default for TtsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RelayConfig {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub active_profile_id: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub aux_profile_id: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub direct_preset_id: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub direct_history_mode: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub direct_pipeline_mode: String,
+    #[serde(deserialize_with = "lenient_serde::btree_map_string_or_default")]
     pub remote_toggle_values: BTreeMap<String, String>,
+    #[serde(deserialize_with = "lenient_serde::btree_map_vec_string_or_default")]
     pub disabled_lore_entries: BTreeMap<String, Vec<String>>,
+    #[serde(deserialize_with = "lenient_serde::btree_map_vec_string_or_default")]
     pub enabled_module_lore_entries: BTreeMap<String, Vec<String>>,
+    #[serde(deserialize_with = "lenient_serde::btree_map_vec_string_or_default")]
     pub pinned_lore_entries: BTreeMap<String, Vec<String>>,
+    #[serde(deserialize_with = "lenient_serde::vec_value_or_default")]
     pub preset_toggles: Vec<Value>,
+    #[serde(deserialize_with = "lenient_serde::value_or_object")]
     pub backend_plugins: Value,
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub remote_direct_only: bool,
+    #[serde(deserialize_with = "lenient_serde::btree_map_value_or_default")]
     pub bot_thumbs: BTreeMap<String, Value>,
     pub image_gen: ImageGenConfig,
     pub tts: TtsConfig,
+    #[serde(deserialize_with = "lenient_serde::vec_skip_invalid")]
     pub profiles: Vec<ModelProfile>,
     pub translator: TranslatorConfig,
     #[serde(flatten)]
@@ -309,16 +384,48 @@ pub fn normalize_direct_pipeline_mode(raw: &str) -> String {
     }
 }
 
+fn strip_nulls_in_object(val: &mut Value) {
+    if let Value::Object(map) = val {
+        map.retain(|_, v| !v.is_null());
+        for (_, v) in map.iter_mut() {
+            if v.is_object() {
+                strip_nulls_in_object(v);
+            } else if let Value::Array(arr) = v {
+                for item in arr.iter_mut() {
+                    if item.is_object() {
+                        strip_nulls_in_object(item);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn load_config(root: &Path) -> RelayConfig {
     let path = root.join(CONFIG_FILE);
-    let Ok(raw_str) = fs::read_to_string(path) else {
+    let Ok(raw_str) = fs::read_to_string(&path) else {
         return RelayConfig::default();
     };
-    let Ok(mut cfg) = serde_json::from_str::<RelayConfig>(&raw_str) else {
-        return RelayConfig::default();
+    let mut val = match serde_json::from_str::<Value>(&raw_str) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[Config] 설정 파일 파싱 실패 ({}): {e}", path.display());
+            return RelayConfig::default();
+        }
+    };
+    strip_nulls_in_object(&mut val);
+    let mut cfg = match serde_json::from_value::<RelayConfig>(val) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[Config] 설정 역직렬화 실패 ({}): {e}", path.display());
+            return RelayConfig::default();
+        }
     };
     if cfg.aux_profile_id.is_empty() {
         cfg.aux_profile_id = "inherit".to_string();
+    }
+    if cfg.direct_preset_id.is_empty() {
+        cfg.direct_preset_id = "bundled:leave".to_string();
     }
     cfg.direct_history_mode = normalize_direct_history_mode(&cfg.direct_history_mode);
     cfg.direct_pipeline_mode = normalize_direct_pipeline_mode(&cfg.direct_pipeline_mode);
@@ -342,38 +449,88 @@ fn json_scalar_to_string(v: &Value) -> String {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapPresetEndpoint {
+    id: String,
+    #[serde(default)]
+    endpoint: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapConstantsPresets {
+    ai_provider_presets: Vec<BootstrapPresetEndpoint>,
+}
+
+struct ProviderEndpointInfo {
+    id: String,
+    host_port: Option<(String, Option<u16>)>,
+}
+
+fn provider_endpoints_cache() -> &'static [ProviderEndpointInfo] {
+    static CACHE: OnceLock<Vec<ProviderEndpointInfo>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let Ok(parsed) =
+            serde_json::from_str::<BootstrapConstantsPresets>(BOOTSTRAP_CONSTANTS_JSON)
+        else {
+            return Vec::new();
+        };
+        parsed
+            .ai_provider_presets
+            .into_iter()
+            .map(|p| {
+                let host_port = Url::parse(&p.endpoint.to_ascii_lowercase())
+                    .ok()
+                    .and_then(|u| {
+                        u.host_str()
+                            .map(|h| (h.to_string(), u.port_or_known_default()))
+                    });
+                ProviderEndpointInfo {
+                    id: p.id,
+                    host_port,
+                }
+            })
+            .collect()
+    })
+}
+
 pub fn detect_provider_preset_id(
     provider: Option<&str>,
     provider_type: &str,
     base_url: &str,
 ) -> String {
     if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
-        return p.to_ascii_lowercase();
+        let low = p.to_ascii_lowercase();
+        if provider_endpoints_cache().iter().any(|item| item.id == low) {
+            return low;
+        }
     }
     let u = base_url.trim().to_ascii_lowercase();
-    if u.contains("openrouter.ai") {
-        return "openrouter".to_string();
-    }
-    if u.contains("ollama.com") {
-        return "ollama_cloud".to_string();
-    }
-    if u.contains("api.openai.com") {
-        return "openai".to_string();
-    }
-    if u.contains("api.anthropic.com") {
-        return "claude".to_string();
-    }
-    if u.contains("generativelanguage.googleapis.com") {
-        return "gemini".to_string();
-    }
-    if u.contains("api.deepseek.com") {
-        return "deepseek".to_string();
-    }
-    if u.contains("11434") {
-        return "ollama".to_string();
-    }
-    if u.contains("1234") {
-        return "lmstudio".to_string();
+    if !u.is_empty() {
+        if let Ok(bu) = Url::parse(&u) {
+            let bu_host = bu.host_str().map(str::to_string);
+            let bu_port = bu.port_or_known_default();
+            for item in provider_endpoints_cache() {
+                if item.id == "custom" || item.id == "novita-coding" {
+                    continue;
+                }
+                if let Some((ep_host, ep_port)) = &item.host_port {
+                    if bu_host.as_deref() == Some(ep_host.as_str()) && bu_port == *ep_port {
+                        if item.id == "z-ai" && u.contains("/coding/") {
+                            return "z-ai-coding".to_string();
+                        }
+                        return item.id.clone();
+                    }
+                }
+            }
+        }
+        if u.contains("11434") {
+            return "ollama".to_string();
+        }
+        if u.contains("1234") {
+            return "lmstudio".to_string();
+        }
     }
     match provider_type {
         "anthropic" => "claude".to_string(),
@@ -499,5 +656,99 @@ mod tests {
             let roundtrip = serde_json::to_value(&cfg).unwrap();
             assert!(roundtrip.is_object());
         }
+    }
+
+    #[test]
+    fn lenient_config_loading_and_38_provider_detection() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rs_cfg_lenient_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy_json = serde_json::json!({
+            "activeProfileId": "p-groq",
+            "auxProfileId": null,
+            "remoteDirectOnly": null,
+            "remoteToggleValues": {
+                "toggle_a": 1,
+                "toggle_null": null
+            },
+            "imageGen": {
+                "width": 1024.0,
+                "steps": "28",
+                "scale": "5.5",
+                "varietyPlus": "true"
+            },
+            "translator": {
+                "enabled": "false",
+                "profileId": null
+            },
+            "profiles": [
+                {
+                    "id": "p-together",
+                    "name": "Together",
+                    "provider": null,
+                    "providerType": "openai_compat",
+                    "baseUrl": "https://api.together.xyz/v1/chat/completions",
+                    "apiKey": "tgp-secret-key-9999",
+                    "model": "llama-3.3-70b"
+                },
+                {
+                    "id": "p-zai-coding",
+                    "name": "ZAI",
+                    "providerType": "openai_compat",
+                    "baseUrl": "https://api.z.ai/api/coding/paas/v4/chat/completions",
+                    "apiKey": "zai-key",
+                    "model": "glm-4.7"
+                }
+            ]
+        });
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = load_config(&dir);
+        assert_eq!(cfg.active_profile_id, "p-groq");
+        assert_eq!(cfg.aux_profile_id, "inherit");
+        assert!(cfg.remote_direct_only);
+        assert_eq!(cfg.image_gen.width, 1024);
+        assert_eq!(cfg.image_gen.steps, 28);
+        assert!((cfg.image_gen.scale - 5.5).abs() < 1e-6);
+        assert!(cfg.image_gen.variety_plus);
+        assert_eq!(
+            cfg.remote_toggle_values.get("toggle_a").map(String::as_str),
+            Some("1")
+        );
+        assert!(!cfg.remote_toggle_values.contains_key("toggle_null"));
+        assert_eq!(cfg.profiles.len(), 2);
+
+        let sanitized = sanitize_config_for_client(&cfg);
+        assert_eq!(sanitized["profiles"][0]["provider"], "together");
+        assert_eq!(sanitized["profiles"][1]["provider"], "z-ai-coding");
+        assert_eq!(
+            detect_provider_preset_id(
+                None,
+                "openai_compat",
+                "https://api.cerebras.ai/v1/chat/completions"
+            ),
+            "cerebras"
+        );
+        assert_eq!(
+            detect_provider_preset_id(
+                None,
+                "openai_compat",
+                "https://api.moonshot.ai/v1/chat/completions"
+            ),
+            "kimi"
+        );
+
+        let ts = crate::iso_utc_now();
+        assert!(ts.ends_with('Z') && ts.contains('T') && ts.len() == 24);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -456,7 +456,7 @@ fn lua_table_to_json(t: &Table, depth: usize) -> Value {
 
 pub fn json_to_lua_value(lua: &Lua, val: &Value) -> mlua::Result<LuaValue> {
     match val {
-        Value::Null => Ok(lua.null()),
+        Value::Null => Ok(LuaValue::Nil),
         Value::Bool(b) => Ok(LuaValue::Boolean(*b)),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
@@ -1253,8 +1253,11 @@ pub async fn build_lua_engine(
                     Some(other) => lua_value_to_json(&other, 0),
                     None => Value::Null,
                 };
-                let Some(arr) = parsed.as_array() else {
-                    return Ok(());
+                let empty_arr = Vec::new();
+                let arr: &[Value] = match &parsed {
+                    Value::Array(a) => a.as_slice(),
+                    Value::Object(m) if m.is_empty() => empty_arr.as_slice(),
+                    _ => return Ok(()),
                 };
                 let now = chrono::Utc::now().timestamp_millis();
                 let mapped: Vec<Value> = arr

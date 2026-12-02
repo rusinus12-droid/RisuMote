@@ -9,8 +9,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use risustand_core::config::{
-    normalize_direct_history_mode, normalize_direct_pipeline_mode, sanitize_config_for_client,
-    ModelProfile,
+    normalize_direct_history_mode, normalize_direct_pipeline_mode, ModelProfile,
 };
 use risustand_core::journal::hash_chat_msg_digest;
 use risustand_modules::TurnPrepOptions;
@@ -179,7 +178,6 @@ struct DirectModelTurnArgs<'a> {
     prompt_snap: &'a PromptSnapshot,
     history_messages: &'a [ChatHistoryMessage],
     user_text: &'a str,
-    built_messages: &'a [PromptMessage],
     final_msgs: &'a [Value],
     char_index: isize,
     chat_index: isize,
@@ -245,10 +243,11 @@ async fn execute_direct_model_turn(
             Some(args.prompt_snap),
             Some(&cfg_snapshot.remote_toggle_values),
         );
-        let built_as_prompt: Vec<PromptMessage> = args.built_messages.to_vec();
-        let expect_status_data = has_active_status_data_contract(&built_as_prompt);
+        let final_typed_pre_polish: Vec<PromptMessage> =
+            args.final_msgs.iter().map(json_to_prompt_message).collect();
+        let expect_status_data = has_active_status_data_contract(&final_typed_pre_polish);
         let draft_msgs = build_two_pass_draft_messages(&TwoPassDraftInput {
-            built_messages: args.built_messages,
+            built_messages: &final_typed_pre_polish,
             history_messages: args.history_messages,
             terminal_tail: &terminal_tail,
             user_text: args.user_text,
@@ -320,20 +319,7 @@ async fn execute_direct_model_turn(
         outgoing_json = polished.iter().map(PromptMessage::to_json).collect();
     }
 
-    let attach_body_hook = state.plugins.has_enabled_plugins().await
-        && state
-            .llm_hook_depth
-            .load(std::sync::atomic::Ordering::SeqCst)
-            == 0;
-    let intercept_body: Option<risustand_router::llm::BodyIntercepterFn> = if attach_body_hook {
-        let p = state.plugins.clone();
-        Some(Arc::new(move |body: Value, body_type: String| {
-            let p_c = p.clone();
-            Box::pin(async move { p_c.run_body_intercepters(body, &body_type).await })
-        }))
-    } else {
-        None
-    };
+    let intercept_body = build_body_intercepter(state).await;
 
     let final_res = call_non_stream_cancellable(
         state,
@@ -556,7 +542,34 @@ fn json_to_prompt_message(v: &Value) -> PromptMessage {
     }
 }
 
-async fn finalize_prompt_messages(
+async fn should_use_plugins(state: &AppState) -> bool {
+    let (pc_conn, pc_seen) = {
+        let rt = state.runtime.read().await;
+        (rt.pc_connected, rt.pc_last_seen)
+    };
+    state.plugins.has_enabled_plugins().await || state.rpc.is_connected(pc_conn, pc_seen)
+}
+
+async fn build_body_intercepter(
+    state: &AppState,
+) -> Option<risustand_router::llm::BodyIntercepterFn> {
+    let attach_body_hook = state.plugins.has_enabled_plugins().await
+        && state
+            .llm_hook_depth
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0;
+    if attach_body_hook {
+        let p = state.plugins.clone();
+        Some(Arc::new(move |body: Value, body_type: String| {
+            let p_c = p.clone();
+            Box::pin(async move { p_c.run_body_intercepters(body, &body_type).await })
+        }))
+    } else {
+        None
+    }
+}
+
+async fn prepare_prompt_messages_pre_plugin(
     state: &AppState,
     msgs: Vec<PromptMessage>,
     staged_user_chat_id: &str,
@@ -579,10 +592,40 @@ async fn finalize_prompt_messages(
     } else {
         msgs
     };
-    let out =
-        normalize_post_chat_bot_injections(&edited, &pre_edit, staged_user_chat_id, user_text);
-    let out = prune_stale_araya_pending_hooks(&out);
-    reconcile_leave_hayaku_footer_contract(&out)
+    normalize_post_chat_bot_injections(&edited, &pre_edit, staged_user_chat_id, user_text)
+}
+
+fn finalize_prompt_messages_post_plugin(raw_json: &[Value]) -> Vec<PromptMessage> {
+    let typed: Vec<PromptMessage> = raw_json.iter().map(json_to_prompt_message).collect();
+    let pruned = prune_stale_araya_pending_hooks(&typed);
+    reconcile_leave_hayaku_footer_contract(&pruned)
+}
+
+async fn build_final_direct_messages(
+    state: &AppState,
+    built_msgs: Vec<PromptMessage>,
+    staged_user_chat_id: &str,
+    user_text: &str,
+    use_modules: bool,
+    use_plugins: bool,
+    profile: &ModelProfile,
+) -> (Vec<PromptMessage>, Vec<Value>) {
+    let pre_msgs = prepare_prompt_messages_pre_plugin(
+        state,
+        built_msgs,
+        staged_user_chat_id,
+        user_text,
+        use_modules,
+    )
+    .await;
+    let mut plugin_json: Vec<Value> = pre_msgs.iter().map(PromptMessage::to_json).collect();
+    if use_plugins {
+        plugin_json = state.plugins.run_before_request(plugin_json, "model").await;
+    }
+    let post_msgs = finalize_prompt_messages_post_plugin(&plugin_json);
+    let post_json: Vec<Value> = post_msgs.iter().map(PromptMessage::to_json).collect();
+    let final_json = apply_prompt_override(&post_json, profile);
+    (post_msgs, final_json)
 }
 
 async fn run_direct_remote_chat(
@@ -594,13 +637,7 @@ async fn run_direct_remote_chat(
     mut user_text: String,
     mut snap_val: Value,
 ) {
-    let use_plugins = {
-        let (pc_conn, pc_seen) = {
-            let rt = state.runtime.read().await;
-            (rt.pc_connected, rt.pc_last_seen)
-        };
-        state.plugins.has_enabled_plugins().await || state.rpc.is_connected(pc_conn, pc_seen)
-    };
+    let use_plugins = should_use_plugins(&state).await;
     let res: Result<(), DirectTurnError> = async {
         let profile = state.active_profile().await.ok_or_else(|| {
             DirectTurnError::Msg("활성 모델 프로필이 설정되어 있지 않습니다.".into())
@@ -765,7 +802,7 @@ async fn run_direct_remote_chat(
         }
         if let Some(chat) = m_chat {
             sync_snap_vars_from_chat_obj(&mut snap_val, &chat);
-            prompt_snap = serde_json::from_value(snap_val.clone()).unwrap_or_default();
+            prompt_snap = parse_prompt_snapshot(&snap_val);
             chat_obj_opt = Some(chat);
         }
 
@@ -819,14 +856,16 @@ async fn run_direct_remote_chat(
             ooc_thread_entries: &[],
         });
 
-        let msgs = finalize_prompt_messages(&state, built_msgs, &staged_id, &user_text, true).await;
-        let mut final_json: Vec<Value> = apply_prompt_override(
-            &msgs.iter().map(PromptMessage::to_json).collect::<Vec<_>>(),
+        let (_msgs, final_json) = build_final_direct_messages(
+            &state,
+            built_msgs,
+            &staged_id,
+            &user_text,
+            true,
+            use_plugins,
             &profile,
-        );
-        if use_plugins {
-            final_json = state.plugins.run_before_request(final_json, "model").await;
-        }
+        )
+        .await;
 
         let result = execute_direct_model_turn(
             &state,
@@ -838,7 +877,6 @@ async fn run_direct_remote_chat(
                 prompt_snap: &prompt_snap,
                 history_messages: &history,
                 user_text: &user_text,
-                built_messages: &msgs,
                 final_msgs: &final_json,
                 char_index,
                 chat_index,
@@ -882,6 +920,7 @@ async fn run_direct_remote_chat(
             (rt.pc_connected, rt.pc_last_seen)
         };
         let mut committed_via_rpc = false;
+        let mut queued_commit_chat: Option<Value> = None;
         if let Some(mut c_obj) = chat_obj_opt {
             let mut msg_idx: Option<usize> = None;
             if let Some(obj) = c_obj.as_object_mut() {
@@ -927,6 +966,7 @@ async fn run_direct_remote_chat(
                         final_reply = mod_data.to_string();
                     }
                 }
+                queued_commit_chat = Some(commit_chat.clone());
                 if state.rpc.is_connected(pc_conn, pc_seen) {
                     if let Ok(rpc_res) = state
                         .rpc
@@ -940,6 +980,7 @@ async fn run_direct_remote_chat(
                         .await
                     {
                         committed_via_rpc = true;
+                        state.plugins.invalidate_read_cache().await;
                         let catalog_snap = {
                             let rt = state.runtime.read().await;
                             rt.catalog.clone()
@@ -972,9 +1013,23 @@ async fn run_direct_remote_chat(
         }
 
         if !committed_via_rpc {
+            if let Some(ref commit_chat) = queued_commit_chat {
+                let catalog_snap = state.runtime.read().await.catalog.clone();
+                let synthetic_res = json!({ "persistedToDisk": false });
+                state.chat_journal.write().await.record_commit(
+                    char_index,
+                    chat_index,
+                    &catalog_snap,
+                    Some(&snap_val),
+                    char_obj_opt.as_ref(),
+                    commit_chat,
+                    "direct_chat_queued",
+                    Some(&synthetic_res),
+                );
+            }
             let mut appended = Vec::new();
             if !user_text.is_empty() {
-                appended.push(json!({ "role": "user", "data": user_text }));
+                appended.push(json!({ "role": "user", "data": user_text, "chatId": staged_id }));
             }
             appended.push(json!({ "role": "char", "data": final_reply }));
             let mut rt = state.runtime.write().await;
@@ -1091,7 +1146,7 @@ async fn run_direct_remote_reroll(
         }
         if let Some(chat) = m_chat {
             sync_snap_vars_from_chat_obj(&mut snap_val, &chat);
-            prompt_snap = serde_json::from_value(snap_val.clone()).unwrap_or_default();
+            prompt_snap = parse_prompt_snapshot(&snap_val);
             chat_obj_opt = Some(chat);
         }
 
@@ -1165,14 +1220,9 @@ async fn run_direct_remote_reroll(
             ooc_thread_entries: &[],
         });
 
-        let msgs = finalize_prompt_messages(&state, built_msgs, "", "", true).await;
-        let mut final_json: Vec<Value> = apply_prompt_override(
-            &msgs.iter().map(PromptMessage::to_json).collect::<Vec<_>>(),
-            &profile,
-        );
-        if use_plugins {
-            final_json = state.plugins.run_before_request(final_json, "model").await;
-        }
+        let (_msgs, final_json) =
+            build_final_direct_messages(&state, built_msgs, "", "", true, use_plugins, &profile)
+                .await;
 
         let result = execute_direct_model_turn(
             &state,
@@ -1184,7 +1234,6 @@ async fn run_direct_remote_reroll(
                 prompt_snap: &prompt_snap,
                 history_messages: &prior,
                 user_text: "",
-                built_messages: &msgs,
                 final_msgs: &final_json,
                 char_index,
                 chat_index,
@@ -1228,6 +1277,7 @@ async fn run_direct_remote_reroll(
             (rt.pc_connected, rt.pc_last_seen)
         };
         let mut committed_via_rpc = false;
+        let mut queued_commit_chat: Option<Value> = None;
         if let Some(mut c_obj) = chat_obj_opt {
             let mut updated = false;
             if let Some(mut tail) = saved_reroll_tail.take() {
@@ -1284,6 +1334,7 @@ async fn run_direct_remote_reroll(
                             final_reply = mod_data.to_string();
                         }
                     }
+                    queued_commit_chat = Some(commit_chat.clone());
                     if state.rpc.is_connected(pc_conn, pc_seen) {
                         if let Ok(rpc_res) = state
                             .rpc
@@ -1297,6 +1348,7 @@ async fn run_direct_remote_reroll(
                             .await
                         {
                             committed_via_rpc = true;
+                            state.plugins.invalidate_read_cache().await;
                             let catalog_snap = {
                                 let rt = state.runtime.read().await;
                                 rt.catalog.clone()
@@ -1328,6 +1380,20 @@ async fn run_direct_remote_reroll(
         }
 
         if !committed_via_rpc {
+            if let Some(ref commit_chat) = queued_commit_chat {
+                let catalog_snap = state.runtime.read().await.catalog.clone();
+                let synthetic_res = json!({ "persistedToDisk": false });
+                state.chat_journal.write().await.record_commit(
+                    char_index,
+                    chat_index,
+                    &catalog_snap,
+                    Some(&snap_val),
+                    char_obj_opt.as_ref(),
+                    commit_chat,
+                    "direct_reroll_queued",
+                    Some(&synthetic_res),
+                );
+            }
             let mut rt = state.runtime.write().await;
             rt.queue_command(
                 "replace_message_with_swipe",
@@ -1384,240 +1450,280 @@ async fn run_direct_ooc_turn(
         source,
         snap_val,
     } = args;
-    let res: Result<Value, DirectTurnError> = async {
-        let profile = state.active_profile().await.ok_or_else(|| {
-            DirectTurnError::Msg(
+    let (use_plugins, res): (bool, Result<Value, DirectTurnError>) = {
+        let up = should_use_plugins(&state).await;
+        let out =
+            async {
+                let profile = state.active_profile().await.ok_or_else(|| {
+                    DirectTurnError::Msg(
                 "OOC 질문을 실행하려면 [모델/번역] 탭에서 활성 모델 프로필을 먼저 설정해야 합니다."
                     .into(),
             )
-        })?;
-        let clean_q = question.trim();
-        if clean_q.is_empty() {
-            return Err(DirectTurnError::Msg(
-                "OOC 질문 내용을 입력해 주세요.".into(),
-            ));
-        }
+                })?;
+                let clean_q = question.trim();
+                if clean_q.is_empty() {
+                    return Err(DirectTurnError::Msg(
+                        "OOC 질문 내용을 입력해 주세요.".into(),
+                    ));
+                }
 
-        let cfg = state.config.read().await.clone();
-        let active_preset = state
-            .presets
-            .read()
-            .await
-            .resolve_direct_preset(&cfg.direct_preset_id);
-        let use_native_ooc = active_preset
-            .as_ref()
-            .is_some_and(preset_supports_native_ooc_toggle);
-        let persona_code = if persona_mode == "2" { "2" } else { "1" };
+                let cfg = state.config.read().await.clone();
+                let active_preset = state
+                    .presets
+                    .read()
+                    .await
+                    .resolve_direct_preset(&cfg.direct_preset_id);
+                let use_native_ooc = active_preset
+                    .as_ref()
+                    .is_some_and(preset_supports_native_ooc_toggle);
+                let persona_code = if persona_mode == "2" { "2" } else { "1" };
 
-        let mut ooc_snap_val = snap_val.clone();
-        if let Some(obj) = ooc_snap_val.as_object_mut() {
-            for k in ["globalToggleValues", "localToggleValues"] {
-                let mut map = obj
-                    .get(k)
-                    .and_then(Value::as_object)
+                let mut ooc_snap_val = snap_val.clone();
+                if let Some(obj) = ooc_snap_val.as_object_mut() {
+                    for k in ["globalToggleValues", "localToggleValues"] {
+                        let mut map = obj
+                            .get(k)
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        map.insert(
+                            "toggle_ooc_mode".into(),
+                            Value::String(persona_code.to_string()),
+                        );
+                        obj.insert(k.into(), Value::Object(map));
+                    }
+                }
+                let ooc_snap = parse_prompt_snapshot(&ooc_snap_val);
+                let lore_key = get_lore_char_key_from_snap(Some(&ooc_snap));
+
+                let (char_obj_opt, chat_obj_opt, _) =
+                    try_fetch_pc_turn_objects(&state, char_index, chat_index).await;
+
+                let use_plugins = up;
+                if use_plugins {
+                    let mut ooc_chat_obj = chat_obj_opt
+                        .clone()
+                        .unwrap_or_else(|| json!({ "message": [], "scriptstate": {} }));
+                    if let Some(chat_map) = ooc_chat_obj.as_object_mut() {
+                        if !chat_map.get("scriptstate").is_some_and(Value::is_object) {
+                            chat_map.insert("scriptstate".into(), json!({}));
+                        }
+                        if let Some(ss) = chat_map
+                            .get_mut("scriptstate")
+                            .and_then(Value::as_object_mut)
+                        {
+                            ss.insert(
+                                "$toggle_ooc_mode".into(),
+                                Value::String(persona_code.to_string()),
+                            );
+                        }
+                    }
+                    state.plugins.prepare_turn(char_index, chat_index).await;
+                    state
+                        .plugins
+                        .set_turn_objects(char_obj_opt.clone(), Some(ooc_chat_obj))
+                        .await;
+                }
+
+                let source_history = filter_ooc_turns_from_history(
+                    &select_source_history_for_turn(chat_obj_opt.as_ref(), Some(&ooc_snap), None),
+                );
+                let history = select_cache_friendly_history(
+                    &source_history,
+                    &normalize_direct_history_mode(&cfg.direct_history_mode),
+                    30,
+                    10,
+                    100,
+                );
+
+                let room_meta = {
+                    let rt = state.runtime.read().await;
+                    state.ooc_store.read().await.resolve_room_meta(
+                        char_index,
+                        chat_index,
+                        &rt.catalog,
+                        Some(&snap_val),
+                        char_obj_opt.as_ref(),
+                        chat_obj_opt.as_ref(),
+                    )
+                };
+                let ooc_thread_entries: Vec<OocThreadEntry> = state
+                    .ooc_store
+                    .read()
+                    .await
+                    .get_room_entries(&room_meta.key)
+                    .into_iter()
+                    .map(|e| e.to_prompt_entry())
+                    .collect();
+
+                let mut eff_remote_toggles = cfg.remote_toggle_values.clone();
+                eff_remote_toggles.insert("toggle_ooc_mode".into(), persona_code.to_string());
+                let output_lang = eff_remote_toggles
+                    .get("toggle_output_lang")
+                    .cloned()
+                    .unwrap_or_else(|| "0".to_string());
+                let manual_toggles = manual_toggles_from_config(&cfg.preset_toggles);
+                let disabled_lore = cfg
+                    .disabled_lore_entries
+                    .get(&lore_key)
                     .cloned()
                     .unwrap_or_default();
-                map.insert(
-                    "toggle_ooc_mode".into(),
-                    Value::String(persona_code.to_string()),
-                );
-                obj.insert(k.into(), Value::Object(map));
-            }
-        }
-        let ooc_snap = parse_prompt_snapshot(&ooc_snap_val);
-        let lore_key = get_lore_char_key_from_snap(Some(&ooc_snap));
+                let enabled_mod = cfg
+                    .enabled_module_lore_entries
+                    .get(&lore_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let pinned_lore = cfg
+                    .pinned_lore_entries
+                    .get(&lore_key)
+                    .cloned()
+                    .unwrap_or_default();
 
-        let (char_obj_opt, chat_obj_opt, _) =
-            try_fetch_pc_turn_objects(&state, char_index, chat_index).await;
-
-        let source_history = filter_ooc_turns_from_history(&select_source_history_for_turn(
-            chat_obj_opt.as_ref(),
-            Some(&ooc_snap),
-            None,
-        ));
-        let history = select_cache_friendly_history(
-            &source_history,
-            &normalize_direct_history_mode(&cfg.direct_history_mode),
-            30,
-            10,
-            100,
-        );
-
-        let room_meta = {
-            let rt = state.runtime.read().await;
-            state.ooc_store.read().await.resolve_room_meta(
-                char_index,
-                chat_index,
-                &rt.catalog,
-                Some(&snap_val),
-                char_obj_opt.as_ref(),
-                chat_obj_opt.as_ref(),
-            )
-        };
-        let ooc_thread_entries: Vec<OocThreadEntry> = state
-            .ooc_store
-            .read()
-            .await
-            .get_room_entries(&room_meta.key)
-            .into_iter()
-            .map(|e| e.to_prompt_entry())
-            .collect();
-
-        let mut eff_remote_toggles = cfg.remote_toggle_values.clone();
-        eff_remote_toggles.insert("toggle_ooc_mode".into(), persona_code.to_string());
-        let output_lang = eff_remote_toggles
-            .get("toggle_output_lang")
-            .cloned()
-            .unwrap_or_else(|| "0".to_string());
-        let manual_toggles = manual_toggles_from_config(&cfg.preset_toggles);
-        let disabled_lore = cfg
-            .disabled_lore_entries
-            .get(&lore_key)
-            .cloned()
-            .unwrap_or_default();
-        let enabled_mod = cfg
-            .enabled_module_lore_entries
-            .get(&lore_key)
-            .cloned()
-            .unwrap_or_default();
-        let pinned_lore = cfg
-            .pinned_lore_entries
-            .get(&lore_key)
-            .cloned()
-            .unwrap_or_default();
-
-        let built_msgs = if use_native_ooc {
-            build_direct_prompt_messages(&DirectPromptInput {
-                preset: active_preset.as_ref(),
-                snap: Some(&ooc_snap),
-                history_messages: &history,
-                user_text: clean_q,
-                staged_user_chat_id: "",
-                remote_toggle_values: Some(&eff_remote_toggles),
-                config_direct_preset_id: &cfg.direct_preset_id,
-                config_preset_toggles: &manual_toggles,
-                disabled_lore_uids: &disabled_lore,
-                enabled_module_lore_uids: &enabled_mod,
-                pinned_lore_uids: &pinned_lore,
-                model_name: &profile.model,
-                selected_ooc_entries: &[],
-                ooc_thread_entries: &ooc_thread_entries,
-            })
-        } else {
-            build_standalone_ooc_prompt_messages(&StandaloneOocInput {
-                snap: Some(&ooc_snap),
-                history_messages: &history,
-                user_text: clean_q,
-                persona_mode: persona_code,
-                output_lang: &output_lang,
-                config_direct_preset_id: &cfg.direct_preset_id,
-                config_preset_toggles: &manual_toggles,
-                disabled_lore_uids: &disabled_lore,
-                enabled_module_lore_uids: &enabled_mod,
-                pinned_lore_uids: &pinned_lore,
-                ooc_thread_entries: &ooc_thread_entries,
-            })
-        };
-
-        let msgs = finalize_prompt_messages(&state, built_msgs, "", clean_q, false).await;
-        let final_json: Vec<Value> = apply_prompt_override(
-            &msgs.iter().map(PromptMessage::to_json).collect::<Vec<_>>(),
-            &profile,
-        );
-        let lore_entries = state.current_lore_entries().await;
-        let char_name = if !ooc_snap.char_name.is_empty() {
-            ooc_snap.char_name.clone()
-        } else {
-            ooc_snap
-                .char_context
-                .as_ref()
-                .map(|c| c.name.clone())
-                .unwrap_or_default()
-        };
-        let result = call_non_stream_cancellable(
-            &state,
-            &mut cancel_rx,
-            &profile,
-            &final_json,
-            &LlmCallOptions {
-                source: "direct_ooc".into(),
-                stream_progress: true,
-                remote_prompt: false,
-                preset_id: if use_native_ooc {
-                    active_preset
-                        .as_ref()
-                        .map(|p| p.id.clone())
-                        .unwrap_or_else(|| cfg.direct_preset_id.clone())
+                let built_msgs = if use_native_ooc {
+                    build_direct_prompt_messages(&DirectPromptInput {
+                        preset: active_preset.as_ref(),
+                        snap: Some(&ooc_snap),
+                        history_messages: &history,
+                        user_text: clean_q,
+                        staged_user_chat_id: "",
+                        remote_toggle_values: Some(&eff_remote_toggles),
+                        config_direct_preset_id: &cfg.direct_preset_id,
+                        config_preset_toggles: &manual_toggles,
+                        disabled_lore_uids: &disabled_lore,
+                        enabled_module_lore_uids: &enabled_mod,
+                        pinned_lore_uids: &pinned_lore,
+                        model_name: &profile.model,
+                        selected_ooc_entries: &[],
+                        ooc_thread_entries: &ooc_thread_entries,
+                    })
                 } else {
-                    "standalone:ooc".into()
-                },
-                preset_name: if use_native_ooc {
-                    active_preset
+                    build_standalone_ooc_prompt_messages(&StandaloneOocInput {
+                        snap: Some(&ooc_snap),
+                        history_messages: &history,
+                        user_text: clean_q,
+                        persona_mode: persona_code,
+                        output_lang: &output_lang,
+                        config_direct_preset_id: &cfg.direct_preset_id,
+                        config_preset_toggles: &manual_toggles,
+                        disabled_lore_uids: &disabled_lore,
+                        enabled_module_lore_uids: &enabled_mod,
+                        pinned_lore_uids: &pinned_lore,
+                        ooc_thread_entries: &ooc_thread_entries,
+                    })
+                };
+
+                let (_msgs, final_json) = build_final_direct_messages(
+                    &state,
+                    built_msgs,
+                    "",
+                    clean_q,
+                    false,
+                    use_plugins,
+                    &profile,
+                )
+                .await;
+                let intercept_body = build_body_intercepter(&state).await;
+                let lore_entries = state.current_lore_entries().await;
+                let char_name = if !ooc_snap.char_name.is_empty() {
+                    ooc_snap.char_name.clone()
+                } else {
+                    ooc_snap
+                        .char_context
                         .as_ref()
-                        .map(|p| p.name.clone())
+                        .map(|c| c.name.clone())
                         .unwrap_or_default()
-                } else {
-                    "RisuStand Standalone OOC".into()
-                },
-                narrative_scope_key: format!("{char_index}:{chat_index}:ooc"),
-                char_name,
-                preset_temperature: active_preset.as_ref().and_then(|p| p.temperature),
-                preset_max_tokens: active_preset
-                    .as_ref()
-                    .and_then(|p| p.max_response)
-                    .map(|n| n as f64),
-                local_port: state.port,
-                ..Default::default()
-            },
-            &lore_entries,
-        )
-        .await?;
+                };
+                let result = call_non_stream_cancellable(
+                    &state,
+                    &mut cancel_rx,
+                    &profile,
+                    &final_json,
+                    &LlmCallOptions {
+                        source: "direct_ooc".into(),
+                        stream_progress: true,
+                        remote_prompt: false,
+                        preset_id: if use_native_ooc {
+                            active_preset
+                                .as_ref()
+                                .map(|p| p.id.clone())
+                                .unwrap_or_else(|| cfg.direct_preset_id.clone())
+                        } else {
+                            "standalone:ooc".into()
+                        },
+                        preset_name: if use_native_ooc {
+                            active_preset
+                                .as_ref()
+                                .map(|p| p.name.clone())
+                                .unwrap_or_default()
+                        } else {
+                            "RisuStand Standalone OOC".into()
+                        },
+                        narrative_scope_key: format!("{char_index}:{chat_index}:ooc"),
+                        char_name,
+                        preset_temperature: active_preset.as_ref().and_then(|p| p.temperature),
+                        preset_max_tokens: active_preset
+                            .as_ref()
+                            .and_then(|p| p.max_response)
+                            .map(|n| n as f64),
+                        local_port: state.port,
+                        intercept_body,
+                        ..Default::default()
+                    },
+                    &lore_entries,
+                )
+                .await?;
 
-        let answer_text = extract_ooc_inner_text(&result.text);
-        if answer_text.is_empty() {
-            return Err(DirectTurnError::Msg(
-                "OOC 응답 본문이 비어 있습니다.".into(),
-            ));
-        }
+                let answer_text = extract_ooc_inner_text(&result.text);
+                if answer_text.is_empty() {
+                    return Err(DirectTurnError::Msg(
+                        "OOC 응답 본문이 비어 있습니다.".into(),
+                    ));
+                }
 
-        let (entry, entries, active_count) = {
-            let mut store = state.ooc_store.write().await;
-            let auto_title = build_ooc_auto_title(clean_q, &answer_text);
-            let entry = store.add_entry(
-                &room_meta,
-                NewOocEntry {
-                    title: &auto_title,
-                    question: clean_q,
-                    answer: &answer_text,
-                    persona_mode: persona_code,
-                    include_in_context: false,
-                    source: &source,
-                },
-            );
-            let entries = store.get_room_entries(&room_meta.key);
-            let active_count = entries.iter().filter(|e| e.include_in_context).count();
-            (entry, entries, active_count)
-        };
-        {
-            let mut rt = state.runtime.write().await;
-            rt.last_ooc_event = Some(json!({
-                "id": new_uuid_v4(),
-                "roomKey": room_meta.key,
-                "entryId": entry.id,
-                "source": source,
-                "at": now_ms(),
-            }));
-        }
+                let (entry, entries, active_count) = {
+                    let mut store = state.ooc_store.write().await;
+                    let auto_title = build_ooc_auto_title(clean_q, &answer_text);
+                    let entry = store.add_entry(
+                        &room_meta,
+                        NewOocEntry {
+                            title: &auto_title,
+                            question: clean_q,
+                            answer: &answer_text,
+                            persona_mode: persona_code,
+                            include_in_context: false,
+                            source: &source,
+                        },
+                    );
+                    let entries = store.get_room_entries(&room_meta.key);
+                    let active_count = entries.iter().filter(|e| e.include_in_context).count();
+                    (entry, entries, active_count)
+                };
+                {
+                    let mut rt = state.runtime.write().await;
+                    rt.last_ooc_event = Some(json!({
+                        "id": new_uuid_v4(),
+                        "roomKey": room_meta.key,
+                        "entryId": entry.id,
+                        "source": source,
+                        "at": now_ms(),
+                    }));
+                }
 
-        Ok(json!({
-            "ok": true,
-            "roomKey": room_meta.key,
-            "entry": entry,
-            "entries": entries,
-            "activeCount": active_count,
-        }))
+                Ok(json!({
+                    "ok": true,
+                    "roomKey": room_meta.key,
+                    "entry": entry,
+                    "entries": entries,
+                    "activeCount": active_count,
+                }))
+            }
+            .await;
+        (up, out)
+    };
+
+    if use_plugins {
+        state.plugins.end_turn(false).await;
     }
-    .await;
 
     finish_direct_run(
         &state,
@@ -1865,7 +1971,7 @@ pub async fn post_presets_direct(
         let mut cfg = state.config.write().await;
         cfg.direct_preset_id = next_id;
         presets.sync_direct_preset_toggles(&mut cfg);
-        sanitize_config_for_client(&cfg)
+        state.sanitize_full_config_with_presets(&cfg, &presets)
     };
     drop(presets);
     state.persist_config().await;
@@ -1904,7 +2010,7 @@ pub async fn post_presets_custom(
         let mut cfg = state.config.write().await;
         cfg.direct_preset_id = full_id;
         presets.sync_direct_preset_toggles(&mut cfg);
-        sanitize_config_for_client(&cfg)
+        state.sanitize_full_config_with_presets(&cfg, &presets)
     };
     state.persist_config().await;
     json_response(
@@ -1953,7 +2059,7 @@ pub async fn delete_presets_custom(
             };
         }
         presets.sync_direct_preset_toggles(&mut cfg);
-        sanitize_config_for_client(&cfg)
+        state.sanitize_full_config_with_presets(&cfg, &presets)
     };
     state.persist_config().await;
     json_response(

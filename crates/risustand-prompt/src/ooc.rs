@@ -20,19 +20,37 @@ pub struct ChatHistoryMessage {
         deserialize_with = "crate::types::lenient_serde::opt_isize"
     )]
     pub index: Option<isize>,
-    #[serde(deserialize_with = "crate::types::lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "crate::types::lenient_serde::string_or_default")]
     pub role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::types::lenient_serde::opt_string"
+    )]
     pub raw: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::types::lenient_serde::opt_string"
+    )]
     pub text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::types::lenient_serde::opt_string"
+    )]
     pub content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::types::lenient_serde::opt_string"
+    )]
     pub data: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::types::lenient_serde::opt_string"
+    )]
     pub chat_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::types::lenient_serde::opt_string"
+    )]
     pub memo: Option<String>,
     #[serde(deserialize_with = "crate::types::lenient_serde::bool_default_false")]
     pub disabled: bool,

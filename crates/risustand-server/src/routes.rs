@@ -27,8 +27,6 @@ use risustand_core::security::{
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
 
 use crate::direct_routes::{
     delete_presets_custom, get_chat_journal_status, get_lorebook, get_ooc_entries,
@@ -545,12 +543,19 @@ async fn get_state(
         );
         (cp, ooc_sum)
     };
+    let update_available = state
+        .update_state
+        .read()
+        .await
+        .info
+        .as_ref()
+        .is_some_and(|i| i.available);
     let mut payload = json!({
         "pcConnected": connected,
         "bridgeVersion": bridge_version,
         "relayVersion": state.relay_version,
         "pluginVersion": plugin_version,
-        "updateAvailable": false,
+        "updateAvailable": update_available,
         "generating": generating,
         "directGenerating": direct_generating,
         "liveGeneration": state.live_generation_snapshot(),
@@ -1050,18 +1055,40 @@ async fn get_activity_stream(
 
     let initial = state.activity_snapshot();
     let rx = state.activity.subscribe();
+    let shutdown_rx = state.subscribe_shutdown();
 
-    let initial_stream = tokio_stream::once(Ok::<Event, Infallible>(
-        Event::default().data(serde_json::to_string(&initial).unwrap_or_default()),
-    ));
-    let live_stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(val) => serde_json::to_string(&val)
-            .ok()
-            .map(|s| Ok::<Event, Infallible>(Event::default().data(s))),
-        Err(_) => None,
-    });
     let combined: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
-        Box::pin(initial_stream.chain(live_stream));
+        Box::pin(futures_util::stream::unfold(
+            (Some(initial), rx, shutdown_rx),
+            |(mut initial_opt, mut rx, mut shutdown_rx)| async move {
+                if let Some(init) = initial_opt.take() {
+                    if *shutdown_rx.borrow() {
+                        return None;
+                    }
+                    let ev =
+                        Event::default().data(serde_json::to_string(&init).unwrap_or_default());
+                    return Some((Ok(ev), (None, rx, shutdown_rx)));
+                }
+                loop {
+                    if *shutdown_rx.borrow() {
+                        return None;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => return None,
+                        msg = rx.recv() => match msg {
+                            Ok(val) => {
+                                if let Ok(s) = serde_json::to_string(&val) {
+                                    return Some((Ok(Event::default().data(s)), (None, rx, shutdown_rx)));
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            },
+        ));
 
     let sse = Sse::new(combined).keep_alive(
         KeepAlive::new()
@@ -1084,8 +1111,17 @@ async fn get_router_config(
     if let Err(resp) = require_auth(&state, &headers, peer) {
         return resp;
     }
-    let cfg = state.config.read().await;
-    json_response(StatusCode::OK, state.sanitize_full_config(&cfg), &headers)
+    let (changed, sanitized) = {
+        let presets = state.presets.read().await;
+        let mut cfg = state.config.write().await;
+        let changed = presets.sync_direct_preset_toggles(&mut cfg);
+        let sanitized = state.sanitize_full_config_with_presets(&cfg, &presets);
+        (changed, sanitized)
+    };
+    if changed {
+        state.persist_config().await;
+    }
+    json_response(StatusCode::OK, sanitized, &headers)
 }
 
 fn json_val_to_i64(v: Option<&Value>) -> Option<i64> {

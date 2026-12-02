@@ -158,7 +158,13 @@ impl PresetStore {
             .unwrap_or("")
             .to_string();
 
-        let mut preset: PresetData = serde_json::from_value(parsed).unwrap_or_default();
+        let mut preset: PresetData = match serde_json::from_value(parsed) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("[Presets] bundled Leave PresetData 역직렬화 실패: {e}");
+                PresetData::default()
+            }
+        };
         preset.id = LEAVE_PRESET_ID.to_string();
         preset.name = name;
         preset.toggle_syntax = toggle_syntax.clone();
@@ -241,7 +247,13 @@ impl PresetStore {
                 .custom_presets
                 .iter()
                 .find(|p| p.get("id").and_then(Value::as_str) == Some(cid))?;
-            return serde_json::from_value(raw.clone()).ok();
+            return match serde_json::from_value(raw.clone()) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!("[Presets] custom PresetData({cid}) 역직렬화 실패: {e}");
+                    None
+                }
+            };
         }
         None
     }
@@ -667,15 +679,25 @@ fn sanitize_uploaded_preset_entry(parsed: &Value, filename: &str) -> Result<Valu
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OocStoredEntry {
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub id: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub title: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub question: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub answer: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub persona_mode: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::bool_or_default")]
     pub include_in_context: bool,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub source: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::vec_string_or_default")]
     pub legacy_msg_ids: Vec<String>,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub created_at: u64,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub updated_at: u64,
 }
 
@@ -715,12 +737,19 @@ impl OocStoredEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OocRoomRecord {
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub key: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub cha_id: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub chat_id: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub char_name: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub chat_name: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::vec_skip_invalid")]
     pub entries: Vec<OocStoredEntry>,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub updated_at: u64,
 }
 
@@ -738,7 +767,9 @@ pub struct OocRoomMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct OocStoreDisk {
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u32_or_default")]
     version: u32,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::btree_map_skip_invalid")]
     rooms: BTreeMap<String, OocRoomRecord>,
 }
 
@@ -761,10 +792,19 @@ pub struct OocStore {
 impl OocStore {
     pub fn load(root_dir: &Path, persist_disabled: bool) -> Self {
         let path = root_dir.join(OOC_STORE_FILE);
-        let disk = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<OocStoreDisk>(&s).ok())
-            .unwrap_or_default();
+        let disk = match fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str::<Value>(&s) {
+                Ok(val) => serde_json::from_value::<OocStoreDisk>(val).unwrap_or_else(|e| {
+                    tracing::warn!("[OocStore] {} 로드 실패: {e}", path.display());
+                    OocStoreDisk::default()
+                }),
+                Err(e) => {
+                    tracing::warn!("[OocStore] {} JSON 파싱 실패: {e}", path.display());
+                    OocStoreDisk::default()
+                }
+            },
+            Err(_) => OocStoreDisk::default(),
+        };
         Self {
             path,
             persist_disabled,
@@ -1186,30 +1226,50 @@ impl OocStore {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct JournalEntry {
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub key: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub cha_id: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::isize_or_default")]
     pub char_index: isize,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub char_name: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::isize_or_default")]
     pub chat_index: isize,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub chat_id: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub chat_name: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::usize_or_default")]
     pub message_count: usize,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::usize_or_default")]
     pub turn_count: usize,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub last_msg_chat_id: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::vec_value_or_default")]
     pub tail: Vec<Value>,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::bool_or_default")]
     pub pc_persisted: bool,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub pc_persisted_at: u64,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub updated_at: u64,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub source: String,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::value_or_object")]
     pub chat_obj: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct ChatJournalDisk {
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u32_or_default")]
     version: u32,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::btree_map_skip_invalid")]
     entries: BTreeMap<String, JournalEntry>,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::btree_map_value_or_default")]
     dismissed_rollbacks: BTreeMap<String, Value>,
+    #[serde(deserialize_with = "risustand_core::lenient_serde::btree_map_value_or_default")]
     dismissed_araya: BTreeMap<String, Value>,
 }
 
@@ -1489,10 +1549,19 @@ impl ChatJournalStore {
     pub fn load(root_dir: &Path, persist_disabled: bool) -> Self {
         let path = root_dir.join(CHAT_JOURNAL_FILE);
         let plugin_storage_path = root_dir.join(PLUGIN_STORAGE_FILE);
-        let disk = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<ChatJournalDisk>(&s).ok())
-            .unwrap_or_default();
+        let disk = match fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str::<Value>(&s) {
+                Ok(val) => serde_json::from_value::<ChatJournalDisk>(val).unwrap_or_else(|e| {
+                    tracing::warn!("[ChatJournal] {} 로드 실패: {e}", path.display());
+                    ChatJournalDisk::default()
+                }),
+                Err(e) => {
+                    tracing::warn!("[ChatJournal] {} JSON 파싱 실패: {e}", path.display());
+                    ChatJournalDisk::default()
+                }
+            },
+            Err(_) => ChatJournalDisk::default(),
+        };
         Self {
             path,
             plugin_storage_path,

@@ -360,26 +360,6 @@ async fn run_serve(args: ServeArgs) -> i32 {
         println!("[RisuStand Updater] v{RELAY_VERSION} 업데이트가 확정되었습니다.");
     }
 
-    // Non-blocking startup update notice
-    let check_ver = RELAY_VERSION.to_string();
-    tokio::spawn(async move {
-        if let Ok(info) = check_latest(&CheckOptions {
-            current_version: check_ver,
-            platform: current_platform().to_string(),
-            api_base: None,
-        })
-        .await
-        {
-            if info.available {
-                if let Some(latest) = info.latest_version {
-                    println!(
-                        "[RisuStand Updater] 새 버전 v{latest} 이(가) 있습니다. 모바일 '모듈/설정' 탭 또는 03-update-risustand 로 업데이트하세요."
-                    );
-                }
-            }
-        }
-    });
-
     let state = AppState::new(ServerOptions {
         root_dir: root_dir.clone(),
         port,
@@ -388,6 +368,31 @@ async fn run_serve(args: ServeArgs) -> i32 {
         config_override: None,
     });
     let restart_rx = state.install_restart_channel();
+
+    // Non-blocking startup update check + console notice
+    let state_for_update = state.clone();
+    tokio::spawn(async move {
+        if let Ok(info) = check_latest(&CheckOptions {
+            current_version: state_for_update.relay_version.clone(),
+            platform: current_platform().to_string(),
+            api_base: None,
+        })
+        .await
+        {
+            if info.available {
+                if let Some(ref latest) = info.latest_version {
+                    println!(
+                        "[RisuStand Updater] 새 버전 v{latest} 이(가) 있습니다. 모바일 '모듈/설정' 탭 또는 03-update-risustand 로 업데이트하세요."
+                    );
+                }
+            }
+            let mut u = state_for_update.update_state.write().await;
+            u.info = Some(info);
+            u.checked_at = Some(risustand_core::iso_utc_now());
+        }
+    });
+
+    let state_for_shutdown = state.clone();
     let app = build_router(state);
 
     println!("======================================================");
@@ -411,6 +416,7 @@ async fn run_serve(args: ServeArgs) -> i32 {
                 }
             }
         }
+        state_for_shutdown.trigger_shutdown();
     };
 
     let serve_res = axum::serve(

@@ -88,11 +88,7 @@ fn now_unix_secs() -> u64 {
 }
 
 fn iso_stamp_now() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    format!("ts-{millis}")
+    risustand_core::iso_utc_now()
 }
 
 fn rand_hex6() -> String {

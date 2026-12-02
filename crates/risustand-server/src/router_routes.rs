@@ -464,8 +464,26 @@ pub(crate) async fn post_router_config(
                 normalize_tts_config(&serde_json::to_value(&cfg.tts).unwrap_or(Value::Null));
             let prev_key = cfg.tts.api_key.clone();
             if let Some(mut m_obj) = prev_val.as_object().cloned() {
+                let prev_chars = m_obj.get("characters").cloned();
+                let prev_bot_chars = m_obj.get("botCharacters").cloned();
+                let prev_voice_profiles = m_obj.get("voiceProfiles").cloned();
                 for (k, v) in tts_obj {
                     m_obj.insert(k.clone(), v.clone());
+                }
+                if !tts_obj.get("characters").is_some_and(Value::is_array) {
+                    if let Some(pc) = prev_chars {
+                        m_obj.insert("characters".to_string(), pc);
+                    }
+                }
+                if !tts_obj.get("botCharacters").is_some_and(Value::is_object) {
+                    if let Some(pbc) = prev_bot_chars {
+                        m_obj.insert("botCharacters".to_string(), pbc);
+                    }
+                }
+                if !tts_obj.get("voiceProfiles").is_some_and(Value::is_object) {
+                    if let Some(pvp) = prev_voice_profiles {
+                        m_obj.insert("voiceProfiles".to_string(), pvp);
+                    }
                 }
                 let req_k = tts_obj.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
                 m_obj.insert(
@@ -569,9 +587,14 @@ pub(crate) async fn post_router_config(
                     );
                     m_obj.remove("profileModelOverride");
                 }
-                if let Ok(next_tr) = serde_json::from_value(merged) {
-                    cfg.translator = next_tr;
-                    clear_tr_cache = true;
+                match serde_json::from_value(merged) {
+                    Ok(next_tr) => {
+                        cfg.translator = next_tr;
+                        clear_tr_cache = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!("[Router] translator 설정 역직렬화 실패: {e}");
+                    }
                 }
             }
         }
@@ -587,9 +610,14 @@ pub(crate) async fn post_router_config(
     if clear_tts_cache {
         state.tts_provider.clear_cache();
     }
+    let sanitized = {
+        let presets = state.presets.read().await;
+        let mut cfg = state.config.write().await;
+        presets.sync_direct_preset_toggles(&mut cfg);
+        state.sanitize_full_config_with_presets(&cfg, &presets)
+    };
     state.persist_config().await;
-    let cfg = state.config.read().await;
-    json_response(StatusCode::OK, state.sanitize_full_config(&cfg), &headers)
+    json_response(StatusCode::OK, sanitized, &headers)
 }
 
 pub(crate) async fn get_router_providers(

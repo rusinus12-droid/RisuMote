@@ -15,6 +15,44 @@ fn temp_path_for(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+#[cfg(windows)]
+fn windows_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::iter::once;
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    fn to_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(once(0)).collect()
+    }
+
+    let src_w = to_wide(src.as_os_str());
+    let dst_w = to_wide(dst.as_os_str());
+    // SAFETY: `src_w` and `dst_w` are null-terminated UTF-16 buffers valid for the call duration.
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Write `content` to a sibling temp file (with `0o600` mode on Unix) and rename into `path`.
 pub fn write_atomic_private(path: &Path, content: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -42,10 +80,8 @@ pub fn write_atomic_private(path: &Path, content: &[u8]) -> io::Result<()> {
             Err(err) => {
                 #[cfg(windows)]
                 {
-                    // On Windows, overwriting an existing target via rename can fail in some environments.
-                    if path.exists() {
-                        let _ = fs::remove_file(path);
-                        return fs::rename(&tmp, path);
+                    if let Ok(()) = windows_replace_file(&tmp, path) {
+                        return Ok(());
                     }
                 }
                 Err(err)

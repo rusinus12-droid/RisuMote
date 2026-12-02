@@ -693,3 +693,48 @@ async fn tts_full_lifecycle_analyze_scripts_cast_synthesize_and_models() {
     h.abort();
     mock_h.abort();
 }
+
+#[tokio::test]
+async fn tts_analyze_aux_inherit_falls_back_to_active_profile() {
+    let dir = temp_test_dir("rs_p5_aux_inherit");
+    let _cleanup = DirCleanup(dir.clone());
+    let token = "tok-p5-aux";
+    let (mock_base, ext, mock_h) = spawn_mock_externals().await;
+
+    let mut cfg = RelayConfig {
+        active_profile_id: "p1".into(),
+        aux_profile_id: "inherit".into(),
+        profiles: vec![ModelProfile {
+            id: "p1".into(),
+            name: "Active Mock".into(),
+            provider_type: "openai_compat".into(),
+            base_url: format!("{mock_base}/v1/chat/completions"),
+            api_key: "sk-llm".into(),
+            model: "gpt-mock".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    cfg.tts.llm_source = "aux".into();
+
+    let (base, _state, h) = spawn_relay(&dir, token, cfg).await;
+    let client = Client::new();
+
+    let res = client
+        .post(format!("{base}/api/tts/analyze"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "text": "\"안녕!\"",
+            "mode": "hybrid"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert!(!ext.llm_reqs.lock().unwrap().is_empty());
+
+    h.abort();
+    mock_h.abort();
+}

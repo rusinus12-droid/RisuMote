@@ -1329,7 +1329,7 @@ impl ModuleAdapter {
             if transformed == source {
                 continue;
             }
-            let final_html = if raw_opt.is_some() {
+            let final_html = if raw_opt.is_some_and(|s| !s.is_empty()) {
                 run_regex_scripts("editdisplay", transformed, &display_scripts, |t| {
                     let mut ctx = self.active_ctx.lock().expect("active_ctx lock");
                     run_cbs_on_ctx(&mut ctx, t, Some(msg_index as isize), Some(last_msg_id))
@@ -1742,6 +1742,55 @@ end
         assert_eq!(
             form.chat_obj.unwrap()["scriptstate"]["$submitted"],
             "stats=100"
+        );
+    }
+
+    #[tokio::test]
+    async fn lua_json_null_is_nil_plain_llm_and_empty_set_full_chat_works() {
+        let host = Arc::new(MockHost::new());
+        let adapter = ModuleAdapter::new(host.clone());
+        let code = r#"
+function runCheck(id)
+    local decoded = json.decode('{"present":true,"absent":null}')
+    local absentTruthy = decoded.absent and "yes" or "no"
+    setChatVar(id, "absent_truthy", absentTruthy)
+
+    local r = LLM(id, "plain prompt string"):await()
+    setChatVar(id, "plain_res", tostring(r.result or ""))
+
+    setFullChat(id, {})
+    return true
+end
+"#;
+        let mod_chk = make_module(code, true);
+        let res = adapter
+            .run_manual_trigger(ManualTriggerOptions {
+                char_index: 0,
+                chat_index: 0,
+                char_obj: Some(json!({ "name": "C" })),
+                chat_obj: Some(json!({
+                    "scriptstate": {},
+                    "message": [
+                        { "role": "user", "data": "old user" },
+                        { "role": "char", "data": "old char" }
+                    ]
+                })),
+                modules_override: Some(vec![mod_chk]),
+                trigger_name: "runCheck".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(res.handled);
+        let final_chat = res.chat_obj.unwrap();
+        assert_eq!(final_chat["scriptstate"]["$absent_truthy"], "no");
+        assert_eq!(final_chat["scriptstate"]["$plain_res"], "lua-llm-ok");
+        assert_eq!(final_chat["message"], json!([]));
+
+        let llm_calls = host.llm_calls.lock().unwrap();
+        assert_eq!(llm_calls.len(), 1);
+        assert_eq!(
+            llm_calls[0].messages,
+            vec![json!({ "role": "user", "content": "plain prompt string" })]
         );
     }
 }

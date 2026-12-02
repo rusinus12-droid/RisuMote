@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use reqwest::header::{HeaderMap as ReqwestHeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+use risustand_core::lenient_serde::{json_to_i64, json_to_u64, value_to_lenient_bool};
 use serde_json::{json, Map, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -145,6 +146,7 @@ pub struct PluginAdapter {
     registry: RwLock<PluginRegistry>,
     tracker: Arc<StdMutex<AdapterRuntimeTracker>>,
     metas: StdRwLock<HashMap<String, Arc<StdRwLock<ActivePluginMeta>>>>,
+    init_waiters: StdMutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     sync_pc_lock: AsyncMutex<()>,
     flush_dirty_lock: AsyncMutex<()>,
     display_seq: AtomicUsize,
@@ -336,6 +338,7 @@ impl PluginAdapter {
             }),
             tracker: Arc::new(StdMutex::new(AdapterRuntimeTracker::default())),
             metas: StdRwLock::new(HashMap::new()),
+            init_waiters: StdMutex::new(HashMap::new()),
             sync_pc_lock: AsyncMutex::new(()),
             flush_dirty_lock: AsyncMutex::new(()),
             display_seq: AtomicUsize::new(0),
@@ -471,15 +474,26 @@ impl PluginAdapter {
 
     fn on_vm_host_event(&self, plugin_name: &str, kind: &str, payload: Value) {
         match kind {
+            "initSettled" => {
+                if let Ok(mut w) = self.init_waiters.lock() {
+                    if let Some(tx) = w.remove(plugin_name) {
+                        let _ = tx.send(());
+                    }
+                }
+            }
             "initError" => {
                 let msg = payload
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("Async init error")
                     .to_string();
-                let reg_ptr = &self.registry;
-                if let Ok(mut reg) = reg_ptr.try_write() {
+                if let Ok(mut reg) = self.registry.try_write() {
                     reg.last_errors.insert(plugin_name.to_string(), msg);
+                } else if let Some(this) = self.self_weak.read().ok().and_then(|w| w.upgrade()) {
+                    let pn = plugin_name.to_string();
+                    self.tokio_handle.spawn(async move {
+                        this.registry.write().await.last_errors.insert(pn, msg);
+                    });
                 }
             }
             "console" => {
@@ -874,6 +888,11 @@ impl PluginAdapter {
         let dispatcher: Arc<dyn VmHostDispatcher> =
             Arc::new(AdapterVmDispatcher { adapter: weak_self });
 
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel();
+        if let Ok(mut w) = self.init_waiters.lock() {
+            w.insert(name.to_string(), init_tx);
+        }
+
         let spawned = PluginVmHandle::spawn(
             entry.name.clone(),
             entry.display_name.clone(),
@@ -885,8 +904,12 @@ impl PluginAdapter {
 
         match spawned {
             Ok(vm) => {
-                // Give async initialization microtasks/timers a short settle window
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                // Race async init completion up to 800ms, then give tick-0 microtasks/timers a brief flush.
+                let _ = tokio::time::timeout(Duration::from_millis(800), init_rx).await;
+                if let Ok(mut w) = self.init_waiters.lock() {
+                    w.remove(name);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 let mut reg = self.registry.write().await;
                 reg.active_order.retain(|x| x != name);
                 reg.active_order.push(name.to_string());
@@ -901,6 +924,9 @@ impl PluginAdapter {
                 true
             }
             Err(err_msg) => {
+                if let Ok(mut w) = self.init_waiters.lock() {
+                    w.remove(name);
+                }
                 if let Ok(mut m) = self.metas.write() {
                     m.remove(name);
                 }
@@ -2814,8 +2840,7 @@ impl PluginAdapter {
             .unwrap_or("Character")
             .to_string();
 
-        // Note: `eval_cbs` in PluginHost executes CBS synchronously on `chatVars`; for `runVar`,
-        // simple variable mutations via CBS host helper can be tracked via returned JSON or passed context.
+        let before_vars = chat_vars.clone();
         let ctx = json!({
             "charName": char_name,
             "personaName": persona_name,
@@ -2823,7 +2848,55 @@ impl PluginAdapter {
             "chatIndex": chat_index,
             "lastMessageId": fallback_idx,
         });
-        self.host.eval_cbs(src, ctx)
+        let (rendered, after_vars) = self.host.eval_cbs_with_vars(src, ctx);
+        let run_var = opts
+            .get("runVar")
+            .and_then(value_to_lenient_bool)
+            .unwrap_or(false);
+        if run_var && !after_vars.is_empty() && after_vars != before_vars {
+            if let Some(mut chat_obj) = chat_obj_opt {
+                let mut mutated = false;
+                if let Some(chat_map) = chat_obj.as_object_mut() {
+                    if !chat_map.get("scriptstate").is_some_and(Value::is_object) {
+                        chat_map.insert("scriptstate".into(), Value::Object(Map::new()));
+                    }
+                    if let Some(ss) = chat_map
+                        .get_mut("scriptstate")
+                        .and_then(Value::as_object_mut)
+                    {
+                        for (k, v) in &after_vars {
+                            let clean_k = k.strip_prefix('$').unwrap_or(k);
+                            if before_vars.get(clean_k) != Some(v) {
+                                ss.insert(
+                                    format!("${clean_k}"),
+                                    Value::String(value_to_plain_str(v)),
+                                );
+                                mutated = true;
+                            }
+                        }
+                        for old_k in before_vars.keys() {
+                            if !after_vars.contains_key(old_k) {
+                                ss.remove(&format!("${old_k}"));
+                                mutated = true;
+                            }
+                        }
+                    }
+                }
+                if mutated {
+                    {
+                        let mut reg = self.registry.write().await;
+                        if reg.turn_cache.active
+                            && reg.turn_cache.char_index == ci
+                            && reg.turn_cache.chat_index == chi
+                        {
+                            reg.turn_cache.chat_obj = Some(chat_obj.clone());
+                        }
+                    }
+                    let _ = self.db_set_chat_to_index(ci, chi, chat_obj).await;
+                }
+            }
+        }
+        rendered
     }
 
     // ---- Assets ----
@@ -3180,10 +3253,13 @@ impl PluginAdapter {
                 let cfg_map = self.host.get_backend_plugins_config().await;
                 let reg = self.registry.read().await;
                 let Some(entry) = Self::get_plugin_entry_from_reg(&reg, plugin_name) else {
-                    return Ok(Value::Null);
+                    return Ok(json!({ "__rsUndefined": true }));
                 };
                 let merged = Self::merge_plugin_args(&entry, &cfg_map);
-                Ok(merged.get(&arg0_str).cloned().unwrap_or(Value::Null))
+                Ok(merged
+                    .get(&arg0_str)
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "__rsUndefined": true })))
             }
             "setArgument" => {
                 if !arg0_str.is_empty() {
@@ -3288,14 +3364,14 @@ impl PluginAdapter {
                 Ok(Value::Bool(self.db_set_character_to_index(ci, c).await))
             }
             "dbGetCharacter" => {
-                let ci = a.first().and_then(Value::as_i64).unwrap_or(-1) as isize;
+                let ci = json_to_i64(a.first()).unwrap_or(-1) as isize;
                 Ok(self
                     .db_get_character_from_index(ci)
                     .await
                     .unwrap_or(Value::Null))
             }
             "dbSetCharacter" => {
-                let ci = a.first().and_then(Value::as_i64).unwrap_or(-1) as isize;
+                let ci = json_to_i64(a.first()).unwrap_or(-1) as isize;
                 let c = a.get(1).cloned().unwrap_or(Value::Null);
                 Ok(Value::Bool(self.db_set_character_to_index(ci, c).await))
             }
@@ -3312,16 +3388,16 @@ impl PluginAdapter {
                 Ok(Value::Bool(self.db_set_chat_to_index(ci, chi, chat).await))
             }
             "dbGetChat" => {
-                let ci = a.first().and_then(Value::as_i64).unwrap_or(-1) as isize;
-                let chi = a.get(1).and_then(Value::as_i64).unwrap_or(-1) as isize;
+                let ci = json_to_i64(a.first()).unwrap_or(-1) as isize;
+                let chi = json_to_i64(a.get(1)).unwrap_or(-1) as isize;
                 Ok(self
                     .db_get_chat_from_index(ci, chi)
                     .await
                     .unwrap_or(Value::Null))
             }
             "dbSetChat" => {
-                let ci = a.first().and_then(Value::as_i64).unwrap_or(-1) as isize;
-                let chi = a.get(1).and_then(Value::as_i64).unwrap_or(-1) as isize;
+                let ci = json_to_i64(a.first()).unwrap_or(-1) as isize;
+                let chi = json_to_i64(a.get(1)).unwrap_or(-1) as isize;
                 let chat = a.get(2).cloned().unwrap_or(Value::Null);
                 Ok(Value::Bool(self.db_set_chat_to_index(ci, chi, chat).await))
             }
@@ -4933,9 +5009,11 @@ impl PluginAdapter {
                     }
                 }
                 Some(Err(err)) => {
-                    if let Ok(mut reg) = self.registry.try_write() {
-                        reg.last_errors.insert(p_name.clone(), err.clone());
-                    }
+                    self.registry
+                        .write()
+                        .await
+                        .last_errors
+                        .insert(p_name.clone(), err.clone());
                     plugin_errors.push(format!("{p_name}: {err}"));
                 }
                 None => {
@@ -6284,7 +6362,11 @@ impl PluginAdapter {
                         if op == "keys" {
                             return Ok(Value::Array(keys.into_iter().map(Value::String).collect()));
                         } else if op == "key" {
-                            let idx = args.first().and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let Some(idx) =
+                                json_to_i64(args.first()).and_then(|n| usize::try_from(n).ok())
+                            else {
+                                return Ok(Value::Null);
+                            };
                             return Ok(keys
                                 .get(idx)
                                 .cloned()
@@ -6320,14 +6402,14 @@ impl PluginAdapter {
                 ))
             }
             "db.getCharacter" => {
-                let ci = args.first().and_then(Value::as_i64).unwrap_or(-1) as isize;
+                let ci = json_to_i64(args.first()).unwrap_or(-1) as isize;
                 Ok(self
                     .db_get_character_from_index(ci)
                     .await
                     .unwrap_or(Value::Null))
             }
             "db.setCharacter" => {
-                let ci = args.first().and_then(Value::as_i64).unwrap_or(-1) as isize;
+                let ci = json_to_i64(args.first()).unwrap_or(-1) as isize;
                 Ok(Value::Bool(
                     self.db_set_character_to_index(ci, args.get(1).cloned().unwrap_or(Value::Null))
                         .await,
@@ -6352,16 +6434,16 @@ impl PluginAdapter {
                 ))
             }
             "db.getChat" => {
-                let ci = args.first().and_then(Value::as_i64).unwrap_or(-1) as isize;
-                let chi = args.get(1).and_then(Value::as_i64).unwrap_or(-1) as isize;
+                let ci = json_to_i64(args.first()).unwrap_or(-1) as isize;
+                let chi = json_to_i64(args.get(1)).unwrap_or(-1) as isize;
                 Ok(self
                     .db_get_chat_from_index(ci, chi)
                     .await
                     .unwrap_or(Value::Null))
             }
             "db.setChat" => {
-                let ci = args.first().and_then(Value::as_i64).unwrap_or(-1) as isize;
-                let chi = args.get(1).and_then(Value::as_i64).unwrap_or(-1) as isize;
+                let ci = json_to_i64(args.first()).unwrap_or(-1) as isize;
+                let chi = json_to_i64(args.get(1)).unwrap_or(-1) as isize;
                 Ok(Value::Bool(
                     self.db_set_chat_to_index(ci, chi, args.get(2).cloned().unwrap_or(Value::Null))
                         .await,
@@ -6455,8 +6537,8 @@ impl PluginAdapter {
                 .await,
             )),
             "ipc.poll" => {
-                let after_seq = args.first().and_then(Value::as_u64).unwrap_or(0);
-                let init_cursor = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                let after_seq = json_to_u64(args.first()).unwrap_or(0);
+                let init_cursor = args.get(1).and_then(value_to_lenient_bool).unwrap_or(false);
                 let st = self.storage.lock().unwrap();
                 Ok(st.poll_gui_ipc(plugin_name, after_seq, init_cursor))
             }

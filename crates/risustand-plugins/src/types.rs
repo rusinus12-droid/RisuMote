@@ -5,52 +5,69 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
+use risustand_core::lenient_serde;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PluginArgDef {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub key: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "lenient_serde::string_or_default")]
     pub arg_type: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub description: String,
+    #[serde(default)]
     pub default_value: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_string"
+    )]
     pub placeholder: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PluginHeader {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub name: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub display_name: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub api_version: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub version: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub link: String,
-    #[serde(rename = "allowedIPC")]
+    #[serde(
+        rename = "allowedIPC",
+        deserialize_with = "lenient_serde::vec_string_or_default"
+    )]
     pub allowed_ipc: Vec<String>,
+    #[serde(deserialize_with = "lenient_serde::vec_skip_invalid")]
     pub args: Vec<PluginArgDef>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct CustomPluginEntry {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub display_name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub version: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub filename: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub script: String,
-    #[serde(default)]
     pub header: Option<PluginHeader>,
-    #[serde(default)]
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub default_enabled: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "lenient_serde::u64_or_default")]
     pub updated_at: u64,
 }
 
@@ -89,22 +106,34 @@ pub struct ResolvedPluginEntry {
     pub updated_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PluginUiItem {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub id: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub kind: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub icon: String,
-    #[serde(default = "default_icon_type")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub icon_type: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub location: String,
 }
 
-fn default_icon_type() -> String {
-    "none".to_string()
+impl Default for PluginUiItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: String::new(),
+            name: String::new(),
+            icon: String::new(),
+            icon_type: "none".to_string(),
+            location: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -350,6 +379,10 @@ pub trait PluginHost: Send + Sync {
     fn run_llm(&self, req: Value, plugin_name: &str) -> BoxFuture<'_, Value>;
 
     fn eval_cbs(&self, src: &str, ctx: Value) -> String;
+
+    fn eval_cbs_with_vars(&self, src: &str, ctx: Value) -> (String, Map<String, Value>) {
+        (self.eval_cbs(src, ctx), Map::new())
+    }
 
     fn begin_activity(&self, payload: Value) -> BoxFuture<'_, Option<String>>;
 

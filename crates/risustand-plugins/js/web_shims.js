@@ -867,24 +867,67 @@
   }
   globalThis.CryptoKey = CryptoKey;
 
+  function b64UrlEncode(u8) {
+    return __native_b64_encode(toU8(u8)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function b64UrlDecode(str) {
+    let b64 = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4 !== 0) b64 += '=';
+    return __native_b64_decode(b64);
+  }
+
+  function buildDerivedKeyParams(derivedKeyType) {
+    const dAlg = typeof derivedKeyType === 'string' ? { name: derivedKeyType } : { ...(derivedKeyType || {}) };
+    const name = String(dAlg.name || '').toUpperCase();
+    if (name === 'AES-GCM') {
+      const bits = Number(dAlg.length) || 256;
+      return { algObj: { ...dAlg, length: bits }, byteLen: Math.floor(bits / 8) };
+    }
+    if (name === 'HMAC') {
+      const h = resolveHashName(dAlg.hash || 'SHA-256');
+      const defBits = h === 'SHA512' || h === 'SHA-512' ? 512 : 256;
+      const bits = Number(dAlg.length) || defBits;
+      return { algObj: dAlg, byteLen: Math.floor(bits / 8) };
+    }
+    throw new Error(`Unsupported derived key algorithm: ${dAlg.name}`);
+  }
+
   const subtle = {
     async digest(alg, data) {
       const out = __native_crypto_digest(resolveHashName(alg), toU8(data));
       return u8ToArrayBuffer(out);
     },
     async importKey(fmt, keyData, alg, extractable, usages) {
-      if (String(fmt).toLowerCase() !== 'raw') {
-        throw new Error(`Unsupported CryptoKey format: ${fmt}`);
-      }
-      const raw = toU8(keyData);
+      const f = String(fmt || '').toLowerCase();
       const algObj = typeof alg === 'string' ? { name: alg } : { ...(alg || {}) };
-      return new CryptoKey('secret', algObj, extractable, usages, raw);
+      if (f === 'raw') {
+        const raw = toU8(keyData);
+        return new CryptoKey('secret', algObj, extractable, usages, raw);
+      }
+      if (f === 'jwk') {
+        if (!keyData || typeof keyData !== 'object' || String(keyData.kty || '') !== 'oct' || typeof keyData.k !== 'string') {
+          throw new Error('Unsupported JWK key: only symmetric oct JWK is supported');
+        }
+        const raw = b64UrlDecode(keyData.k);
+        return new CryptoKey('secret', algObj, extractable, usages, raw);
+      }
+      throw new Error(`Unsupported CryptoKey format: ${fmt}`);
     },
     async exportKey(fmt, key) {
-      if (String(fmt).toLowerCase() !== 'raw' || !(key instanceof CryptoKey) || !key.extractable) {
+      const f = String(fmt || '').toLowerCase();
+      if (!(key instanceof CryptoKey) || !key.extractable) {
         throw new Error('Cannot export CryptoKey');
       }
-      return u8ToArrayBuffer(key._raw);
+      if (f === 'raw') {
+        return u8ToArrayBuffer(key._raw);
+      }
+      if (f === 'jwk') {
+        const jwk = { kty: 'oct', k: b64UrlEncode(key._raw), ext: Boolean(key.extractable) };
+        if (Array.isArray(key.usages)) jwk.key_ops = key.usages.slice();
+        return jwk;
+      }
+      throw new Error('Cannot export CryptoKey');
     },
     async sign(alg, key, data) {
       const algName = (typeof alg === 'string' ? alg : (alg && alg.name)) || (key && key.algorithm && key.algorithm.name) || 'HMAC';
@@ -922,6 +965,40 @@
         return u8ToArrayBuffer(pt);
       }
       throw new Error(`Unsupported decrypt algorithm: ${a.name}`);
+    },
+    async deriveBits(alg, baseKey, length) {
+      const a = typeof alg === 'string' ? { name: alg } : (alg || {});
+      const name = String(a.name || '').toUpperCase();
+      const bitLen = Number(length) || 0;
+      const byteLen = Math.floor(bitLen / 8);
+      const hashName = resolveHashName(a.hash || 'SHA-256');
+      if (name === 'PBKDF2') {
+        const iters = Math.max(1, Number(a.iterations) || 1);
+        const out = __native_crypto_pbkdf2(hashName, baseKey._raw, toU8(a.salt), iters, byteLen);
+        return u8ToArrayBuffer(out);
+      }
+      if (name === 'HKDF') {
+        const out = __native_crypto_hkdf(hashName, baseKey._raw, toU8(a.salt), toU8(a.info), byteLen);
+        return u8ToArrayBuffer(out);
+      }
+      throw new Error(`Unsupported deriveBits algorithm: ${a.name}`);
+    },
+    async deriveKey(alg, baseKey, derivedKeyType, extractable, usages) {
+      const { algObj, byteLen } = buildDerivedKeyParams(derivedKeyType);
+      const bits = await subtle.deriveBits(alg, baseKey, byteLen * 8);
+      return subtle.importKey('raw', bits, algObj, extractable, usages);
+    },
+    async wrapKey(fmt, key, wrappingKey, wrapAlg) {
+      const f = String(fmt || '').toLowerCase();
+      const exported = await subtle.exportKey(f, key);
+      const bytes = f === 'jwk' ? __native_utf8_encode(JSON.stringify(exported)) : toU8(exported);
+      return subtle.encrypt(wrapAlg, wrappingKey, bytes);
+    },
+    async unwrapKey(fmt, wrappedKey, unwrappingKey, unwrapAlg, unwrappedKeyAlg, extractable, usages) {
+      const f = String(fmt || '').toLowerCase();
+      const pt = await subtle.decrypt(unwrapAlg, unwrappingKey, wrappedKey);
+      const keyData = f === 'jwk' ? JSON.parse(__native_utf8_decode(toU8(pt), 'utf-8')) : pt;
+      return subtle.importKey(f, keyData, unwrappedKeyAlg, extractable, usages);
     },
     async generateKey(alg, extractable, usages) {
       const a = typeof alg === 'string' ? { name: alg } : (alg || {});

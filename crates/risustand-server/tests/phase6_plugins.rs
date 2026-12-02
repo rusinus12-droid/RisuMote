@@ -1282,3 +1282,188 @@ async fn security_auth_url_blacklist_ipc_and_timeout_guard() {
     state.plugins.dispose().await;
     h_srv.abort();
 }
+
+#[tokio::test]
+async fn plugin_runvar_surface_styles_and_ooc_plugin_hooks() {
+    let dir = temp_test_dir("rs_p6_parity");
+    let _cleanup = DirCleanup(dir.clone());
+    let token = "tok-p6-parity";
+
+    let captured_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = captured_reqs.clone();
+    let mock_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(v): Json<Value>| {
+            let cap = cap_clone.clone();
+            async move {
+                cap.lock().unwrap().push(v);
+                Json(json!({
+                    "choices": [{ "message": { "content": "OOC reply from mock LLM" } }]
+                }))
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+    let h_mock = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let cfg = RelayConfig {
+        active_profile_id: "p-ooc".into(),
+        profiles: vec![ModelProfile {
+            id: "p-ooc".into(),
+            name: "OOC Mock".into(),
+            provider_type: "openai_compat".into(),
+            base_url: format!("{mock_base}/v1/chat/completions"),
+            api_key: "sk-test".into(),
+            model: "gpt-mock".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let (base, state, h_srv) = spawn_relay(&dir, token, cfg).await;
+    let cli = Client::new();
+
+    let db = Arc::new(MockPcState {
+        char_obj: Mutex::new(json!({ "chaId": "c0", "name": "Aria" })),
+        chat_obj: Mutex::new(json!({
+            "id": "ch0",
+            "scriptstate": {},
+            "message": [{ "role": "char", "data": "Initial raw greeting", "chatId": "m0" }]
+        })),
+        pc_plugins: Mutex::new(Vec::new()),
+        kv_store: Mutex::new(Default::default()),
+        reload_calls: AtomicUsize::new(0),
+    });
+
+    poll_pc(&cli, &base, token).await;
+    let h_rpc = spawn_pc_rpc_worker(base.clone(), token, db.clone());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let script = r#"
+//@name parity-tester
+//@api 3.0
+//@version 1.0.0
+(async () => {
+  const doc = await risuai.getRootDocument();
+  const st = await doc.createElement('style');
+  await st.setInnerHTML('.am-test-surface { color: red; }');
+  const head = await doc.querySelector('head');
+  if (head) await head.appendChild(st);
+
+  const screen = await doc.querySelector('.chat-width');
+  const obs = await risuai.createMutationObserver(() => {});
+  if (screen) await obs.observe(screen, { childList: true, subtree: true });
+
+  await risuai.addRisuReplacer('beforeRequest', async (msgs, mode) => {
+    return [
+      ...msgs,
+      {
+        role: 'system',
+        content: `<ARAYA_MEMORY>\nMode=${mode}\n[AXIS SUMMARY]\n[E]\n- [T6] Active scene\n[P]\n- [T1] waiting for reply\n</ARAYA_MEMORY>`,
+      },
+    ];
+  });
+  await risuai.registerBodyIntercepter(async (body) => {
+    body.xPluginIntercepted = true;
+    return body;
+  });
+})();
+"#;
+    let up_res: Value = cli
+        .post(format!("{base}/api/plugins/upload"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "filename": "parity.js", "script": script, "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up_res["ok"], true);
+
+    // 1) Re-poll to trigger rebuild_displayed_snapshot -> pluginSurfaceStyles + chatUuid populated
+    poll_pc(&cli, &base, token).await;
+    let st_after: Value = cli
+        .get(format!("{base}/api/state"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_after["snapshot"]["chatUuid"], json!("ch0"));
+    let styles = st_after["snapshot"]["pluginSurfaceStyles"]
+        .as_array()
+        .expect("expected pluginSurfaceStyles array");
+    assert!(
+        styles
+            .iter()
+            .any(|s| s.as_str().is_some_and(|x| x.contains("am-test-surface"))),
+        "expected injected surface stylesheet in pluginSurfaceStyles: {styles:?}"
+    );
+
+    // 2) GUI RPC parseRisuChat(..., { runVar: true }) persists CBS variable writes + records journal commit
+    let parse_res: Value = cli
+        .post(format!("{base}/api/plugins/gui-rpc"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "pluginName": "parity-tester",
+            "method": "parseRisuChat",
+            "args": ["{{setvar::rv_test::77}}ok", { "runVar": true }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(parse_res["value"], json!("ok"));
+    assert_eq!(db.chat_obj.lock().unwrap()["scriptstate"]["$rv_test"], "77");
+    let j_txt =
+        std::fs::read_to_string(dir.join(".risustand-chat-journal.json")).unwrap_or_default();
+    assert!(
+        j_txt.contains("plugin_db_mutated"),
+        "expected plugin_db_mutated in journal: {j_txt}"
+    );
+
+    // 3) OOC turn invokes beforeRequest & bodyIntercepter & post-plugin ARAYA pending hook pruning
+    let ooc_res: Value = cli
+        .post(format!("{base}/api/ooc/ask"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "charIndex": 0,
+            "chatIndex": 0,
+            "question": "Check OOC plugin injection"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ooc_res["ok"], json!(true));
+    {
+        let reqs = captured_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["xPluginIntercepted"], json!(true));
+        let req_str = reqs[0]["messages"].to_string();
+        assert!(
+            req_str.contains("Mode=model") && req_str.contains("<ARAYA_MEMORY>"),
+            "expected beforeRequest injection in OOC payload: {req_str}"
+        );
+        assert!(
+            !req_str.contains("waiting for reply"),
+            "expected post-plugin guard to prune stale [P] hook after beforeRequest: {req_str}"
+        );
+    }
+
+    h_rpc.abort();
+    state.plugins.dispose().await;
+    h_srv.abort();
+    h_mock.abort();
+}

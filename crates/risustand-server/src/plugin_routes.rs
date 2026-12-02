@@ -238,6 +238,73 @@ pub(crate) fn build_cbs_ctx_from_snapshot(
     cbs
 }
 
+fn build_cbs_ctx_from_eval_args(ctx: &Value) -> CbsContext {
+    let mut cbs = CbsContext::default();
+    if let Some(obj) = ctx.as_object() {
+        if let Some(s) = obj.get("charName").and_then(Value::as_str) {
+            cbs.char_name = s.to_string();
+        }
+        if let Some(s) = obj.get("personaName").and_then(Value::as_str) {
+            cbs.persona_name = s.to_string();
+        }
+        if let Some(s) = obj.get("personaPrompt").and_then(Value::as_str) {
+            cbs.persona_prompt = s.to_string();
+        }
+        if let Some(s) = obj.get("desc").and_then(Value::as_str) {
+            cbs.desc = s.to_string();
+        }
+        if let Some(s) = obj.get("note").and_then(Value::as_str) {
+            cbs.note = s.to_string();
+        }
+        if let Some(s) = obj.get("globalNote").and_then(Value::as_str) {
+            cbs.global_note = s.to_string();
+        }
+        if let Some(s) = obj.get("firstMessage").and_then(Value::as_str) {
+            cbs.first_message = s.to_string();
+        }
+        if let Some(s) = obj.get("msgRole").and_then(Value::as_str) {
+            cbs.msg_role = s.to_string();
+        }
+        if let Some(idx) = risustand_core::lenient_serde::json_to_i64(obj.get("chatIndex")) {
+            cbs.chat_index = Some(idx as isize);
+        }
+        if let Some(last_id) = risustand_core::lenient_serde::json_to_i64(obj.get("lastMessageId"))
+        {
+            cbs.last_message_id = Some(last_id as isize);
+        }
+        if let Some(arr) = obj.get("chatList").and_then(Value::as_array) {
+            cbs.chat_list = arr
+                .iter()
+                .filter_map(|item| {
+                    let o = item.as_object()?;
+                    let role = o
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("char")
+                        .to_string();
+                    let content = o
+                        .get("content")
+                        .or_else(|| o.get("data"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let memo = o.get("memo").and_then(Value::as_str).map(str::to_string);
+                    Some(CbsChatItem {
+                        role,
+                        content,
+                        memo,
+                    })
+                })
+                .collect();
+        }
+        cbs.chat_vars = json_map_to_string_map(obj.get("chatVars"));
+        cbs.global_vars = json_map_to_string_map(obj.get("globalVars"));
+        cbs.temp_vars = json_map_to_string_map(obj.get("tempVars"));
+        cbs.slots = json_map_to_string_map(obj.get("slots"));
+    }
+    cbs
+}
+
 impl PluginHost for ServerPluginHost {
     fn is_rpc_connected(&self) -> BoxFuture<'_, bool> {
         let Some(state) = self.state.upgrade() else {
@@ -339,41 +406,19 @@ impl PluginHost for ServerPluginHost {
     }
 
     fn eval_cbs(&self, src: &str, ctx: Value) -> String {
-        let mut cbs = CbsContext::default();
-        if let Some(obj) = ctx.as_object() {
-            if let Some(s) = obj.get("charName").and_then(Value::as_str) {
-                cbs.char_name = s.to_string();
-            }
-            if let Some(s) = obj.get("personaName").and_then(Value::as_str) {
-                cbs.persona_name = s.to_string();
-            }
-            if let Some(s) = obj.get("personaPrompt").and_then(Value::as_str) {
-                cbs.persona_prompt = s.to_string();
-            }
-            if let Some(s) = obj.get("desc").and_then(Value::as_str) {
-                cbs.desc = s.to_string();
-            }
-            if let Some(s) = obj.get("note").and_then(Value::as_str) {
-                cbs.note = s.to_string();
-            }
-            if let Some(s) = obj.get("globalNote").and_then(Value::as_str) {
-                cbs.global_note = s.to_string();
-            }
-            if let Some(s) = obj.get("firstMessage").and_then(Value::as_str) {
-                cbs.first_message = s.to_string();
-            }
-            if let Some(s) = obj.get("msgRole").and_then(Value::as_str) {
-                cbs.msg_role = s.to_string();
-            }
-            if let Some(idx) = obj.get("chatIndex").and_then(Value::as_i64) {
-                cbs.chat_index = Some(idx as isize);
-            }
-            cbs.chat_vars = json_map_to_string_map(obj.get("chatVars"));
-            cbs.global_vars = json_map_to_string_map(obj.get("globalVars"));
-            cbs.temp_vars = json_map_to_string_map(obj.get("tempVars"));
-            cbs.slots = json_map_to_string_map(obj.get("slots"));
-        }
+        let mut cbs = build_cbs_ctx_from_eval_args(&ctx);
         eval_preset_cbs(src, &mut cbs)
+    }
+
+    fn eval_cbs_with_vars(&self, src: &str, ctx: Value) -> (String, Map<String, Value>) {
+        let mut cbs = build_cbs_ctx_from_eval_args(&ctx);
+        let rendered = eval_preset_cbs(src, &mut cbs);
+        let out_vars: Map<String, Value> = cbs
+            .chat_vars
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        (rendered, out_vars)
     }
 
     fn begin_activity(&self, payload: Value) -> BoxFuture<'_, Option<String>> {
@@ -448,28 +493,132 @@ impl PluginHost for ServerPluginHost {
         };
         Box::pin(async move {
             state.plugins.invalidate_read_cache().await;
-            if let Some(ref c_obj) = chat_obj {
+
+            // Resolve journal target first without holding runtime write lock across chat_journal lock.
+            if char_index >= 0 {
+                let journal_target: Option<(isize, Value)> = if let Some(ref c_obj) = chat_obj {
+                    Some((chat_index.unwrap_or(0), c_obj.clone()))
+                } else if let Some(ref ch_obj) = char_obj {
+                    let cur_idx = risustand_core::lenient_serde::json_to_i64(ch_obj.get("chatPage"))
+                        .unwrap_or(0) as isize;
+                    ch_obj
+                        .get("chats")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| usize::try_from(cur_idx).ok().and_then(|u| arr.get(u)))
+                        .map(|c| (cur_idx, c.clone()))
+                } else {
+                    None
+                };
+
+                if let Some((j_chat_idx, j_chat_obj)) = journal_target {
+                    let (cat_snap, snap_snap) = {
+                        let rt = state.runtime.read().await;
+                        (
+                            rt.catalog.clone(),
+                            rt.base_snapshot
+                                .clone()
+                                .unwrap_or_else(|| rt.snapshot.clone()),
+                        )
+                    };
+                    state.chat_journal.write().await.record_commit(
+                        char_index,
+                        j_chat_idx,
+                        &cat_snap,
+                        Some(&snap_snap),
+                        char_obj.as_ref(),
+                        &j_chat_obj,
+                        "plugin_db_mutated",
+                        None,
+                    );
+                }
+            }
+
+            {
                 let mut rt = state.runtime.write().await;
-                if let Some(s_ci) = rt.snapshot.get("charIndex").and_then(Value::as_i64) {
-                    let s_chi = rt.snapshot.get("chatIndex").and_then(Value::as_i64);
-                    if s_ci == char_index as i64
-                        && (chat_index.is_none() || s_chi == chat_index.map(|v| v as i64))
+                if let Some(ref c_obj) = chat_obj {
+                    if let Some(s_ci) =
+                        risustand_core::lenient_serde::json_to_i64(rt.snapshot.get("charIndex"))
                     {
-                        crate::module_routes::sync_snap_vars_from_chat_obj(&mut rt.snapshot, c_obj);
+                        let s_chi = risustand_core::lenient_serde::json_to_i64(
+                            rt.snapshot.get("chatIndex"),
+                        );
+                        if s_ci == char_index as i64
+                            && (chat_index.is_none() || s_chi == chat_index.map(|v| v as i64))
+                        {
+                            crate::module_routes::sync_snap_vars_from_chat_obj(
+                                &mut rt.snapshot,
+                                c_obj,
+                            );
+                        }
                     }
                 }
                 if let Some(ref mut base) = rt.base_snapshot {
-                    if let Some(b_ci) = base.get("charIndex").and_then(Value::as_i64) {
-                        let b_chi = base.get("chatIndex").and_then(Value::as_i64);
-                        if b_ci == char_index as i64
-                            && (chat_index.is_none() || b_chi == chat_index.map(|v| v as i64))
-                        {
-                            crate::module_routes::sync_snap_vars_from_chat_obj(base, c_obj);
+                    let b_ci = risustand_core::lenient_serde::json_to_i64(base.get("charIndex"));
+                    let b_chi = risustand_core::lenient_serde::json_to_i64(base.get("chatIndex"));
+                    if b_ci == Some(char_index as i64) {
+                        let cur_chat_idx = b_chi.unwrap_or(0);
+                        let target_chat_owned: Option<Value> = if let Some(ref c_obj) = chat_obj {
+                            if chat_index.is_none() || chat_index == Some(cur_chat_idx as isize) {
+                                Some(c_obj.clone())
+                            } else {
+                                None
+                            }
+                        } else if let Some(ref ch_obj) = char_obj {
+                            ch_obj
+                                .get("chats")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| {
+                                    usize::try_from(cur_chat_idx).ok().and_then(|u| arr.get(u))
+                                })
+                                .cloned()
+                        } else {
+                            None
+                        };
+
+                        if let Some(ref target_chat) = target_chat_owned {
+                            crate::module_routes::sync_snap_vars_from_chat_obj(base, target_chat);
+                            if let (Some(src_msgs), Some(dst_msgs)) = (
+                                target_chat.get("message").and_then(Value::as_array),
+                                base.get_mut("messages").and_then(Value::as_array_mut),
+                            ) {
+                                for m_val in dst_msgs.iter_mut() {
+                                    let Some(m_obj) = m_val.as_object_mut() else {
+                                        continue;
+                                    };
+                                    if m_obj.get("isFirstMessage").and_then(Value::as_bool)
+                                        == Some(true)
+                                    {
+                                        continue;
+                                    }
+                                    let Some(idx) = risustand_core::lenient_serde::json_to_i64(
+                                        m_obj.get("index"),
+                                    )
+                                    .and_then(|n| usize::try_from(n).ok()) else {
+                                        continue;
+                                    };
+                                    let Some(src) = src_msgs.get(idx) else {
+                                        continue;
+                                    };
+                                    let next_raw = src
+                                        .get("data")
+                                        .or_else(|| src.get("content"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let cur_raw =
+                                        m_obj.get("raw").and_then(Value::as_str).unwrap_or("");
+                                    if next_raw != cur_raw {
+                                        m_obj.insert("raw".into(), Value::String(next_raw.clone()));
+                                        m_obj
+                                            .insert("html".into(), Value::String(next_raw.clone()));
+                                        m_obj.insert("text".into(), Value::String(next_raw));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            let _ = char_obj;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     refresh_display_snapshot(&state).await;
@@ -1308,12 +1457,26 @@ pub(crate) async fn resolve_plugin_html_assets_with_images(
     .await;
 
     if next_html.to_ascii_lowercase().contains("::") {
+        let imgs_shared = Arc::new(std::sync::Mutex::new(std::mem::take(&mut collected_imgs)));
+        let push_local_imgs = |target: &Arc<std::sync::Mutex<Vec<String>>>, items: Vec<String>| {
+            if !items.is_empty() {
+                let mut g = target.lock().unwrap();
+                for u in items {
+                    if !u.is_empty() && !g.contains(&u) {
+                        g.push(u);
+                    }
+                }
+            }
+        };
         for tag in ["{{inlay::", "{{inlayed::"] {
             if next_html.to_ascii_lowercase().contains(tag) {
                 next_html = replace_all_async(&next_html, tag, "}}", |inner| {
                     let st = state.clone();
+                    let dst = imgs_shared.clone();
                     Box::pin(async move {
-                        let url = resolve_plugin_inlay_url(&st, &inner, None).await;
+                        let mut local = Vec::new();
+                        let url = resolve_plugin_inlay_url(&st, &inner, Some(&mut local)).await;
+                        push_local_imgs(&dst, local);
                         if url.is_empty() {
                             String::new()
                         } else {
@@ -1334,16 +1497,20 @@ pub(crate) async fn resolve_plugin_html_assets_with_images(
                     let cp_c = cp.clone();
                     let lp_c = lp.clone();
                     let bs_c = bs.clone();
+                    let dst = imgs_shared.clone();
                     Box::pin(async move {
-                        resolve_plugin_asset_token_url(
+                        let mut local = Vec::new();
+                        let url = resolve_plugin_asset_token_url(
                             &st,
                             &inner,
                             &cp_c,
                             lp_c.as_ref(),
                             bs_c.as_ref(),
-                            None,
+                            Some(&mut local),
                         )
-                        .await
+                        .await;
+                        push_local_imgs(&dst, local);
+                        url
                     })
                 })
                 .await;
@@ -1359,16 +1526,19 @@ pub(crate) async fn resolve_plugin_html_assets_with_images(
                     let cp_c = cp.clone();
                     let lp_c = lp.clone();
                     let bs_c = bs.clone();
+                    let dst = imgs_shared.clone();
                     Box::pin(async move {
+                        let mut local = Vec::new();
                         let url = resolve_plugin_asset_token_url(
                             &st,
                             &inner,
                             &cp_c,
                             lp_c.as_ref(),
                             bs_c.as_ref(),
-                            None,
+                            Some(&mut local),
                         )
                         .await;
+                        push_local_imgs(&dst, local);
                         if url.is_empty() {
                             String::new()
                         } else {
@@ -1379,6 +1549,7 @@ pub(crate) async fn resolve_plugin_html_assets_with_images(
                 .await;
             }
         }
+        collected_imgs = imgs_shared.lock().unwrap().clone();
     }
 
     if let Some(dst) = out_images {
@@ -1826,7 +1997,7 @@ pub async fn post_plugins_live_gui_event(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        node_id: body.get("nodeId").and_then(Value::as_u64).unwrap_or(0),
+        node_id: risustand_core::lenient_serde::json_to_u64(body.get("nodeId")).unwrap_or(0),
         event_type: body
             .get("eventType")
             .and_then(Value::as_str)
@@ -2039,7 +2210,7 @@ pub async fn post_plugins_live_gui_files(
         Err(resp) => return resp,
     };
     let plugin_name = body.get("pluginName").and_then(Value::as_str).unwrap_or("");
-    let node_id = body.get("nodeId").and_then(Value::as_u64).unwrap_or(0);
+    let node_id = risustand_core::lenient_serde::json_to_u64(body.get("nodeId")).unwrap_or(0);
     let files: Vec<LiveGuiFileInput> = body
         .get("files")
         .and_then(Value::as_array)
@@ -2056,7 +2227,10 @@ pub async fn post_plugins_live_gui_files(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
-                    last_modified: f.get("lastModified").and_then(Value::as_u64).unwrap_or(0),
+                    last_modified: risustand_core::lenient_serde::json_to_u64(
+                        f.get("lastModified"),
+                    )
+                    .unwrap_or(0),
                     data_b64: f
                         .get("dataB64")
                         .and_then(Value::as_str)

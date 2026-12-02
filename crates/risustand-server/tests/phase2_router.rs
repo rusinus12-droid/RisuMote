@@ -725,3 +725,99 @@ async fn activity_stream_and_live_generation_tracking() {
     handle.abort();
     up_handle.abort();
 }
+
+#[tokio::test]
+async fn router_config_presets_state_update_flag_and_sse_shutdown() {
+    let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let state = AppState::new(ServerOptions {
+        root_dir: ws_root,
+        port: 8787,
+        token: "tok-upd-sse".to_string(),
+        persist_disabled: true,
+        config_override: Some(RelayConfig::default()),
+    });
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    // 1) /api/router/config includes non-empty directPresets and presetDefaultToggleValues
+    let cfg_res: Value = client
+        .get(format!("{base}/api/router/config"))
+        .header("X-RisuStand-Token", "tok-upd-sse")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let presets = cfg_res["directPresets"].as_array().unwrap();
+    assert!(!presets.is_empty());
+    assert!(presets.iter().any(|p| p["id"] == "off"));
+    assert!(presets.iter().any(|p| p["id"] == "bundled:leave"));
+    let def_toggles = cfg_res["presetDefaultToggleValues"].as_object().unwrap();
+    assert!(!def_toggles.is_empty());
+    assert!(def_toggles.keys().all(|k| k.starts_with("toggle_")));
+
+    // 2) /api/state reflects update_state.info.available
+    {
+        let mut u = state.update_state.write().await;
+        u.info = Some(risustand_updater::ReleaseCheckInfo {
+            ok: true,
+            available: true,
+            current_version: "2.0.0".into(),
+            latest_version: Some("2.1.0".into()),
+            tag: Some("v2.1.0".into()),
+            html_url: None,
+            published_at: None,
+            notes: String::new(),
+            reason: None,
+            asset: None,
+        });
+    }
+    let st_res: Value = client
+        .get(format!("{base}/api/state"))
+        .header("X-RisuStand-Token", "tok-upd-sse")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_res["updateAvailable"], json!(true));
+
+    // 3) /api/activity/stream terminates cleanly on trigger_shutdown()
+    let mut sse_resp = client
+        .get(format!("{base}/api/activity/stream"))
+        .header("X-RisuStand-Token", "tok-upd-sse")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(2), sse_resp.chunk())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first_chunk.is_some());
+
+    state.trigger_shutdown();
+    let eof_res = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Ok(Some(_)) = sse_resp.chunk().await {}
+    })
+    .await;
+    assert!(
+        eof_res.is_ok(),
+        "expected SSE stream to terminate promptly after trigger_shutdown()"
+    );
+
+    handle.abort();
+}

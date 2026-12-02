@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
 use regress::Regex;
@@ -21,33 +20,7 @@ pub const REQUEST_LOG_MSG_CHAR_LIMIT: usize = 40_000;
 pub const REQUEST_LOG_BODY_CHAR_LIMIT: usize = 140_000;
 pub const REQUEST_LOG_RESP_CHAR_LIMIT: usize = 80_000;
 
-pub fn iso_utc_now() -> String {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let total_secs = dur.as_secs();
-    let millis = dur.subsec_millis();
-
-    let days = (total_secs / 86_400) as i64;
-    let secs_of_day = total_secs % 86_400;
-    let hour = secs_of_day / 3_600;
-    let min = (secs_of_day % 3_600) / 60;
-    let sec = secs_of_day % 60;
-
-    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01)
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = y + if m <= 2 { 1 } else { 0 };
-
-    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
-}
+pub use risustand_core::iso_utc_now;
 
 pub fn truncate_log_text(val: &str, max_len: usize) -> String {
     if max_len == 0 {

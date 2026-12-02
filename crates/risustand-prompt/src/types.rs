@@ -10,14 +10,12 @@ use crate::ooc::{ChatHistoryMessage, OocThreadEntry};
 
 pub(crate) mod lenient_serde {
     use super::*;
-
-    pub fn null_or_default<'de, D, T>(de: D) -> Result<T, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Default + Deserialize<'de>,
-    {
-        Ok(Option::<T>::deserialize(de)?.unwrap_or_default())
-    }
+    pub use risustand_core::lenient_serde::{
+        bool_or_default as bool_default_false, btree_map_value_or_default,
+        btree_map_vec_string_or_default, isize_or_default as isize_default, opt_f64, opt_isize,
+        opt_string, opt_u64, opt_usize, string_or_default, usize_or_default as usize_default,
+        vec_skip_invalid, vec_string_or_default,
+    };
 
     pub fn opt_i64<'de, D>(de: D) -> Result<Option<i64>, D::Error>
     where
@@ -26,15 +24,7 @@ pub(crate) mod lenient_serde {
         let Some(v) = Option::<Value>::deserialize(de)? else {
             return Ok(None);
         };
-        Ok(match v {
-            Value::Null => None,
-            Value::Number(n) => n
-                .as_i64()
-                .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
-                .or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
-            Value::String(s) => s.trim().parse::<i64>().ok(),
-            _ => None,
-        })
+        Ok(risustand_core::lenient_serde::json_to_i64(Some(&v)))
     }
 
     pub fn i64_default_100<'de, D>(de: D) -> Result<i64, D::Error>
@@ -44,71 +34,57 @@ pub(crate) mod lenient_serde {
         Ok(opt_i64(de)?.unwrap_or(100))
     }
 
-    pub fn opt_isize<'de, D>(de: D) -> Result<Option<isize>, D::Error>
+    pub fn bool_default_true<'de, D>(de: D) -> Result<bool, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Ok(opt_i64(de)?.and_then(|n| isize::try_from(n).ok()))
+        let Some(v) = Option::<Value>::deserialize(de)? else {
+            return Ok(true);
+        };
+        Ok(risustand_core::lenient_serde::value_to_lenient_bool(&v).unwrap_or(true))
     }
 
-    pub fn isize_default<'de, D>(de: D) -> Result<isize, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(opt_isize(de)?.unwrap_or(0))
-    }
-
-    pub fn opt_usize<'de, D>(de: D) -> Result<Option<usize>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(opt_i64(de)?.and_then(|n| usize::try_from(n).ok()))
-    }
-
-    pub fn usize_default<'de, D>(de: D) -> Result<usize, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(opt_usize(de)?.unwrap_or(0))
-    }
-
-    fn opt_bool<'de, D>(de: D) -> Result<Option<bool>, D::Error>
+    pub fn opt_depth_prompt<'de, D>(de: D) -> Result<Option<DepthPrompt>, D::Error>
     where
         D: Deserializer<'de>,
     {
         let Some(v) = Option::<Value>::deserialize(de)? else {
             return Ok(None);
         };
-        Ok(match v {
-            Value::Null => None,
-            Value::Bool(b) => Some(b),
-            Value::Number(n) => Some(n.as_f64().is_some_and(|f| f != 0.0)),
-            Value::String(s) => {
-                let low = s.trim().to_ascii_lowercase();
-                if low == "true" || low == "1" {
-                    Some(true)
-                } else if low == "false" || low == "0" || low.is_empty() {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        })
+        if !v.is_object() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(v).ok())
     }
 
-    pub fn bool_default_false<'de, D>(de: D) -> Result<bool, D::Error>
+    pub fn opt_char_context<'de, D>(de: D) -> Result<Option<CharContext>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Ok(opt_bool(de)?.unwrap_or(false))
+        let Some(v) = Option::<Value>::deserialize(de)? else {
+            return Ok(None);
+        };
+        if !v.is_object() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(v).ok())
     }
 
-    pub fn bool_default_true<'de, D>(de: D) -> Result<bool, D::Error>
+    pub fn opt_lore_entries<'de, D>(de: D) -> Result<Option<Vec<LoreEntry>>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Ok(opt_bool(de)?.unwrap_or(true))
+        let Some(v) = Option::<Value>::deserialize(de)? else {
+            return Ok(None);
+        };
+        let Value::Array(arr) = v else {
+            return Ok(None);
+        };
+        Ok(Some(
+            arr.into_iter()
+                .filter_map(|item| serde_json::from_value::<LoreEntry>(item).ok())
+                .collect(),
+        ))
     }
 }
 
@@ -153,23 +129,41 @@ impl PromptMessage {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PresetTemplateItem {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "lenient_serde::string_or_default")]
     pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_string"
+    )]
     pub type2: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_string"
+    )]
     pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_string"
+    )]
     pub role2: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_string"
+    )]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_string"
+    )]
     pub text: Option<String>,
     #[serde(default)]
     pub range_start: Value,
     #[serde(default)]
     pub range_end: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_string"
+    )]
     pub inner_format: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -179,19 +173,35 @@ pub struct PresetTemplateItem {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PresetData {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub id: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub name: String,
+    #[serde(deserialize_with = "lenient_serde::vec_skip_invalid")]
     pub prompt_template: Vec<PresetTemplateItem>,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub toggle_syntax: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub custom_prompt_template_toggle: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub default_variables: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub template_default_variables: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub global_note: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub main_prompt: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub jailbreak: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_f64"
+    )]
     pub temperature: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_serde::opt_u64"
+    )]
     pub max_response: Option<u64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -218,7 +228,7 @@ impl PresetData {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DepthPrompt {
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub prompt: String,
     #[serde(deserialize_with = "lenient_serde::isize_default")]
     pub depth: isize,
@@ -227,7 +237,7 @@ pub struct DepthPrompt {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CustomToggleBlock {
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub syntax: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -237,30 +247,31 @@ pub struct CustomToggleBlock {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CharContext {
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub char_id: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub name: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub system_prompt: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub desc: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub personality: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub scenario: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub persona_name: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub persona_prompt: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub note: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub memory: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub replace_global_note: String,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub module_lore: String,
+    #[serde(deserialize_with = "lenient_serde::opt_lore_entries")]
     pub lore_entries: Option<Vec<LoreEntry>>,
     #[serde(deserialize_with = "lenient_serde::usize_default")]
     pub lore_depth: usize,
@@ -274,12 +285,13 @@ pub struct CharContext {
     pub fm_index: Option<isize>,
     #[serde(deserialize_with = "lenient_serde::opt_usize")]
     pub total_chat_messages: Option<usize>,
+    #[serde(deserialize_with = "lenient_serde::opt_depth_prompt")]
     pub depth_prompt: Option<DepthPrompt>,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::vec_string_or_default")]
     pub char_asset_names: Vec<String>,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::vec_string_or_default")]
     pub emotion_names: Vec<String>,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::btree_map_vec_string_or_default")]
     pub module_asset_map: BTreeMap<String, Vec<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -322,24 +334,25 @@ impl Default for CharContext {
 pub struct PromptSnapshot {
     #[serde(deserialize_with = "lenient_serde::opt_isize")]
     pub char_index: Option<isize>,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub char_name: String,
     #[serde(deserialize_with = "lenient_serde::opt_isize")]
     pub fm_index: Option<isize>,
     #[serde(deserialize_with = "lenient_serde::opt_usize")]
     pub total_messages: Option<usize>,
+    #[serde(deserialize_with = "lenient_serde::opt_char_context")]
     pub char_context: Option<CharContext>,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::vec_skip_invalid")]
     pub messages: Vec<ChatHistoryMessage>,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::vec_skip_invalid")]
     pub custom_toggle_blocks: Vec<CustomToggleBlock>,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::btree_map_value_or_default")]
     pub global_toggle_values: BTreeMap<String, Value>,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::btree_map_value_or_default")]
     pub local_toggle_values: BTreeMap<String, Value>,
     #[serde(deserialize_with = "lenient_serde::bool_default_false")]
     pub use_locally_set_global_variables: bool,
-    #[serde(deserialize_with = "lenient_serde::null_or_default")]
+    #[serde(deserialize_with = "lenient_serde::btree_map_value_or_default")]
     pub chat_variables: BTreeMap<String, Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -349,9 +362,13 @@ pub struct PromptSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ManualPresetToggle {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub id: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub parent_preset_id: String,
+    #[serde(deserialize_with = "lenient_serde::bool_default_true")]
     pub enabled: bool,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub syntax: String,
 }
 

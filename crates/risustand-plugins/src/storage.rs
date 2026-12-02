@@ -58,43 +58,42 @@ pub struct DirtyStoreOp {
     pub value: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct RuntimeLedgerRecord {
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub plugin_name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub before_request_runs: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub body_intercepter_runs: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub after_request_runs: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub output_runs: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub storage_reads: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub storage_writes: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub storage_errors: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub last_before_request_at: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub last_body_intercepter_at: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub last_after_request_at: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub last_output_at: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::u64_or_default")]
     pub last_storage_write_at: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::string_or_default")]
     pub last_storage_error: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::vec_string_or_default")]
     pub recent_storage_keys: Vec<String>,
-    #[serde(default)]
     pub last_after_request: Option<Value>,
-    #[serde(default)]
     pub last_output: Option<Value>,
-    #[serde(default)]
+    #[serde(deserialize_with = "risustand_core::lenient_serde::vec_value_or_default")]
     pub history: Vec<Value>,
 }
 
@@ -246,19 +245,38 @@ impl PluginStorageState {
         let Ok(raw) = fs::read_to_string(path) else {
             return Vec::new();
         };
-        let Ok(parsed) = serde_json::from_str::<Vec<CustomPluginEntry>>(&raw) else {
-            return Vec::new();
+        let parsed_arr = match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Array(arr)) => arr,
+            Ok(_) => {
+                tracing::warn!(path = %path.display(), "custom plugins JSON is not an array");
+                return Vec::new();
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "parse custom plugins failed");
+                return Vec::new();
+            }
         };
-        parsed
-            .into_iter()
-            .filter(|p| !p.name.is_empty())
-            .map(|mut p| {
-                if p.header.is_none() {
-                    p.header = Some(parse_plugin_header(&p.script, &p.name));
+        let mut out = Vec::new();
+        for (idx, item) in parsed_arr.into_iter().enumerate() {
+            if !item.is_object() {
+                continue;
+            }
+            match serde_json::from_value::<CustomPluginEntry>(item) {
+                Ok(mut p) => {
+                    if p.name.is_empty() {
+                        continue;
+                    }
+                    if p.header.is_none() {
+                        p.header = Some(parse_plugin_header(&p.script, &p.name));
+                    }
+                    out.push(p);
                 }
-                p
-            })
-            .collect()
+                Err(e) => {
+                    tracing::warn!(index = idx, error = %e, path = %path.display(), "skip malformed custom plugin entry");
+                }
+            }
+        }
+        out
     }
 
     pub fn save_custom_plugins(&self, plugins: &[CustomPluginEntry]) {
@@ -387,24 +405,28 @@ impl PluginStorageState {
                 if p_name.is_empty() || !raw_rec.is_object() {
                     continue;
                 }
-                if let Ok(mut rec) = serde_json::from_value::<RuntimeLedgerRecord>(raw_rec.clone())
-                {
-                    rec.plugin_name = p_name.clone();
-                    if rec.history.len() > 12 {
-                        let start = rec.history.len() - 12;
-                        rec.history.drain(..start);
-                    }
-                    if rec.recent_storage_keys.len() > 24 {
-                        rec.recent_storage_keys.truncate(24);
-                    }
-                    for h in &rec.history {
-                        if let Some(id) = h.get("id").and_then(Value::as_u64) {
-                            if id > max_id {
-                                max_id = id;
+                match serde_json::from_value::<RuntimeLedgerRecord>(raw_rec.clone()) {
+                    Ok(mut rec) => {
+                        rec.plugin_name = p_name.clone();
+                        if rec.history.len() > 12 {
+                            let start = rec.history.len() - 12;
+                            rec.history.drain(..start);
+                        }
+                        if rec.recent_storage_keys.len() > 24 {
+                            rec.recent_storage_keys.truncate(24);
+                        }
+                        for h in &rec.history {
+                            if let Some(id) = h.get("id").and_then(Value::as_u64) {
+                                if id > max_id {
+                                    max_id = id;
+                                }
                             }
                         }
+                        self.runtime_ledger.insert(p_name.clone(), rec);
                     }
-                    self.runtime_ledger.insert(p_name.clone(), rec);
+                    Err(e) => {
+                        tracing::warn!(plugin = %p_name, error = %e, "skip malformed plugin ledger record");
+                    }
                 }
             }
         }

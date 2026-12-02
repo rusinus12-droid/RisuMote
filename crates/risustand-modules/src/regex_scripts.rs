@@ -465,7 +465,17 @@ pub fn collect_trigger_lua_entries(
 
 pub fn normalize_prompt_messages_from_lua(val: &Value) -> Vec<Value> {
     let parsed: Value = match val {
-        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(Value::String(inner)) => return vec![json!({ "role": "user", "content": inner })],
+            Ok(other) => other,
+            Err(_) => {
+                return if s.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![json!({ "role": "user", "content": s })]
+                };
+            }
+        },
         other => other.clone(),
     };
     let Some(arr) = parsed.as_array() else {
@@ -482,16 +492,19 @@ pub fn normalize_prompt_messages_from_lua(val: &Value) -> Vec<Value> {
             .unwrap_or("")
             .to_ascii_lowercase();
         let role = match raw_role.as_str() {
-            "char" | "model" | "assistant" => "assistant",
-            "system" => "system",
+            "char" | "model" | "assistant" | "bot" => "assistant",
+            "system" | "sys" => "system",
             _ => "user",
         };
-        let content = obj
+        let content_val = obj
             .get("content")
-            .and_then(Value::as_str)
-            .or_else(|| obj.get("data").and_then(Value::as_str))
-            .or_else(|| obj.get("text").and_then(Value::as_str))
-            .unwrap_or("");
+            .or_else(|| obj.get("data"))
+            .or_else(|| obj.get("text"));
+        let content = match content_val {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
         out.push(json!({ "role": role, "content": content }));
     }
     out
@@ -674,6 +687,35 @@ mod tests {
         assert_eq!(
             idx.get("idle.webp").map(String::as_str),
             Some("assets/idle.webp")
+        );
+    }
+
+    #[test]
+    fn normalize_prompt_messages_from_lua_handles_plain_strings_aliases_and_scalars() {
+        let plain = normalize_prompt_messages_from_lua(&json!("Hello Lua"));
+        assert_eq!(
+            plain,
+            vec![json!({ "role": "user", "content": "Hello Lua" })]
+        );
+
+        let json_str = normalize_prompt_messages_from_lua(&json!("\"Quoted prompt\""));
+        assert_eq!(
+            json_str,
+            vec![json!({ "role": "user", "content": "Quoted prompt" })]
+        );
+
+        let aliases = normalize_prompt_messages_from_lua(&json!([
+            { "role": "sys", "content": "System rules" },
+            { "role": "bot", "data": 42 },
+            { "role": "user", "text": true }
+        ]));
+        assert_eq!(
+            aliases,
+            vec![
+                json!({ "role": "system", "content": "System rules" }),
+                json!({ "role": "assistant", "content": "42" }),
+                json!({ "role": "user", "content": "true" }),
+            ]
         );
     }
 }

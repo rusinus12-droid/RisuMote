@@ -805,11 +805,15 @@ pub async fn rebuild_displayed_snapshot(state: &Arc<AppState>, expected_seq: u64
 
     let mut next_snap = base_snap;
     if let Some(obj) = next_snap.as_object_mut() {
+        obj.insert("chatUuid".into(), Value::String(ensured_chat_uuid));
         obj.insert("messages".into(), Value::Array(rebuilt_msgs));
         if let Some(styles) = surface_proj
             .as_ref()
-            .and_then(|sp| sp.get("surfaceStyles"))
-            .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+            .and_then(|sp| sp.get("styles").or_else(|| sp.get("surfaceStyles")))
+            .filter(|v| {
+                v.as_array().is_some_and(|a| !a.is_empty())
+                    || v.as_str().is_some_and(|s| !s.is_empty())
+            })
         {
             obj.insert("pluginSurfaceStyles".into(), styles.clone());
         }

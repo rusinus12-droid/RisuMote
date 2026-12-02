@@ -1,7 +1,7 @@
 //! Self-update status, check, and apply HTTP routes (`/api/update/*`).
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -60,11 +60,7 @@ fn phase_label(phase: &str) -> &'static str {
 }
 
 pub fn now_iso_stamp() -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    format!("ts-{ms}")
+    risustand_core::iso_utc_now()
 }
 
 pub async fn public_update_state(state: &AppState) -> Value {

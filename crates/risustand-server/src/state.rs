@@ -371,6 +371,17 @@ impl RpcBroker {
             }
         }
     }
+
+    pub fn shutdown(&self) {
+        let mut guard = self.inner.lock().expect("rpc lock poisoned");
+        while let Some(waiter) = guard.waiters.pop_front() {
+            let _ = waiter.send(Vec::new());
+        }
+        for (_, tx) in guard.pending.drain() {
+            let _ = tx.send(Err("Server shutting down".to_string()));
+        }
+        guard.queue.clear();
+    }
 }
 
 #[derive(Default)]
@@ -1104,6 +1115,7 @@ pub struct AppState {
     pub translation_cache: Mutex<HashMap<String, String>>,
     pub update_state: RwLock<crate::update_routes::UpdateRuntimeState>,
     pub restart_tx: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+    pub shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -1181,6 +1193,7 @@ impl AppState {
                 translation_cache: Mutex::new(HashMap::new()),
                 update_state: RwLock::new(crate::update_routes::UpdateRuntimeState::default()),
                 restart_tx: Mutex::new(None),
+                shutdown_tx: watch::channel(false).0,
             }
         });
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1261,15 +1274,58 @@ impl AppState {
         self.activity.live_generation_snapshot()
     }
 
-    pub fn sanitize_full_config(&self, cfg: &RelayConfig) -> Value {
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.rpc.shutdown();
+    }
+
+    pub fn sanitize_full_config_with_presets(
+        &self,
+        cfg: &RelayConfig,
+        presets: &PresetStore,
+    ) -> Value {
         let mut out = sanitize_config_for_client(cfg);
         if let Some(obj) = out.as_object_mut() {
             let img_val = serde_json::to_value(&cfg.image_gen).unwrap_or(Value::Null);
             let tts_val = serde_json::to_value(&cfg.tts).unwrap_or(Value::Null);
             obj.insert("imageGen".into(), sanitize_image_gen_for_client(&img_val));
             obj.insert("tts".into(), sanitize_tts_for_client(&tts_val));
+            obj.insert(
+                "directPresets".into(),
+                Value::Array(presets.list_direct_presets()),
+            );
+            let active_direct_id = if cfg.direct_preset_id.trim().is_empty() {
+                "bundled:leave"
+            } else {
+                cfg.direct_preset_id.trim()
+            };
+            let mut default_toggles = Map::new();
+            if let Some(preset) = presets.resolve_direct_preset(active_direct_id) {
+                let parsed_defs = risustand_prompt::parse_preset_default_toggles(
+                    preset.effective_toggle_syntax(),
+                    preset.effective_default_variables(),
+                );
+                for (k, v) in parsed_defs {
+                    if k.starts_with("toggle_") {
+                        default_toggles.insert(k, Value::String(v));
+                    }
+                }
+            }
+            obj.insert(
+                "presetDefaultToggleValues".into(),
+                Value::Object(default_toggles),
+            );
         }
         out
+    }
+
+    pub async fn sanitize_full_config(&self, cfg: &RelayConfig) -> Value {
+        let presets = self.presets.read().await;
+        self.sanitize_full_config_with_presets(cfg, &presets)
     }
 
     pub async fn public_bot_thumbs(&self) -> Map<String, Value> {

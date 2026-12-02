@@ -84,7 +84,10 @@ async fn resolve_tts_llm_profile(state: &AppState) -> Option<ModelProfile> {
         return state.active_profile().await;
     }
     if llm_source == "aux" {
-        return state.aux_profile().await;
+        return match state.aux_profile().await {
+            Some(p) => Some(p),
+            None => state.active_profile().await,
+        };
     }
     let resolved_tr = resolve_translator_profile(&cfg);
     let tr = &cfg.translator;
@@ -1266,7 +1269,7 @@ pub(crate) async fn post_tts_voice_profiles(
         if let Ok(typed) = serde_json::from_value::<TtsConfig>(next_norm) {
             cfg.tts = typed;
         }
-        state.sanitize_full_config(&cfg)
+        state.sanitize_full_config(&cfg).await
     };
 
     state.tts_provider.clear_cache();
@@ -1464,7 +1467,7 @@ pub(crate) async fn post_tts_analyze_bot_cast(
         }
         (
             entry["characters"].clone(),
-            state.sanitize_full_config(&cfg),
+            state.sanitize_full_config(&cfg).await,
             entry["botName"].clone(),
         )
     };
@@ -1571,7 +1574,7 @@ pub(crate) async fn post_tts_characters(
         if let Ok(typed) = serde_json::from_value::<TtsConfig>(next_norm) {
             cfg.tts = typed;
         }
-        state.sanitize_full_config(&cfg)
+        state.sanitize_full_config(&cfg).await
     };
 
     state.tts_provider.clear_cache();

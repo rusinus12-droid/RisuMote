@@ -33,6 +33,7 @@ const PLUGIN_BOOTSTRAP_JS: &str = include_str!("../js/plugin_bootstrap.js");
 
 const SYNC_CPU_TIMEOUT_MS: u64 = 5000;
 
+type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha384 = Hmac<Sha384>;
 type HmacSha512 = Hmac<Sha512>;
@@ -335,6 +336,31 @@ fn native_crypto_digest<'js>(
     TypedArray::new(ctx, digest)
 }
 
+fn compute_hmac(alg: &str, key: &[u8], data: &[u8]) -> Vec<u8> {
+    match alg {
+        "SHA1" | "SHA-1" => {
+            let mut m = <HmacSha1 as Mac>::new_from_slice(key).expect("HMAC accepts any key");
+            m.update(data);
+            m.finalize().into_bytes().to_vec()
+        }
+        "SHA384" | "SHA-384" => {
+            let mut m = <HmacSha384 as Mac>::new_from_slice(key).expect("HMAC accepts any key");
+            m.update(data);
+            m.finalize().into_bytes().to_vec()
+        }
+        "SHA512" | "SHA-512" => {
+            let mut m = <HmacSha512 as Mac>::new_from_slice(key).expect("HMAC accepts any key");
+            m.update(data);
+            m.finalize().into_bytes().to_vec()
+        }
+        _ => {
+            let mut m = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts any key");
+            m.update(data);
+            m.finalize().into_bytes().to_vec()
+        }
+    }
+}
+
 fn native_crypto_hmac<'js>(
     ctx: Ctx<'js>,
     sign: bool,
@@ -346,23 +372,7 @@ fn native_crypto_hmac<'js>(
     let k = extract_u8_vec(&key);
     let d = extract_u8_vec(&data);
     let s = extract_u8_vec(&sig);
-    let tag: Vec<u8> = match alg.as_str() {
-        "SHA384" | "SHA-384" => {
-            let mut m = <HmacSha384 as Mac>::new_from_slice(&k).expect("HMAC accepts any key");
-            m.update(&d);
-            m.finalize().into_bytes().to_vec()
-        }
-        "SHA512" | "SHA-512" => {
-            let mut m = <HmacSha512 as Mac>::new_from_slice(&k).expect("HMAC accepts any key");
-            m.update(&d);
-            m.finalize().into_bytes().to_vec()
-        }
-        _ => {
-            let mut m = <HmacSha256 as Mac>::new_from_slice(&k).expect("HMAC accepts any key");
-            m.update(&d);
-            m.finalize().into_bytes().to_vec()
-        }
-    };
+    let tag = compute_hmac(&alg, &k, &d);
     if sign {
         Ok(TypedArray::new(ctx, tag)?.into_value())
     } else {
@@ -370,6 +380,82 @@ fn native_crypto_hmac<'js>(
             && tag.iter().zip(s.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
         Ok(QjsVal::new_bool(ctx, eq))
     }
+}
+
+fn native_crypto_pbkdf2<'js>(
+    ctx: Ctx<'js>,
+    alg: String,
+    password: QjsVal<'js>,
+    salt: QjsVal<'js>,
+    iterations: f64,
+    out_len: f64,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    let iters = iterations.clamp(1.0, 10_000_000.0) as u32;
+    let len = out_len.clamp(0.0, (1024 * 1024) as f64) as usize;
+    let pw = extract_u8_vec(&password);
+    let salt_b = extract_u8_vec(&salt);
+    let mut dk = Vec::with_capacity(len);
+    let mut block_idx: u32 = 1;
+    while dk.len() < len {
+        let mut msg = Vec::with_capacity(salt_b.len() + 4);
+        msg.extend_from_slice(&salt_b);
+        msg.extend_from_slice(&block_idx.to_be_bytes());
+        let mut u = compute_hmac(&alg, &pw, &msg);
+        let mut t = u.clone();
+        for _ in 1..iters {
+            u = compute_hmac(&alg, &pw, &u);
+            for (tb, ub) in t.iter_mut().zip(u.iter()) {
+                *tb ^= *ub;
+            }
+        }
+        dk.extend_from_slice(&t);
+        block_idx = block_idx.saturating_add(1);
+    }
+    dk.truncate(len);
+    TypedArray::new(ctx, dk)
+}
+
+fn native_crypto_hkdf<'js>(
+    ctx: Ctx<'js>,
+    alg: String,
+    ikm: QjsVal<'js>,
+    salt: QjsVal<'js>,
+    info: QjsVal<'js>,
+    out_len: f64,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    let len = out_len.clamp(0.0, (255 * 64) as f64) as usize;
+    let ikm_b = extract_u8_vec(&ikm);
+    let mut salt_b = extract_u8_vec(&salt);
+    let info_b = extract_u8_vec(&info);
+    let hash_len = match alg.as_str() {
+        "SHA1" | "SHA-1" => 20,
+        "SHA384" | "SHA-384" => 48,
+        "SHA512" | "SHA-512" => 64,
+        _ => 32,
+    };
+    if salt_b.is_empty() {
+        salt_b = vec![0u8; hash_len];
+    }
+    if len > 255 * hash_len {
+        let s = rquickjs::String::from_str(ctx.clone(), "HKDF requested length exceeds maximum")?;
+        return Err(ctx.throw(s.into_value()));
+    }
+    let prk = compute_hmac(&alg, &salt_b, &ikm_b);
+    let mut okm = Vec::with_capacity(len);
+    let mut t_prev: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while okm.len() < len {
+        let mut msg = Vec::with_capacity(t_prev.len() + info_b.len() + 1);
+        msg.extend_from_slice(&t_prev);
+        msg.extend_from_slice(&info_b);
+        msg.push(counter);
+        let t = compute_hmac(&alg, &prk, &msg);
+        okm.extend_from_slice(&t);
+        t_prev = t;
+        counter = counter.wrapping_add(1);
+    }
+    okm.truncate(len);
+    TypedArray::new(ctx, okm)
 }
 
 fn native_crypto_aes_gcm<'js>(
@@ -554,6 +640,7 @@ fn run_vm_thread(
 
     // Evaluate user plugin script inside 5s CPU guard
     deadline_ms.store(epoch_ms_u64() + SYNC_CPU_TIMEOUT_MS, Ordering::Relaxed);
+    let mut is_thenable = false;
     let eval_res: Result<(), String> = ctx.with(|c| {
         let mut opts = rquickjs::context::EvalOptions::default();
         opts.strict = false;
@@ -564,6 +651,16 @@ fn run_vm_thread(
 
         if let Some(obj) = eval_val.as_object() {
             if let Ok(then_fn) = obj.get::<_, Function>("then") {
+                is_thenable = true;
+                let p_name_ok = plugin_name.to_string();
+                let disp_ok = dispatcher.clone();
+                let on_resolve = Function::new(c.clone(), move || {
+                    disp_ok.handle_host_event(
+                        p_name_ok.clone(),
+                        "initSettled".to_string(),
+                        json!({}),
+                    );
+                });
                 let p_name = plugin_name.to_string();
                 let disp = dispatcher.clone();
                 let on_reject = Function::new(c.clone(), move |err: QjsVal| {
@@ -581,9 +678,9 @@ fn run_vm_thread(
                         "initError".to_string(),
                         json!({ "error": msg }),
                     );
+                    disp.handle_host_event(p_name.clone(), "initSettled".to_string(), json!({}));
                 });
-                let noop_resolve = Function::new(c.clone(), || {});
-                let _ = then_fn.call::<_, QjsVal>((noop_resolve, on_reject));
+                let _ = then_fn.call::<_, QjsVal>((on_resolve, on_reject));
             }
         }
         Ok(())
@@ -593,6 +690,13 @@ fn run_vm_thread(
     eval_res?;
 
     drain_jobs(&ctx, &deadline_ms);
+    if !is_thenable {
+        dispatcher.handle_host_event(
+            plugin_name.to_string(),
+            "initSettled".to_string(),
+            json!({}),
+        );
+    }
     let _ = boot_tx.send(Ok(()));
 
     while let Some(msg) = rx.blocking_recv() {
@@ -840,6 +944,14 @@ fn install_native_globals<'js>(
     g.set(
         "__native_crypto_hmac",
         Function::new(ctx.clone(), native_crypto_hmac)?,
+    )?;
+    g.set(
+        "__native_crypto_pbkdf2",
+        Function::new(ctx.clone(), native_crypto_pbkdf2)?,
+    )?;
+    g.set(
+        "__native_crypto_hkdf",
+        Function::new(ctx.clone(), native_crypto_hkdf)?,
     )?;
     g.set(
         "__native_crypto_aes_gcm",

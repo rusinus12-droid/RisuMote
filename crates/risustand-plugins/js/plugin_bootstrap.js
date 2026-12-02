@@ -158,9 +158,13 @@
     const init = opts && typeof opts === 'object' ? opts : {};
     let bodyOut = init.body;
     let bodyIsB64 = false;
+    let bodyIsUrlEncoded = false;
     if (bodyOut instanceof Uint8Array || ArrayBuffer.isView(bodyOut) || bodyOut instanceof ArrayBuffer) {
       bodyOut = encodeB64(bodyOut);
       bodyIsB64 = true;
+    } else if (typeof URLSearchParams !== 'undefined' && bodyOut instanceof URLSearchParams) {
+      bodyOut = bodyOut.toString();
+      bodyIsUrlEncoded = true;
     } else if (bodyOut !== undefined && bodyOut !== null && typeof bodyOut !== 'string') {
       bodyOut = JSON.stringify(bodyOut);
     }
@@ -171,6 +175,9 @@
       for (const [k, v] of Object.entries(init.headers)) {
         if (v !== undefined && v !== null) headersObj[String(k)] = String(v);
       }
+    }
+    if (bodyIsUrlEncoded && !Object.keys(headersObj).some((k) => k.toLowerCase() === 'content-type')) {
+      headersObj['content-type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
     }
     return __rsHostCall('fetch', [{
       url: String(url || ''),
@@ -365,12 +372,14 @@
       },
     });
 
+    const unwrapMissingArg = (v) => (v && typeof v === 'object' && v.__rsUndefined === true ? undefined : v);
+
     const rawApi = {
       apiVersion: '3.0',
       apiVersionCompatibleWith: ['3.0'],
-      getArgument: (k) => __rsHostCall('getArgument', [String(k || '')]),
+      getArgument: (k) => __rsHostCall('getArgument', [String(k || '')]).then(unwrapMissingArg),
       setArgument: (k, v) => __rsHostCall('setArgument', [String(k || ''), v]),
-      getArg: (k) => __rsHostCall('getArgument', [stripNs(k)]),
+      getArg: (k) => __rsHostCall('getArgument', [stripNs(k)]).then(unwrapMissingArg),
       setArg: (k, v) => __rsHostCall('setArgument', [stripNs(k), v]),
 
       pluginStorage: makeStore('pluginStorage'),
