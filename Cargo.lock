@@ -1407,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "risustand-core"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "aes-gcm",
  "flate2",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "risustand-media"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "risustand-modules"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "risustand-plugins"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "risustand-prompt"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "rand 0.8.8",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "risustand-router"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1521,7 +1521,7 @@ dependencies = [
 
 [[package]]
 name = "risustand-server"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1555,7 +1555,7 @@ dependencies = [
 
 [[package]]
 name = "risustand-updater"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "flate2",
  "hex",
