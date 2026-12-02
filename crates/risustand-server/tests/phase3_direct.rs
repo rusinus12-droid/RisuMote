@@ -1,0 +1,900 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::Engine as _;
+use reqwest::Client;
+use risustand_core::config::{ModelProfile, RelayConfig};
+use risustand_core::risup::encode_risup_preset;
+use risustand_server::{build_router, AppState, ServerOptions};
+use serde_json::{json, Value};
+
+fn temp_test_dir(prefix: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct DirCleanup(PathBuf);
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn spawn_relay(
+    root_dir: &Path,
+    token: &str,
+    persist_disabled: bool,
+    cfg: RelayConfig,
+) -> (String, Arc<AppState>, tokio::task::JoinHandle<()>) {
+    let state = AppState::new(ServerOptions {
+        root_dir: root_dir.to_path_buf(),
+        port: 8787,
+        token: token.to_string(),
+        persist_disabled,
+        config_override: Some(cfg),
+    });
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    (format!("http://{addr}"), state, handle)
+}
+
+#[derive(Default)]
+struct MockOpenAiState {
+    requests: Mutex<Vec<Value>>,
+    ooc_mode: Mutex<bool>,
+}
+
+async fn spawn_mock_openai() -> (String, Arc<MockOpenAiState>, tokio::task::JoinHandle<()>) {
+    let mstate = Arc::new(MockOpenAiState::default());
+
+    async fn handle(State(ms): State<Arc<MockOpenAiState>>, Json(v): Json<Value>) -> Json<Value> {
+        ms.requests.lock().unwrap().push(v.clone());
+        let msgs_str = v["messages"].to_string();
+        if msgs_str.contains("SLEEP_FOR_CANCEL") {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        let content =
+            if *ms.ooc_mode.lock().unwrap() || msgs_str.contains("[LIBRARIAN_OOC_MODE:ACTIVE]") {
+                "<thinking>check</thinking>\n<ooc>Verified turn 1: Rain started at 21:00.</ooc>"
+                    .to_string()
+            } else if msgs_str.contains("[TWO-PASS DRAFT ENGINE") {
+                "First draft prose advancing cleanly.".to_string()
+            } else if msgs_str.contains("[TWO-PASS EDITORIAL POLISH") {
+                "Polished final prose response.".to_string()
+            } else {
+                "Mock direct reply".to_string()
+            };
+        Json(json!({
+            "id": "chatcmpl-mock",
+            "model": v["model"].as_str().unwrap_or("mock-model"),
+            "choices": [{ "message": { "role": "assistant", "content": content } }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+        }))
+    }
+
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handle))
+        .with_state(mstate.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), mstate, handle_task)
+}
+
+fn make_cfg_for_mock(mock_base: &str) -> RelayConfig {
+    let mut cfg = RelayConfig {
+        active_profile_id: "p1".into(),
+        remote_direct_only: true,
+        direct_preset_id: "off".into(),
+        ..Default::default()
+    };
+    cfg.profiles = vec![ModelProfile {
+        id: "p1".into(),
+        name: "Mock OpenAI".into(),
+        provider_type: "openai_compat".into(),
+        base_url: format!("{mock_base}/v1/chat/completions"),
+        api_key: "sk-mock".into(),
+        model: "gpt-mock".into(),
+        ..Default::default()
+    }];
+    cfg
+}
+
+#[tokio::test]
+async fn presets_leave_custom_upload_switch_and_delete() {
+    let token = "tok-presets";
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let (base_repo, _s1, h1) = spawn_relay(&repo_root, token, true, RelayConfig::default()).await;
+    let client = Client::new();
+
+    let leave_res = client
+        .get(format!("{base_repo}/api/presets/leave"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leave_res.status(), 200);
+    let leave_json: Value = leave_res.json().await.unwrap();
+    assert_eq!(leave_json["ok"], true);
+    assert_eq!(leave_json["filename"], "Leave_RisuAI_Preset.risup");
+    assert_eq!(leave_json["hasGuide"], true);
+
+    let dl_res = client
+        .get(format!("{base_repo}/api/presets/leave/download"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_res.status(), 200);
+    let dl_bytes = dl_res.bytes().await.unwrap();
+    assert!(!dl_bytes.is_empty());
+
+    let guide_res = client
+        .get(format!("{base_repo}/api/presets/leave/guide"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guide_res.status(), 200);
+    assert!(guide_res.text().await.unwrap().contains("Leave(리브)"));
+
+    let direct_list: Value = client
+        .get(format!("{base_repo}/api/presets/direct"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(direct_list["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == "bundled:leave"));
+
+    h1.abort();
+
+    // Test custom preset upload (.risup + JSON), switch, and delete in isolated temp dir
+    let dir = temp_test_dir("risustand_p3_presets");
+    let _guard = DirCleanup(dir.clone());
+    let (base, _s2, h2) = spawn_relay(&dir, token, false, RelayConfig::default()).await;
+
+    let sample_risup_json = json!({
+        "name": "Encoded Risup Preset",
+        "customPromptTemplateToggle": "style=Style=select",
+        "templateDefaultVariables": "style=1",
+        "promptTemplate": [
+            { "type": "plain", "role": "system", "text": "System {{char}}" },
+            { "type": "chat", "rangeStart": 0, "rangeEnd": "end" }
+        ]
+    });
+    let risup_bytes = encode_risup_preset(&sample_risup_json).unwrap();
+    let risup_b64 = base64::engine::general_purpose::STANDARD.encode(risup_bytes);
+
+    let upload_res: Value = client
+        .post(format!("{base}/api/presets/custom"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "filename": "custom.risup",
+            "dataBase64": risup_b64,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upload_res["ok"], true);
+    let custom_id = upload_res["preset"]["id"].as_str().unwrap().to_string();
+    assert!(custom_id.starts_with("custom:"));
+    assert_eq!(upload_res["config"]["directPresetId"], custom_id);
+
+    let switch_off: Value = client
+        .post(format!("{base}/api/presets/direct"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "directPresetId": "off" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(switch_off["directPresetId"], "off");
+
+    let del_res: Value = client
+        .delete(format!("{base}/api/presets/custom/{custom_id}"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_res["ok"], true);
+    assert_eq!(del_res["config"]["directPresetId"], "off");
+
+    h2.abort();
+}
+
+#[tokio::test]
+async fn lorebook_inspector_and_selection_persistence() {
+    let dir = temp_test_dir("risustand_p3_lore");
+    let _guard = DirCleanup(dir.clone());
+    let token = "tok-lore";
+    let (base, _state, handle) = spawn_relay(&dir, token, false, RelayConfig::default()).await;
+    let client = Client::new();
+
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "snapshot": {
+                "charIndex": 0,
+                "chatIndex": 0,
+                "charName": "Seoyeon",
+                "charContext": {
+                    "charId": "cha-001",
+                    "name": "Seoyeon",
+                    "loreEntries": [
+                        { "uid": "c1", "comment": "Room", "key": "room", "content": "@@depth 2\nQuiet apartment." },
+                        { "uid": "module:m1", "source": "module", "sourceName": "Hayaku", "comment": "HUD", "key": "hud", "content": "@@position before_desc\nStatus rules." }
+                    ]
+                },
+                "messages": []
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let lore: Value = client
+        .get(format!("{base}/api/lorebook"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lore["ok"], true);
+    assert_eq!(lore["charKey"], "cha-001");
+    assert_eq!(lore["charEntries"].as_array().unwrap().len(), 1);
+    assert_eq!(lore["charEntries"][0]["decorator"], "@@depth 2");
+    assert_eq!(lore["moduleEntries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        lore["moduleEntries"][0]["decorator"],
+        "@@position before_desc"
+    );
+
+    let sel1: Value = client
+        .post(format!("{base}/api/lorebook/selection"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charKey": "cha-001", "uid": "c1", "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sel1["disabledUids"], json!(["c1"]));
+
+    let sel2: Value = client
+        .post(format!("{base}/api/lorebook/selection"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charKey": "cha-001", "uid": "module:m1", "enabled": true, "pinned": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sel2["enabledModuleUids"], json!(["module:m1"]));
+    assert_eq!(sel2["pinnedUids"], json!(["module:m1"]));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn ooc_store_crud_migrate_and_ask() {
+    let dir = temp_test_dir("risustand_p3_ooc");
+    let _guard = DirCleanup(dir.clone());
+    let (mock_base, _mock_state, mock_h) = spawn_mock_openai().await;
+    let token = "tok-ooc";
+    let (base, _state, handle) =
+        spawn_relay(&dir, token, false, make_cfg_for_mock(&mock_base)).await;
+    let client = Client::new();
+
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "snapshot": {
+                "charIndex": 0,
+                "chatIndex": 0,
+                "chatUuid": "chat-uuid-1",
+                "charName": "Seoyeon",
+                "chatName": "Main Room",
+                "charContext": { "charId": "cha-ooc-1", "name": "Seoyeon" },
+                "messages": [
+                    { "index": 0, "role": "user", "raw": "@리브라 earlier turn?", "chatId": "u0" },
+                    { "index": 1, "role": "char", "raw": "<ooc>Earlier at 19:00</ooc>", "chatId": "c1" },
+                    { "index": 2, "role": "user", "raw": "Normal story input", "chatId": "u2" },
+                    { "index": 3, "role": "char", "raw": "Story reply", "chatId": "c3" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let init_entries: Value = client
+        .get(format!("{base}/api/ooc/entries?charIndex=0&chatIndex=0"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init_entries["ok"], true);
+    assert_eq!(init_entries["legacyTurns"].as_array().unwrap().len(), 1);
+
+    let saved_manual: Value = client
+        .post(format!("{base}/api/ooc/entry/save"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "charIndex": 0,
+            "chatIndex": 0,
+            "title": "Plot rule",
+            "answer": "Keep umbrella scene consistent.",
+            "includeInContext": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved_manual["ok"], true);
+    assert_eq!(saved_manual["activeCount"], 1);
+    let entry_id = saved_manual["entry"]["id"].as_str().unwrap().to_string();
+
+    let ask_res: Value = client
+        .post(format!("{base}/api/ooc/ask"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "charIndex": 0,
+            "chatIndex": 0,
+            "question": "When did the rain start?",
+            "personaMode": "2"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ask_res["ok"], true);
+    assert_eq!(
+        ask_res["entry"]["answer"],
+        "Verified turn 1: Rain started at 21:00."
+    );
+    assert_eq!(ask_res["entries"].as_array().unwrap().len(), 2);
+
+    let tog_res: Value = client
+        .post(format!("{base}/api/ooc/entry/toggle"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "all": true, "includeInContext": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tog_res["activeCount"], 2);
+
+    let mig_res: Value = client
+        .post(format!("{base}/api/ooc/migrate"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "mode": "move", "includeInContext": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mig_res["ok"], true);
+    assert_eq!(mig_res["migratedCount"], 1);
+    assert_eq!(mig_res["removedCount"], 2);
+    assert_eq!(mig_res["legacyTurns"].as_array().unwrap().len(), 0);
+
+    let state_json: Value = client
+        .get(format!("{base}/api/state"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state_json["oocSummary"]["totalCount"], 3);
+    assert_eq!(state_json["oocSummary"]["activeCount"], 2);
+
+    let del_res: Value = client
+        .post(format!("{base}/api/ooc/entry/delete"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "id": entry_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_res["ok"], true);
+    assert_eq!(del_res["entries"].as_array().unwrap().len(), 2);
+
+    handle.abort();
+    mock_h.abort();
+}
+
+#[tokio::test]
+async fn direct_chat_single_two_pass_ooc_redirect_reroll_and_cancel() {
+    let dir = temp_test_dir("risustand_p3_chat");
+    let _guard = DirCleanup(dir.clone());
+    let (mock_base, mock_state, mock_h) = spawn_mock_openai().await;
+    let token = "tok-chat";
+    let (base, relay_state, handle) =
+        spawn_relay(&dir, token, false, make_cfg_for_mock(&mock_base)).await;
+    let client = Client::new();
+
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "snapshot": {
+                "charIndex": 0,
+                "chatIndex": 0,
+                "chatUuid": "chat-d1",
+                "charName": "Seoyeon",
+                "charContext": {
+                    "charId": "cha-d1",
+                    "name": "Seoyeon",
+                    "desc": "{{char}} smiles.",
+                    "personaName": "Minho"
+                },
+                "messages": [
+                    { "index": 0, "role": "user", "raw": "Hello", "chatId": "m0" },
+                    { "index": 1, "role": "char", "raw": "Hi!", "chatId": "m1" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 1) Single-pass direct chat send -> queued append_messages
+    let send1: Value = client
+        .post(format!("{base}/api/chat/send"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "text": "Walk to the cafe" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(send1["ok"], true);
+    assert_eq!(send1["mode"], "direct_router");
+
+    let mut got_cmd = None;
+    for _ in 0..40 {
+        let poll: Value = client
+            .post(format!("{base}/api/pc/poll"))
+            .header("x-risustand-token", token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if poll["command"].is_object() {
+            got_cmd = Some(poll["command"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let cmd1 = got_cmd.expect("append_messages command queued");
+    assert_eq!(cmd1["type"], "append_messages");
+    assert_eq!(cmd1["payload"]["messages"][1]["data"], "Mock direct reply");
+
+    // 2) Two-pass mode with custom preset -> verifies Pass 1 & Pass 2 calls
+    client
+        .post(format!("{base}/api/presets/custom"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "filename": "tp.json",
+            "jsonObject": {
+                "name": "TwoPass Test",
+                "promptTemplate": [
+                    { "type": "plain", "role": "system", "text": "System rules" },
+                    { "type": "description" },
+                    { "type": "chat", "rangeStart": 0, "rangeEnd": "end" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    {
+        relay_state.config.write().await.direct_pipeline_mode = "two_pass".into();
+    }
+    mock_state.requests.lock().unwrap().clear();
+
+    client
+        .post(format!("{base}/api/chat/send"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "text": "Order coffee" }))
+        .send()
+        .await
+        .unwrap();
+
+    let mut got_two_pass_cmd = None;
+    for _ in 0..40 {
+        let poll: Value = client
+            .post(format!("{base}/api/pc/poll"))
+            .header("x-risustand-token", token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if poll["command"].is_object() {
+            got_two_pass_cmd = Some(poll["command"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let cmd2 = got_two_pass_cmd.expect("two-pass command queued");
+    assert_eq!(
+        cmd2["payload"]["messages"][1]["data"],
+        "Polished final prose response."
+    );
+    let captured = mock_state.requests.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+    assert!(captured[0]["messages"]
+        .to_string()
+        .contains("[TWO-PASS DRAFT ENGINE"));
+    assert!(captured[1]["messages"]
+        .to_string()
+        .contains("[TWO-PASS EDITORIAL POLISH"));
+
+    // 3) Reroll queues replace_message_with_swipe
+    {
+        relay_state.config.write().await.direct_pipeline_mode = "single".into();
+    }
+    let reroll_res: Value = client
+        .post(format!("{base}/api/chat/reroll"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "msgIndex": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reroll_res["ok"], true);
+    let mut got_reroll = None;
+    for _ in 0..40 {
+        let poll: Value = client
+            .post(format!("{base}/api/pc/poll"))
+            .header("x-risustand-token", token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if poll["command"].is_object() {
+            got_reroll = Some(poll["command"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        got_reroll.expect("reroll cmd")["type"],
+        "replace_message_with_swipe"
+    );
+
+    // 4) OOC mode redirect via /api/chat/send when toggle_ooc_mode is active
+    {
+        *mock_state.ooc_mode.lock().unwrap() = true;
+        relay_state
+            .config
+            .write()
+            .await
+            .remote_toggle_values
+            .insert("toggle_ooc_mode".into(), "1".into());
+    }
+    let ooc_redirect: Value = client
+        .post(format!("{base}/api/chat/send"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "text": "Summarize scene?" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ooc_redirect["ok"], true);
+    assert_eq!(ooc_redirect["mode"], "ooc_drawer");
+    assert_eq!(ooc_redirect["redirectedToOoc"], true);
+    for _ in 0..40 {
+        if !relay_state.runtime.read().await.direct_generating {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    {
+        *mock_state.ooc_mode.lock().unwrap() = false;
+        relay_state
+            .config
+            .write()
+            .await
+            .remote_toggle_values
+            .remove("toggle_ooc_mode");
+    }
+
+    // 5) Cancel active direct request cleanly
+    client
+        .post(format!("{base}/api/chat/send"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "text": "SLEEP_FOR_CANCEL" }))
+        .send()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let cancel_res: Value = client
+        .post(format!("{base}/api/chat/cancel"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_res["ok"], true);
+    assert_eq!(cancel_res["cancelled"], true);
+    assert_eq!(cancel_res["outcome"], "cancelled");
+    assert!(!relay_state.runtime.read().await.direct_generating);
+
+    handle.abort();
+    mock_h.abort();
+}
+
+#[tokio::test]
+async fn chat_journal_rpc_commit_rollback_restore_and_dismiss() {
+    let dir = temp_test_dir("risustand_p3_journal");
+    let _guard = DirCleanup(dir.clone());
+    let (mock_base, _ms, mock_h) = spawn_mock_openai().await;
+    let token = "tok-journal";
+    let (base, _relay_state, handle) =
+        spawn_relay(&dir, token, false, make_cfg_for_mock(&mock_base)).await;
+    let client = Client::new();
+
+    let pc_chat = Arc::new(Mutex::new(json!({
+        "id": "chat-j1",
+        "name": "Room 1",
+        "message": [
+            { "role": "user", "data": "Hello", "chatId": "m0" },
+            { "role": "char", "data": "Hi", "chatId": "m1" }
+        ]
+    })));
+    let rpc_persisted_flag = Arc::new(Mutex::new(false));
+
+    // Initial poll announces PC bridge + catalog + snapshot
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "catalog": {
+                "pcActiveCharIndex": -1,
+                "characters": [{
+                    "index": 0,
+                    "chaId": "cha-j1",
+                    "name": "Seoyeon",
+                    "chats": [{ "index": 0, "id": "chat-j1", "name": "Room 1", "msgCount": 2, "turnCount": 1 }]
+                }]
+            },
+            "snapshot": {
+                "charIndex": 0,
+                "chatIndex": 0,
+                "chatUuid": "chat-j1",
+                "charName": "Seoyeon",
+                "chatName": "Room 1",
+                "totalMessages": 2,
+                "charContext": { "charId": "cha-j1", "name": "Seoyeon" },
+                "messages": [
+                    { "index": 0, "role": "user", "raw": "Hello", "chatId": "m0" },
+                    { "index": 1, "role": "char", "raw": "Hi", "chatId": "m1" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Background PC RPC worker servicing db.getCharacter, db.getChat, db.setChat
+    let rpc_base = base.clone();
+    let rpc_chat = pc_chat.clone();
+    let rpc_flag = rpc_persisted_flag.clone();
+    let rpc_worker = tokio::spawn(async move {
+        let cli = Client::new();
+        loop {
+            let wait_res = cli
+                .post(format!("{rpc_base}/api/pc/rpc-wait"))
+                .header("x-risustand-token", token)
+                .json(&json!({ "timeoutMs": 5000 }))
+                .send()
+                .await;
+            let Ok(resp) = wait_res else { break };
+            let Ok(v) = resp.json::<Value>().await else {
+                break;
+            };
+            let calls = v["calls"].as_array().cloned().unwrap_or_default();
+            for call in calls {
+                let id = call["id"].as_str().unwrap_or("").to_string();
+                let op = call["op"].as_str().unwrap_or("");
+                let result = match op {
+                    "db.getCharacter" => json!({ "chaId": "cha-j1", "name": "Seoyeon" }),
+                    "db.getChat" => rpc_chat.lock().unwrap().clone(),
+                    "db.setChat" => {
+                        let new_chat = call["args"][2].clone();
+                        *rpc_chat.lock().unwrap() = new_chat;
+                        let p = *rpc_flag.lock().unwrap();
+                        json!({ "ok": true, "persistedToDisk": p })
+                    }
+                    _ => Value::Null,
+                };
+                let _ = cli
+                    .post(format!("{rpc_base}/api/pc/rpc-result"))
+                    .header("x-risustand-token", token)
+                    .json(&json!({ "results": [{ "id": id, "ok": true, "value": result }] }))
+                    .send()
+                    .await;
+            }
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Send turn -> commits 4 messages via RPC (persistedToDisk: false)
+    client
+        .post(format!("{base}/api/chat/send"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "text": "New message" }))
+        .send()
+        .await
+        .unwrap();
+
+    for _ in 0..60 {
+        if pc_chat.lock().unwrap()["message"].as_array().unwrap().len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        pc_chat.lock().unwrap()["message"].as_array().unwrap().len(),
+        4
+    );
+
+    // Wait briefly for recordCommit to complete
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Simulate PC rollback (only 2 msgs on PC)
+    *pc_chat.lock().unwrap() = json!({
+        "id": "chat-j1",
+        "name": "Room 1",
+        "message": [
+            { "role": "user", "data": "Hello", "chatId": "m0" },
+            { "role": "char", "data": "Hi", "chatId": "m1" }
+        ]
+    });
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "catalog": {
+                "pcActiveCharIndex": -1,
+                "characters": [{
+                    "index": 0,
+                    "chaId": "cha-j1",
+                    "name": "Seoyeon",
+                    "chats": [{ "index": 0, "id": "chat-j1", "name": "Room 1", "msgCount": 2, "turnCount": 1 }]
+                }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let st1: Value = client
+        .get(format!("{base}/api/chat-journal/status"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st1["rollbacks"].as_array().unwrap().len(), 1);
+    assert_eq!(st1["rollbacks"][0]["missingMessages"], 2);
+    let rb_key = st1["rollbacks"][0]["key"].as_str().unwrap().to_string();
+
+    // Test dismiss first
+    let dis_res: Value = client
+        .post(format!("{base}/api/chat-journal/dismiss"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "key": rb_key }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dis_res["chatPersistence"]["rollbacks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Now test explicit restore (force or fresh rollback)
+    *rpc_persisted_flag.lock().unwrap() = true;
+    let res_restore: Value = client
+        .post(format!("{base}/api/chat-journal/restore"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "key": rb_key }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_restore["ok"], true);
+    assert_eq!(res_restore["persistedToDisk"], true);
+    assert_eq!(
+        pc_chat.lock().unwrap()["message"].as_array().unwrap().len(),
+        4
+    );
+
+    rpc_worker.abort();
+    handle.abort();
+    mock_h.abort();
+}

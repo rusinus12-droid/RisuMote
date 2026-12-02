@@ -1,0 +1,881 @@
+{
+  "rsLogoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" role=\"img\" aria-label=\"RisuStand\"><defs><linearGradient id=\"rs-tile\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0\" stop-color=\"#a86b38\"/><stop offset=\"1\" stop-color=\"#6a3c1a\"/></linearGradient><linearGradient id=\"rs-page\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#fffaf0\"/><stop offset=\"1\" stop-color=\"#f3e3c6\"/></linearGradient></defs><rect width=\"64\" height=\"64\" rx=\"16\" fill=\"url(#rs-tile)\"/><g transform=\"translate(0 -2.5)\"><g fill=\"none\" stroke=\"#f6c66e\" stroke-width=\"3\" stroke-linecap=\"round\"><path d=\"M27.76 20.26 A6 6 0 0 1 36.24 20.26\"/><path d=\"M24.22 16.72 A11 11 0 0 1 39.78 16.72\" opacity=\"0.7\"/></g><path d=\"M32 27C25.5 23 18.5 22.4 13 23.2V41C18.5 40.4 25.5 41.2 32 45Z\" fill=\"url(#rs-page)\"/><path d=\"M32 27C38.5 23 45.5 22.4 51 23.2V41C45.5 40.4 38.5 41.2 32 45Z\" fill=\"url(#rs-page)\"/><path d=\"M32 27V45\" stroke=\"#c99a63\" stroke-width=\"1.4\"/><g fill=\"none\" stroke=\"#fffaf0\" stroke-width=\"3.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M10.5 43.5L32 49L53.5 43.5\"/><path d=\"M32 49V54\"/><path d=\"M25 54H39\"/></g></g></svg>",
+  "rsMarkSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" aria-hidden=\"true\" focusable=\"false\" fill=\"currentColor\"><g transform=\"translate(0 -2.5)\"><g fill=\"none\" stroke=\"currentColor\" stroke-width=\"3\" stroke-linecap=\"round\"><path d=\"M27.76 20.26 A6 6 0 0 1 36.24 20.26\"/><path d=\"M24.22 16.72 A11 11 0 0 1 39.78 16.72\" opacity=\"0.6\"/></g><path d=\"M30.8 26.3C24.6 22.8 18.2 22.3 13 23.2V41C18.5 40.4 24.9 41.1 30.8 44.3Z\"/><path d=\"M33.2 26.3C39.4 22.8 45.8 22.3 51 23.2V41C45.5 40.4 39.1 41.1 33.2 44.3Z\"/><g fill=\"none\" stroke=\"currentColor\" stroke-width=\"3.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M10.5 43.5L32 49L53.5 43.5\"/><path d=\"M32 49V54\"/><path d=\"M25 54H39\"/></g></g></svg>",
+  "aiProviderPresets": [
+    {
+      "id": "openrouter",
+      "label": "OpenRouter",
+      "group": "main",
+      "providerType": "openai_compat",
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "modelsUrl": "https://openrouter.ai/api/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "anthropic/claude-3.7-sonnet",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "ollama_cloud",
+      "label": "Ollama Cloud",
+      "group": "main",
+      "providerType": "openai_compat",
+      "endpoint": "https://ollama.com/v1/chat/completions",
+      "modelsUrl": "https://ollama.com/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "deepseek-v4.1-flash:1017-cloud",
+      "allowEmptyKey": false,
+      "builtinModels": [
+        "deepseek-v4.1-flash:1017-cloud",
+        "glm-5.3:cloud",
+        "glm-5.3-flash:cloud",
+        "hy4:cloud",
+        "kimi-k3.1-pro:cloud",
+        "inkling-2-small:cloud",
+        "minimax-m3:cloud",
+        "beam:cloud",
+        "glm-5.2:cloud",
+        "minimax-m3.1-flash:cloud",
+        "kimi-k2.7-code:cloud",
+        "kimi-k3:cloud",
+        "nemotron-3-ultra:cloud",
+        "mistral-large-4:cloud",
+        "muse-spark-open:cloud",
+        "mimo-v2.6-flash:cloud",
+        "mimo-v2.6-pro:cloud",
+        "gemma4:31b-cloud",
+        "nemotron-3-super:120b",
+        "deepseek-v4-pro:0813-cloud",
+        "kimi-k2.6:cloud",
+        "gpt-oss:120b-cloud"
+      ]
+    },
+    {
+      "id": "openai",
+      "label": "OpenAI",
+      "group": "main",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.openai.com/v1/chat/completions",
+      "modelsUrl": "https://api.openai.com/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "gpt-4.1",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "claude",
+      "label": "Claude / Anthropic",
+      "group": "main",
+      "providerType": "anthropic",
+      "endpoint": "https://api.anthropic.com/v1/messages",
+      "modelsUrl": "https://api.anthropic.com/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "claude-sonnet-4-20250514",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "gemini",
+      "label": "Google Gemini API",
+      "group": "main",
+      "providerType": "gemini",
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta",
+      "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/models",
+      "modelsPath": "/v1beta/models",
+      "defaultModel": "gemini-2.5-pro",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "deepseek",
+      "label": "DeepSeek",
+      "group": "main",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.deepseek.com/chat/completions",
+      "modelsUrl": "https://api.deepseek.com/models",
+      "modelsPath": "/models",
+      "defaultModel": "deepseek-chat",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "kimi",
+      "label": "Kimi / Moonshot AI",
+      "group": "main",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.moonshot.ai/v1/chat/completions",
+      "modelsUrl": "https://api.moonshot.ai/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "kimi-k2.5",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "nanogpt",
+      "label": "NanoGPT",
+      "group": "main",
+      "providerType": "openai_compat",
+      "endpoint": "https://nano-gpt.com/api/v1/chat/completions",
+      "modelsUrl": "https://nano-gpt.com/api/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "ollama",
+      "label": "Ollama (로컬)",
+      "group": "main",
+      "providerType": "openai_compat",
+      "endpoint": "http://localhost:11434/v1/chat/completions",
+      "modelsUrl": "http://localhost:11434/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "",
+      "allowEmptyKey": true
+    },
+    {
+      "id": "lmstudio",
+      "label": "LM Studio (로컬)",
+      "group": "main",
+      "providerType": "openai_compat",
+      "endpoint": "http://localhost:1234/v1/chat/completions",
+      "modelsUrl": "http://localhost:1234/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "",
+      "allowEmptyKey": true
+    },
+    {
+      "id": "together",
+      "label": "Together AI",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.together.xyz/v1/chat/completions",
+      "modelsUrl": "https://api.together.xyz/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "fireworks",
+      "label": "Fireworks AI",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.fireworks.ai/inference/v1/chat/completions",
+      "modelsUrl": "https://api.fireworks.ai/inference/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "cerebras",
+      "label": "Cerebras",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.cerebras.ai/v1/chat/completions",
+      "modelsUrl": "https://api.cerebras.ai/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "siliconflow",
+      "label": "SiliconFlow",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.siliconflow.com/v1/chat/completions",
+      "modelsUrl": "https://api.siliconflow.com/v1/models?sub_type=chat",
+      "modelsPath": "/models?sub_type=chat",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "novita",
+      "label": "Novita AI",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.novita.ai/openai/v1/chat/completions",
+      "modelsUrl": "https://api.novita.ai/openai/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "novita-coding",
+      "label": "Novita Coding",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.novita.ai/openai/v1/chat/completions",
+      "modelsUrl": "https://api.novita.ai/openai/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "arliai",
+      "label": "ArliAI",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.arliai.com/v1/chat/completions",
+      "modelsUrl": "https://api.arliai.com/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "featherless",
+      "label": "Featherless AI",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.featherless.ai/v1/chat/completions",
+      "modelsUrl": "https://api.featherless.ai/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "venice-ai",
+      "label": "Venice AI",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.venice.ai/api/v1/chat/completions",
+      "modelsUrl": "https://api.venice.ai/api/v1/models?type=text",
+      "modelsPath": "/models?type=text",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "vercel-ai",
+      "label": "Vercel AI Gateway",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://ai-gateway.vercel.sh/v1/chat/completions",
+      "modelsUrl": "https://ai-gateway.vercel.sh/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "cloudflare-ai-gateway",
+      "label": "Cloudflare AI Gateway",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "crofai",
+      "label": "CrofAI",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://ai.nahcrof.com/v1/chat/completions",
+      "modelsUrl": "https://ai.nahcrof.com/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "digitalocean",
+      "label": "DigitalOcean Gradient AI",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://inference.do-ai.run/v1/chat/completions",
+      "modelsUrl": "https://inference.do-ai.run/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "heroku-us",
+      "label": "Heroku Managed Inference (US)",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://us.inference.heroku.com/v1/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "heroku-eu",
+      "label": "Heroku Managed Inference (EU)",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://eu.inference.heroku.com/v1/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "lightning-ai",
+      "label": "Lightning AI",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://lightning.ai/api/v1/chat/completions",
+      "modelsUrl": "https://lightning.ai/api/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "llm-gateway",
+      "label": "LLM Gateway",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.llmgateway.io/v1/chat/completions",
+      "modelsUrl": "https://api.llmgateway.io/v1/models?exclude_deprecated=true",
+      "modelsPath": "/models?exclude_deprecated=true",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "neuralwatt",
+      "label": "Neuralwatt",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.neuralwatt.com/v1/chat/completions",
+      "modelsUrl": "https://api.neuralwatt.com/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "opencode-go",
+      "label": "OpenCode Go",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://opencode.ai/zen/go/v1/chat/completions",
+      "modelsUrl": "https://opencode.ai/zen/go/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "synthetic",
+      "label": "Synthetic",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.synthetic.new/v1/chat/completions",
+      "modelsUrl": "https://api.synthetic.new/v1/models",
+      "modelsPath": "/models",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "z-ai",
+      "label": "Z.ai",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.z.ai/api/paas/v4/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "z-ai-coding",
+      "label": "Z.ai Coding Plan",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.z.ai/api/coding/paas/v4/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "xiaomi-mimo",
+      "label": "Xiaomi MiMo",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.xiaomimimo.com/v1/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "xiaomi-mimo-token-plan-cn",
+      "label": "Xiaomi MiMo Token Plan (China)",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://token-plan-cn.xiaomimimo.com/v1/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "xiaomi-mimo-token-plan-sgp",
+      "label": "Xiaomi MiMo Token Plan (Singapore)",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://token-plan-sgp.xiaomimimo.com/v1/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "xiaomi-mimo-token-plan-ams",
+      "label": "Xiaomi MiMo Token Plan (Europe)",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://token-plan-ams.xiaomimimo.com/v1/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "copilot",
+      "label": "GitHub Copilot",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "https://api.githubcopilot.com/chat/completions",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "",
+      "allowEmptyKey": false
+    },
+    {
+      "id": "custom",
+      "label": "커스텀 (직접 입력)",
+      "group": "direct",
+      "providerType": "openai_compat",
+      "endpoint": "",
+      "modelsUrl": "",
+      "modelsPath": "/v1/models",
+      "defaultModel": "",
+      "allowEmptyKey": true
+    }
+  ],
+  "emptyInputContinueText": "직전 상황을 이어서 묘사하세요.",
+  "ttsVoiceGroups": [
+    {
+      "id": "fish",
+      "label": "🐟 Fish Audio"
+    },
+    {
+      "id": "openai",
+      "label": "🤖 OpenAI"
+    },
+    {
+      "id": "qwen",
+      "label": "🎙️ Qwen3-TTS"
+    }
+  ],
+  "ttsBuiltinVoiceReferences": {
+    "fish": [],
+    "openai": [
+      {
+        "id": "alloy",
+        "label": "Alloy · 중성/균형 (OpenAI)",
+        "gender": "neutral",
+        "source": "builtin"
+      },
+      {
+        "id": "ash",
+        "label": "Ash · 남성/차분 (OpenAI)",
+        "gender": "male",
+        "source": "builtin"
+      },
+      {
+        "id": "ballad",
+        "label": "Ballad · 남성/부드러움 (OpenAI)",
+        "gender": "male",
+        "source": "builtin"
+      },
+      {
+        "id": "coral",
+        "label": "Coral · 여성/따뜻함 (OpenAI)",
+        "gender": "female",
+        "source": "builtin"
+      },
+      {
+        "id": "echo",
+        "label": "Echo · 남성/중저음 (OpenAI)",
+        "gender": "male",
+        "source": "builtin"
+      },
+      {
+        "id": "fable",
+        "label": "Fable · 중성/서사적 (OpenAI)",
+        "gender": "neutral",
+        "source": "builtin"
+      },
+      {
+        "id": "nova",
+        "label": "Nova · 여성/밝고 선명 (OpenAI)",
+        "gender": "female",
+        "source": "builtin"
+      },
+      {
+        "id": "onyx",
+        "label": "Onyx · 남성/낮고 중후 (OpenAI)",
+        "gender": "male",
+        "source": "builtin"
+      },
+      {
+        "id": "sage",
+        "label": "Sage · 여성/지적·차분 (OpenAI)",
+        "gender": "female",
+        "source": "builtin"
+      },
+      {
+        "id": "shimmer",
+        "label": "Shimmer · 여성/맑고 부드러움 (OpenAI)",
+        "gender": "female",
+        "source": "builtin"
+      },
+      {
+        "id": "verse",
+        "label": "Verse · 남성/표현력 (OpenAI)",
+        "gender": "male",
+        "source": "builtin"
+      }
+    ],
+    "qwen": [
+      {
+        "id": "Sohee",
+        "label": "Sohee · 소희 / 한국어 여성 (Qwen3)",
+        "gender": "female",
+        "source": "builtin"
+      },
+      {
+        "id": "Vivian",
+        "label": "Vivian · 여성 (Qwen3)",
+        "gender": "female",
+        "source": "builtin"
+      },
+      {
+        "id": "Serena",
+        "label": "Serena · 여성 (Qwen3)",
+        "gender": "female",
+        "source": "builtin"
+      },
+      {
+        "id": "Ono_Anna",
+        "label": "Ono_Anna · 일본어 여성 (Qwen3)",
+        "gender": "female",
+        "source": "builtin"
+      },
+      {
+        "id": "Ryan",
+        "label": "Ryan · 남성 (Qwen3)",
+        "gender": "male",
+        "source": "builtin"
+      },
+      {
+        "id": "Aiden",
+        "label": "Aiden · 남성 (Qwen3)",
+        "gender": "male",
+        "source": "builtin"
+      },
+      {
+        "id": "Dylan",
+        "label": "Dylan · 남성 (Qwen3)",
+        "gender": "male",
+        "source": "builtin"
+      },
+      {
+        "id": "Uncle_Fu",
+        "label": "Uncle_Fu · 중년 남성 (Qwen3)",
+        "gender": "male",
+        "source": "builtin"
+      },
+      {
+        "id": "Eric",
+        "label": "Eric · 남성 (Qwen3)",
+        "gender": "male",
+        "source": "builtin"
+      }
+    ]
+  },
+  "ttsToneTagPresets": [
+    {
+      "value": "calm",
+      "label": "calm · 차분함",
+      "category": "emotion"
+    },
+    {
+      "value": "soft",
+      "label": "soft · 부드러움",
+      "category": "emotion"
+    },
+    {
+      "value": "gentle",
+      "label": "gentle · 다정함",
+      "category": "emotion"
+    },
+    {
+      "value": "happy",
+      "label": "happy · 기쁨 · 밝음",
+      "category": "emotion"
+    },
+    {
+      "value": "excited",
+      "label": "excited · 들뜸 · 신남",
+      "category": "emotion"
+    },
+    {
+      "value": "cheerful",
+      "label": "cheerful · 경쾌함",
+      "category": "emotion"
+    },
+    {
+      "value": "sad",
+      "label": "sad · 슬픔",
+      "category": "emotion"
+    },
+    {
+      "value": "melancholic",
+      "label": "melancholic · 우울 · 쓸쓸함",
+      "category": "emotion"
+    },
+    {
+      "value": "angry",
+      "label": "angry · 화남 · 격앙",
+      "category": "emotion"
+    },
+    {
+      "value": "cold",
+      "label": "cold · 차가움 · 냉소",
+      "category": "emotion"
+    },
+    {
+      "value": "nervous",
+      "label": "nervous · 긴장 · 불안",
+      "category": "emotion"
+    },
+    {
+      "value": "shy",
+      "label": "shy · 수줍음",
+      "category": "emotion"
+    },
+    {
+      "value": "fearful",
+      "label": "fearful · 두려움",
+      "category": "emotion"
+    },
+    {
+      "value": "surprised",
+      "label": "surprised · 놀람",
+      "category": "emotion"
+    },
+    {
+      "value": "sarcastic",
+      "label": "sarcastic · 비꼼 · 빈정거림",
+      "category": "emotion"
+    },
+    {
+      "value": "serious",
+      "label": "serious · 진지함",
+      "category": "emotion"
+    },
+    {
+      "value": "confident",
+      "label": "confident · 자신감 · 당당함",
+      "category": "emotion"
+    },
+    {
+      "value": "playful",
+      "label": "playful · 장난스러움",
+      "category": "emotion"
+    },
+    {
+      "value": "affectionate",
+      "label": "affectionate · 애정 어린",
+      "category": "emotion"
+    },
+    {
+      "value": "whispering",
+      "label": "whispering · 속삭임",
+      "category": "delivery"
+    },
+    {
+      "value": "quiet",
+      "label": "quiet · 조용함 · 낮은 목소리",
+      "category": "delivery"
+    },
+    {
+      "value": "softly",
+      "label": "softly · 나지막이",
+      "category": "delivery"
+    },
+    {
+      "value": "sighing",
+      "label": "sighing · 한숨 섞인",
+      "category": "delivery"
+    },
+    {
+      "value": "breathless",
+      "label": "breathless · 숨 가쁜",
+      "category": "delivery"
+    },
+    {
+      "value": "shouting",
+      "label": "shouting · 외침 · 큰소리",
+      "category": "delivery"
+    },
+    {
+      "value": "hesitant",
+      "label": "hesitant · 망설임",
+      "category": "delivery"
+    },
+    {
+      "value": "tired",
+      "label": "tired · 피곤함 · 나른함",
+      "category": "delivery"
+    }
+  ],
+  "ttsSpeechModelSpecs": {
+    "fish_s2": {
+      "id": "fish_s2",
+      "voiceGroup": "fish",
+      "deliveryMode": "inline_tag",
+      "tagSyntax": "brackets",
+      "label": "Fish Audio S2 ([대괄호] 감정·발성 태그)",
+      "recommendedTags": [
+        "calm",
+        "soft",
+        "gentle",
+        "happy",
+        "cheerful",
+        "excited",
+        "sad",
+        "melancholic",
+        "angry",
+        "cold",
+        "nervous",
+        "shy",
+        "fearful",
+        "surprised",
+        "sarcastic",
+        "serious",
+        "confident",
+        "playful",
+        "affectionate",
+        "whispering",
+        "quiet",
+        "softly",
+        "sighing",
+        "breathless",
+        "shouting",
+        "hesitant",
+        "tired",
+        "laughing",
+        "chuckling",
+        "crying",
+        "soft tone"
+      ],
+      "llmGuide": "Target TTS model is Fish Audio S2 (supports inline [tag] bracket cues). For each segment, put 1-2 short English emotion/delivery cues in `tone` reflecting the character's personality and line emotion (e.g. \"playful\", \"shy\", \"whispering\", \"soft tone\", \"sighing\", \"chuckling\") WITHOUT brackets — the backend prepends [...]. NEVER put [tag] inside `text`. Keep `instruction` brief or empty."
+    },
+    "fish_s1": {
+      "id": "fish_s1",
+      "voiceGroup": "fish",
+      "deliveryMode": "inline_tag",
+      "tagSyntax": "parens",
+      "label": "Fish Audio S1 ((소괄호) 감정·발성 태그)",
+      "recommendedTags": [
+        "angry",
+        "sad",
+        "disdainful",
+        "excited",
+        "surprised",
+        "satisfied",
+        "anxious",
+        "delighted",
+        "scared",
+        "worried",
+        "indifferent",
+        "upset",
+        "impatient",
+        "nervous",
+        "guilty",
+        "scornful",
+        "frustrated",
+        "depressed",
+        "panicked",
+        "furious",
+        "empathetic",
+        "embarrassed",
+        "reluctant",
+        "disgusted",
+        "moved",
+        "proud",
+        "relaxed",
+        "grateful",
+        "confident",
+        "interested",
+        "curious",
+        "confused",
+        "joyful",
+        "whispering",
+        "shouting",
+        "soft tone",
+        "sighing",
+        "laughing",
+        "chuckling",
+        "sobbing",
+        "panting"
+      ],
+      "llmGuide": "Target TTS model is Fish Audio S1 (fixed (tag) parenthesis cue vocabulary). Choose `tone` strictly from the Fish S1 vocabulary (e.g. \"joyful\", \"relaxed\", \"soft tone\", \"whispering\", \"embarrassed\", \"scornful\", \"sighing\", \"laughing\") WITHOUT parentheses — the backend prepends (...). NEVER put (tag) or [tag] inside `text`. Keep `instruction` brief or empty."
+    },
+    "fish_plain": {
+      "id": "fish_plain",
+      "voiceGroup": "fish",
+      "deliveryMode": "none",
+      "tagSyntax": "none",
+      "label": "Fish Audio (태그 삽입 비활성)",
+      "recommendedTags": [
+        "calm",
+        "soft",
+        "happy",
+        "sad",
+        "angry",
+        "whispering"
+      ],
+      "llmGuide": "Inline tags are disabled for this Fish setup. Do NOT embed [tag] or (tag) inside `text`. Optionally put a simple emotion keyword in `tone` for metadata only."
+    },
+    "openai_tts": {
+      "id": "openai_tts",
+      "voiceGroup": "openai",
+      "deliveryMode": "instruction",
+      "tagSyntax": "instruction",
+      "label": "OpenAI TTS (instructions 발성·연기 지시문)",
+      "recommendedTags": [
+        "calm",
+        "warm",
+        "playful",
+        "gentle",
+        "whispering",
+        "serious",
+        "sarcastic",
+        "sad",
+        "angry",
+        "nervous",
+        "excited"
+      ],
+      "llmGuide": "Target TTS model is OpenAI TTS (gpt-4o-mini-tts), which uses a separate `instructions` acting parameter instead of inline bracket tags. NEVER write [tag] or (tag) inside `text` (OpenAI reads bracketed words aloud!). Instead, write a concise 1-sentence English voice acting direction in `instruction` describing vocal tone, personality attitude, emotion, and pacing (e.g. \"Warm, teasing female voice; speak lightly with amused energy and slightly brisk pace.\"), plus a 1-word mood in `tone`."
+    },
+    "qwen3_tts": {
+      "id": "qwen3_tts",
+      "voiceGroup": "qwen",
+      "deliveryMode": "instruction",
+      "tagSyntax": "instruction",
+      "label": "Qwen3-TTS (instructions 감정·말투 지시문)",
+      "recommendedTags": [
+        "calm",
+        "warm",
+        "playful",
+        "gentle",
+        "whispering",
+        "serious",
+        "sarcastic",
+        "sad",
+        "angry",
+        "nervous",
+        "excited",
+        "shy"
+      ],
+      "llmGuide": "Target TTS model is Qwen3-TTS (/v1/audio/speech with `instructions` style prompt). NEVER put [tag] or (tag) inside `text` (it would be spoken aloud!). Instead, write a concise natural-language vocal acting direction in `instruction` (Korean or English) describing the character's personality-driven timbre, emotion, and delivery pace (e.g. \"밝고 장난기 어린 한국어 여성 목소리, 살짝 들뜬 어조로 자연스럽게 말하기\"), plus a short emotion keyword in `tone`."
+    }
+  },
+  "expectedSha256Port8787V130": "ed1561a8244d67d96ab54a5a75e22ca1c2b5cdcf3c7576847cccb20361f8cb66"
+}

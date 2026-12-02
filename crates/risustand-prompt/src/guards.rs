@@ -1,0 +1,2132 @@
+//! History selection/normalization, post-chat hoisting, Araya/Hayaku contracts,
+//! sliding tag restoration, two-pass draft/polish prompts, and deterministic guards.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use regress::Regex;
+use risustand_core::config::normalize_direct_history_mode;
+use serde_json::Value;
+
+use crate::cbs::{tail_chars, truncate_chars};
+use crate::lorebook::{escape_regexp_str, regex_replace_all};
+use crate::ooc::{
+    filter_ooc_turns_from_history, is_emoji_status_bracket_line, strip_aux_blocks_from_prose,
+    ChatHistoryMessage,
+};
+use crate::types::{
+    DraftAuditIssue, DraftAuditResult, ForeignLanguageLeaks, PresetData, PromptMessage,
+    TwoPassDraftInput,
+};
+
+const SLIDING_TAG_EXCLUDE: &[&str] = &["thinking", "thoughts", "thought", "reasoning", "analysis"];
+
+pub const LEAVE_HAYAKU_FOOTER_REPLACEMENT: &str =
+    "Place the entire HAYAKU packet AFTER </statusdata> and any character-card status line (at the very bottom of the response).";
+
+pub const MEDIA_EXT_PATTERN: &str = r"\.(webp|png|jpe?g|gif|mp4|webm|avi|m4p|m4v|mp3|wav|ogg)$";
+
+pub const COMMON_KO_LOAN_ABBREVS: &[&str] = &[
+    "cm", "mm", "kg", "km", "ml", "cc", "px", "ms", "ok", "vs", "am", "pm", "no", "ex", "id", "tv",
+    "pc", "dm", "sns", "sms", "ai", "rp", "cg", "hp", "mp", "bg", "bgm", "ost", "mv", "cf", "url",
+    "usb", "led", "atm", "qr", "pdf", "gps", "cctv", "wifi", "tmi", "mbti", "ptsd", "adhd", "asmr",
+    "ooc", "hud", "npc", "vip", "ceo", "pd", "mc", "dj",
+];
+
+pub const CAPITALIZED_EN_PROSE_LEAKS: &[&str] = &[
+    "Suddenly",
+    "Slowly",
+    "Quietly",
+    "Softly",
+    "Finally",
+    "Really",
+    "Never",
+    "Always",
+    "Still",
+    "Just",
+    "Then",
+    "When",
+    "Where",
+    "What",
+    "Why",
+    "How",
+    "Because",
+    "Although",
+    "However",
+    "Actually",
+    "Wait",
+    "Stop",
+    "Please",
+    "Sorry",
+    "Here",
+    "There",
+    "Inside",
+    "Outside",
+    "Before",
+    "After",
+    "Again",
+    "Almost",
+    "Already",
+    "Nothing",
+    "Something",
+    "Everything",
+    "Someone",
+    "Anyone",
+    "Everyone",
+    "He",
+    "She",
+    "His",
+    "Her",
+    "They",
+    "Their",
+    "The",
+    "This",
+    "That",
+    "With",
+    "From",
+    "Into",
+    "Onto",
+    "Through",
+    "Without",
+];
+
+/// Selects history turns respecting KV-cache boundary alignment (`chunked`, `full`, `sliding_30`).
+pub fn select_cache_friendly_history(
+    messages: &[ChatHistoryMessage],
+    mode: &str,
+    max_msgs: usize,
+    chunk_step: usize,
+    full_limit: usize,
+) -> Vec<ChatHistoryMessage> {
+    let norm_mode = normalize_direct_history_mode(mode);
+    if norm_mode == "sliding_30" {
+        let start = messages.len().saturating_sub(max_msgs);
+        return messages[start..].to_vec();
+    }
+    if norm_mode == "full" {
+        let start = messages.len().saturating_sub(full_limit);
+        return messages[start..].to_vec();
+    }
+    if messages.len() <= max_msgs {
+        return messages.to_vec();
+    }
+    let min_cut_pos = messages.len() - max_msgs;
+    let step = chunk_step.max(1);
+    let max_cut_pos = messages.len() - max_msgs.saturating_sub(step).max(2);
+    let end_pos = max_cut_pos.min(messages.len().saturating_sub(1));
+    for (pos, m) in messages
+        .iter()
+        .enumerate()
+        .take(end_pos + 1)
+        .skip(min_cut_pos)
+    {
+        let ref_idx = m.index.unwrap_or(pos);
+        if ref_idx.is_multiple_of(step) {
+            return messages[pos..].to_vec();
+        }
+    }
+    messages[min_cut_pos..].to_vec()
+}
+
+/// Normalizes raw RisuAI `chatObj.message` JSON items into [`ChatHistoryMessage`] turns.
+pub fn normalize_chat_obj_messages_for_history(
+    raw_messages: &[Value],
+    before_index: Option<usize>,
+) -> Vec<ChatHistoryMessage> {
+    let limit = before_index.unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    for (idx, item) in raw_messages.iter().enumerate() {
+        if idx >= limit {
+            break;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("disabled").and_then(Value::as_bool) == Some(true)
+            || obj.get("isComment").and_then(Value::as_bool) == Some(true)
+            || obj.get("isFirstMessage").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let data = obj
+            .get("data")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let role_raw = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_user = role_raw == "user";
+        if data.trim().is_empty() && !is_user {
+            continue;
+        }
+        let chat_id = obj
+            .get("chatId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        out.push(ChatHistoryMessage {
+            index: Some(idx),
+            role: if is_user {
+                "user".to_string()
+            } else {
+                "char".to_string()
+            },
+            raw: Some(data.clone()),
+            text: Some(data),
+            chat_id,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// Maps model family name to Leave preset's `toggle_model_adapter` code (`1`..`4`).
+pub fn detect_leave_model_adapter_code(model_name: &str) -> &'static str {
+    let m = model_name.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return "";
+    }
+    if m.contains("claude") || m.contains("anthropic") {
+        return "1";
+    }
+    if m.contains("gemini") || m.contains("gemma") {
+        return "2";
+    }
+    let openai_re =
+        Regex::with_flags(r"(?:^|/|\b)(?:gpt[-_.]|o[134](?:[-_]|$)|chatgpt)", "i").expect("re");
+    if openai_re.find(&m).is_some() {
+        return "3";
+    }
+    if m.contains("deepseek") {
+        return "4";
+    }
+    ""
+}
+
+/// Reconciles conflicting Leave footer vs Hayaku side-write packet placement rules.
+pub fn reconcile_leave_hayaku_footer_contract(messages: &[PromptMessage]) -> Vec<PromptMessage> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    let has_leave_re =
+        Regex::with_flags(r"\[LEAVE FINAL EXECUTION CHECK\b|<statusdata>", "i").expect("re");
+    let has_step3_re =
+        Regex::with_flags(r"STEP 3\s*—\s*CHARACTER-CARD STATUS LINE|LEAVE HUD", "i").expect("re");
+    let has_leave_footer = messages.iter().any(|m| {
+        has_leave_re.find(&m.content).is_some() && has_step3_re.find(&m.content).is_some()
+    });
+    if !has_leave_footer {
+        return messages.to_vec();
+    }
+
+    let hayaku_re = Regex::with_flags(r"HAYAKU|HAYAKU_STATE_PACKET", "i").expect("re");
+    let status_tag_re = Regex::with_flags(r"</?statusdata>", "i").expect("re");
+    let re1 = Regex::with_flags(
+        r"IMMEDIATELY BEFORE </statusdata>\.\s*FINAL CONTENT MUST END WITH:\s*</statusdata>",
+        "i",
+    )
+    .expect("re");
+    let re2 = Regex::with_flags(
+        r"(?:place|emit|output|put|append)\b[^.\n]*?\binside\s*<statusdata>[^.\n]*?</statusdata>",
+        "i",
+    )
+    .expect("re");
+    let re3 = Regex::with_flags(r"FINAL CONTENT MUST END WITH:\s*</statusdata>", "i").expect("re");
+
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        if hayaku_re.find(&m.content).is_none() || status_tag_re.find(&m.content).is_none() {
+            out.push(m.clone());
+            continue;
+        }
+        let s1 = regex_replace_all(&re1, &m.content, LEAVE_HAYAKU_FOOTER_REPLACEMENT);
+        let mut next = regex_replace_all(&re2, &s1, LEAVE_HAYAKU_FOOTER_REPLACEMENT);
+        if next == m.content {
+            next = regex_replace_all(
+                &re3,
+                &m.content,
+                "FINAL CONTENT MUST END WITH THE HAYAKU PACKET AFTER </statusdata> AND ANY STATUS LINE",
+            );
+        }
+        let mut copy = m.clone();
+        copy.content = next;
+        out.push(copy);
+    }
+    out
+}
+
+fn strip_all_xml_tags_normalized(text: &str) -> String {
+    let re_tag = Regex::new(r"<[^>]+>").expect("re");
+    let re_ws = Regex::new(r"\s+").expect("re");
+    let no_tags = regex_replace_all(&re_tag, text, " ");
+    regex_replace_all(&re_ws, &no_tags, " ").trim().to_string()
+}
+
+fn extract_xml_tag_names(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let re = Regex::new(r"<([a-zA-Z][a-zA-Z0-9_-]*)(?=[\s>/])[^>]*\/?>").expect("re");
+    for m in re.find_iter(text) {
+        if let Some(range) = m.group(1) {
+            let tag = text[range].to_ascii_lowercase();
+            if !tag.is_empty() && !SLIDING_TAG_EXCLUDE.contains(&tag.as_str()) {
+                out.insert(tag);
+            }
+        }
+    }
+    out
+}
+
+fn remove_tag_names_from_text(text: &str, tag_names: &BTreeSet<String>) -> String {
+    let mut out = text.to_string();
+    for tag in tag_names {
+        let esc = escape_regexp_str(tag);
+        let paired_pat = format!(r"<{esc}\b[^>]*>[\s\S]*?</{esc}\s*>");
+        let single_pat = format!(r"<{esc}\b[^>]*/?>");
+        if let Ok(re_paired) = Regex::with_flags(&paired_pat, "i") {
+            out = regex_replace_all(&re_paired, &out, "");
+        }
+        if let Ok(re_single) = Regex::with_flags(&single_pat, "i") {
+            out = regex_replace_all(&re_single, &out, "");
+        }
+    }
+    out
+}
+
+fn normalize_paragraph_spacing(text: &str) -> String {
+    let unix = text.replace("\r\n", "\n");
+    let re_nl = Regex::new(r"\n{3,}").expect("re");
+    regex_replace_all(&re_nl, &unix, "\n\n").trim().to_string()
+}
+
+/// Restores custom inline/status tags stripped from older assistant turns by sliding-window module scripts,
+/// preserving prefix KV cache.
+pub fn restore_sliding_stripped_assistant_tags(
+    pre_edit_messages: &[PromptMessage],
+    post_edit_messages: &[PromptMessage],
+) -> Vec<PromptMessage> {
+    if pre_edit_messages.is_empty() || post_edit_messages.is_empty() {
+        return post_edit_messages.to_vec();
+    }
+
+    let pre_assts: Vec<(usize, &PromptMessage)> = pre_edit_messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "assistant")
+        .collect();
+    let post_assts: Vec<(usize, &PromptMessage)> = post_edit_messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "assistant")
+        .collect();
+    if pre_assts.len() < 2 || post_assts.len() < 2 {
+        return post_edit_messages.to_vec();
+    }
+
+    let mut memo_to_pre_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, (_, m)) in pre_assts.iter().enumerate() {
+        if let Some(memo) = m.memo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            memo_to_pre_idx.entry(memo.to_string()).or_insert(i);
+        }
+    }
+
+    let mut used_pre = BTreeSet::new();
+    let mut seq_cursor = 0usize;
+    struct MsgPair<'a> {
+        pre: &'a PromptMessage,
+        post: &'a PromptMessage,
+        post_msg_idx: usize,
+    }
+    let mut pairs: Vec<MsgPair<'_>> = Vec::new();
+    let pre_norm_cache: Vec<String> = pre_assts
+        .iter()
+        .map(|(_, m)| strip_all_xml_tags_normalized(&m.content))
+        .collect();
+
+    for (post_msg_idx, post_msg) in post_assts {
+        let mut matched_pre_idx: Option<usize> = None;
+        if let Some(memo) = post_msg
+            .memo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(&cand) = memo_to_pre_idx.get(memo) {
+                if !used_pre.contains(&cand) {
+                    matched_pre_idx = Some(cand);
+                }
+            }
+        }
+        if matched_pre_idx.is_none() {
+            let post_norm = strip_all_xml_tags_normalized(&post_msg.content);
+            for (j, pre_norm) in pre_norm_cache.iter().enumerate().skip(seq_cursor) {
+                if !used_pre.contains(&j) && pre_norm == &post_norm {
+                    matched_pre_idx = Some(j);
+                    break;
+                }
+            }
+            if matched_pre_idx.is_none() && post_norm.chars().count() >= 24 {
+                let probe = truncate_chars(&post_norm, 40);
+                for (j, pre_norm) in pre_norm_cache.iter().enumerate().skip(seq_cursor) {
+                    if used_pre.contains(&j) {
+                        continue;
+                    }
+                    let pre_probe = truncate_chars(pre_norm, 40);
+                    if pre_norm.contains(probe)
+                        || (pre_norm.chars().count() >= 24 && post_norm.contains(pre_probe))
+                    {
+                        matched_pre_idx = Some(j);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(idx) = matched_pre_idx {
+            used_pre.insert(idx);
+            seq_cursor = seq_cursor.max(idx + 1);
+            pairs.push(MsgPair {
+                pre: pre_assts[idx].1,
+                post: post_msg,
+                post_msg_idx,
+            });
+        }
+    }
+
+    if pairs.len() < 2 {
+        return post_edit_messages.to_vec();
+    }
+
+    let mut system_tag_schemas = BTreeSet::new();
+    for m in post_edit_messages {
+        if m.role == "system" {
+            for t in extract_xml_tag_names(&m.content) {
+                system_tag_schemas.insert(t);
+            }
+        }
+    }
+
+    let last_idx = pairs.len() - 1;
+    #[derive(Default)]
+    struct TagStat {
+        kept_indices: Vec<usize>,
+        stripped_indices: Vec<usize>,
+        pre_had_on_last: bool,
+        post_kept_on_last: bool,
+    }
+    let mut tag_stats: BTreeMap<String, TagStat> = BTreeMap::new();
+    for (p, pair) in pairs.iter().enumerate() {
+        let pre_tags = extract_xml_tag_names(&pair.pre.content);
+        for tag in pre_tags {
+            let present_in_post =
+                Regex::with_flags(&format!(r"<{}(?=[\s>/])", escape_regexp_str(&tag)), "i")
+                    .is_ok_and(|re| re.find(&pair.post.content).is_some());
+            let st = tag_stats.entry(tag).or_default();
+            if p == last_idx {
+                st.pre_had_on_last = true;
+            }
+            if present_in_post {
+                st.kept_indices.push(p);
+                if p == last_idx {
+                    st.post_kept_on_last = true;
+                }
+            } else {
+                st.stripped_indices.push(p);
+            }
+        }
+    }
+
+    let any_tag_kept_on_last = tag_stats
+        .values()
+        .any(|st| st.kept_indices.contains(&last_idx));
+    let mut sliding_tags = BTreeSet::new();
+    for (tag, st) in &tag_stats {
+        if st.stripped_indices.is_empty() {
+            continue;
+        }
+        if st.pre_had_on_last && !st.post_kept_on_last {
+            continue;
+        }
+        let max_kept = st.kept_indices.iter().copied().max();
+        let max_stripped = st.stripped_indices.iter().copied().max().unwrap_or(0);
+        if max_kept.is_some_and(|mk| mk > max_stripped) {
+            sliding_tags.insert(tag.clone());
+            continue;
+        }
+        if st.stripped_indices.iter().all(|&idx| idx < last_idx)
+            && !st.pre_had_on_last
+            && system_tag_schemas.contains(tag)
+            && (any_tag_kept_on_last || tag.contains('-'))
+        {
+            sliding_tags.insert(tag.clone());
+        }
+    }
+
+    if sliding_tags.is_empty() {
+        return post_edit_messages.to_vec();
+    }
+
+    let sliding_alt = sliding_tags
+        .iter()
+        .map(|s| escape_regexp_str(s))
+        .collect::<Vec<_>>()
+        .join("|");
+    let sliding_token_pat = format!(
+        r"<(?:{sliding_alt})\b[^>]*>[\s\S]*?</(?:{sliding_alt})\s*>|<(?:{sliding_alt})\b[^>]*/?>"
+    );
+    let Ok(sliding_token_re) = Regex::with_flags(&sliding_token_pat, "i") else {
+        return post_edit_messages.to_vec();
+    };
+    let head_tag_re = Regex::new(r"^<([a-zA-Z][a-zA-Z0-9_-]*)").expect("re");
+
+    let mut out = post_edit_messages.to_vec();
+    for pair in &pairs {
+        let pre_content = &pair.pre.content;
+        let post_content = &pair.post.content;
+        let pre_tags = extract_xml_tag_names(pre_content);
+        let lost_sliding = sliding_tags.iter().any(|t| {
+            pre_tags.contains(t)
+                && Regex::with_flags(&format!(r"<{}(?=[\s>/])", escape_regexp_str(t)), "i")
+                    .is_ok_and(|re| re.find(post_content).is_none())
+        });
+        if !lost_sliding {
+            continue;
+        }
+
+        if normalize_paragraph_spacing(&remove_tag_names_from_text(pre_content, &sliding_tags))
+            == normalize_paragraph_spacing(post_content)
+        {
+            if post_content != pre_content {
+                out[pair.post_msg_idx].content = pre_content.clone();
+            }
+            continue;
+        }
+
+        let mut next_content = post_content.clone();
+        for m in sliding_token_re.find_iter(pre_content) {
+            let raw_tag = &pre_content[m.start()..m.end()];
+            let tag_name = head_tag_re
+                .find(raw_tag)
+                .and_then(|hm| hm.group(1))
+                .map(|r| raw_tag[r].to_ascii_lowercase())
+                .unwrap_or_default();
+            if tag_name.is_empty() || next_content.contains(raw_tag) {
+                continue;
+            }
+            let before_plain = remove_tag_names_from_text(&pre_content[..m.start()], &sliding_tags)
+                .trim_end()
+                .to_string();
+            let after_plain = remove_tag_names_from_text(&pre_content[m.end()..], &sliding_tags)
+                .trim_start()
+                .to_string();
+            if after_plain.is_empty() {
+                next_content = format!("{}\n\n{raw_tag}", next_content.trim_end());
+                continue;
+            }
+            let anchor = tail_chars(&before_plain, 36).trim();
+            if anchor.chars().count() >= 8 {
+                if let Some(anchor_idx) = next_content.rfind(anchor) {
+                    let insert_pos = anchor_idx + anchor.len();
+                    let head = next_content[..insert_pos].trim_end();
+                    let tail = next_content[insert_pos..].trim_start();
+                    next_content = format!("{head}\n\n{raw_tag}\n\n{tail}");
+                    continue;
+                }
+            }
+            next_content = format!("{}\n\n{raw_tag}", next_content.trim_end());
+        }
+        if &next_content != post_content {
+            out[pair.post_msg_idx].content = next_content;
+        }
+    }
+
+    out
+}
+
+fn is_preset_final_lock(content: &str) -> bool {
+    let re = Regex::with_flags(
+        r"\[LEAVE FINAL EXECUTION CHECK\b|\[LEAVE OOC COMMITMENT LOCK\b|\[TWO-PASS EDITORIAL POLISH\b|\[FINAL OUTPUT LOCK\b|\[HARD STOP CHECK\]|HAYAKU SIDE-WRITE|\[ARAYA_PACKET_GUIDE\]",
+        "i",
+    )
+    .expect("re");
+    re.find(content).is_some()
+}
+
+fn is_synthetic_bot_user_message(
+    content: &str,
+    memo: Option<&str>,
+    real_user_memos: Option<&BTreeSet<String>>,
+) -> bool {
+    if let (Some(memos), Some(m)) = (
+        real_user_memos,
+        memo.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if !memos.is_empty() && memos.contains(m) {
+            return false;
+        }
+    }
+    let strict_re = Regex::new(r#"^\s*\[[^\]\n]{2,80}\]\s*(?:\n\s*[\[{"]|\s*[\[{])"#).expect("re");
+    let header_re = Regex::with_flags(
+        r"^\s*\[(?:Hyeyeon|Status|System|Memory|Turning-point|Event|Relationship|Inner|Life|Scene)\b[^\]\n]*\]",
+        "i",
+    )
+    .expect("re");
+    strict_re.find(content).is_some() || header_re.find(content).is_some()
+}
+
+fn split_static_and_dynamic_scene_trailer(content: &str) -> (String, String) {
+    if content.chars().count() < 500 {
+        return (content.to_string(), String::new());
+    }
+    let re = Regex::with_flags(
+        r"\n([^\n]*(?:\b(?:now|currently|today)\s*:|현재\s*:)[^\n]{1,140})\s*$",
+        "i",
+    )
+    .expect("re");
+    let Some(m) = re.find(content) else {
+        return (content.to_string(), String::new());
+    };
+    let static_candidate = content[..m.start()].trim_end().to_string();
+    let trailer_line = m
+        .group(1)
+        .map(|r| content[r].trim().to_string())
+        .unwrap_or_default();
+    if static_candidate.is_empty() || trailer_line.is_empty() {
+        return (content.to_string(), String::new());
+    }
+    let first_line = static_candidate
+        .split(['\n', '\r'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let bracket_re = Regex::new(r"^\[([^\]\n]{2,64})\]$").expect("re");
+    let dynamic_header = if let Some(bm) = bracket_re.find(first_line) {
+        if let Some(r) = bm.group(1) {
+            format!("[{} — current]", &first_line[r])
+        } else {
+            "[Scene status — current]".to_string()
+        }
+    } else {
+        "[Scene status — current]".to_string()
+    };
+    (
+        static_candidate,
+        format!("{dynamic_header}\n{trailer_line}"),
+    )
+}
+
+fn is_static_hoistable_bot_block(s: &str) -> bool {
+    if s.chars().count() < 300 {
+        return false;
+    }
+    let date_re = Regex::new(r"\b(?:19|20)\d{2}[./-]\d{1,2}[./-]\d{1,2}\b").expect("re");
+    if date_re.find(s).is_some() {
+        return false;
+    }
+    let dyn_re = Regex::with_flags(
+        r"\bCommitted affection:\s*\d+|\bday\s+\d+\s+of\s+\d+|\bWeather now\b|\bCurrent event:\s*|\bHer situation now\b|^\s*Events:\s*\n-\s*20\d{2}",
+        "im",
+    )
+    .expect("re");
+    if dyn_re.find(s).is_some() {
+        return false;
+    }
+    let json_re =
+        Regex::with_flags(r#"\{"(?:latest|exam|relationship|work|axis)"\s*:"#, "i").expect("re");
+    if json_re.find(s).is_some() {
+        return false;
+    }
+    let hoist_re = Regex::with_flags(
+        r"opening scenario|Scenario-only entry|pictures in the story|scene status|Profile picture KEYs|PICTURES\s*\(|OUTFITS\s*\(|PLACES\s*\(|At the very end of every reply|<[a-z][a-z0-9]*-[a-z0-9_-]+\s",
+        "i",
+    )
+    .expect("re");
+    hoist_re.find(s).is_some()
+}
+
+/// Normalizes post-chat bot injections so static schemas hoist before chat history,
+/// dynamic state blocks sit before the latest real user input, and final locks stay last.
+pub fn normalize_post_chat_bot_injections(
+    messages: &[PromptMessage],
+    pre_edit_messages: &[PromptMessage],
+    staged_user_chat_id: &str,
+    user_text: &str,
+) -> Vec<PromptMessage> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+
+    let mut real_user_memos = BTreeSet::new();
+    if !staged_user_chat_id.trim().is_empty() {
+        real_user_memos.insert(staged_user_chat_id.trim().to_string());
+    }
+    let mut pre_user_contents = BTreeSet::new();
+    let mut last_pre_real_user: Option<&PromptMessage> = None;
+    for pm in pre_edit_messages {
+        if pm.role != "user" {
+            continue;
+        }
+        if is_synthetic_bot_user_message(&pm.content, pm.memo.as_deref(), None) {
+            continue;
+        }
+        if let Some(m) = pm.memo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            real_user_memos.insert(m.to_string());
+        }
+        let trimmed = pm.content.trim();
+        if !trimmed.is_empty() {
+            pre_user_contents.insert(trimmed.to_string());
+        }
+        last_pre_real_user = Some(pm);
+    }
+
+    let first_chat_idx = messages.iter().position(|m| {
+        m.role == "assistant"
+            || (m.role == "user"
+                && !is_synthetic_bot_user_message(
+                    &m.content,
+                    m.memo.as_deref(),
+                    Some(&real_user_memos),
+                ))
+    });
+
+    let Some(first_chat_idx) = first_chat_idx else {
+        return messages
+            .iter()
+            .map(|m| {
+                if m.role == "user"
+                    && is_synthetic_bot_user_message(
+                        &m.content,
+                        m.memo.as_deref(),
+                        Some(&real_user_memos),
+                    )
+                {
+                    let mut copy = m.clone();
+                    copy.role = "system".to_string();
+                    copy
+                } else {
+                    m.clone()
+                }
+            })
+            .collect();
+    };
+
+    let clean_staged_id = staged_user_chat_id.trim();
+    let clean_user_text = user_text.trim();
+    let mut last_real_user_idx: Option<usize> = None;
+
+    if !clean_staged_id.is_empty() {
+        last_real_user_idx = (first_chat_idx..messages.len()).rev().find(|&i| {
+            messages[i].role == "user"
+                && messages[i].memo.as_deref().map(str::trim) == Some(clean_staged_id)
+        });
+    }
+    if last_real_user_idx.is_none() && !clean_user_text.is_empty() {
+        last_real_user_idx = (first_chat_idx..messages.len())
+            .rev()
+            .find(|&i| messages[i].role == "user" && messages[i].content.trim() == clean_user_text);
+    }
+    if last_real_user_idx.is_none() {
+        if let Some(pre) = last_pre_real_user {
+            let pre_memo = pre.memo.as_deref().map(str::trim).unwrap_or("");
+            let pre_text = pre.content.trim();
+            last_real_user_idx = (first_chat_idx..messages.len()).rev().find(|&i| {
+                let m = &messages[i];
+                m.role == "user"
+                    && ((!pre_memo.is_empty()
+                        && m.memo.as_deref().map(str::trim) == Some(pre_memo))
+                        || (!pre_text.is_empty() && m.content.trim() == pre_text))
+            });
+        }
+    }
+    if last_real_user_idx.is_none() {
+        last_real_user_idx = (first_chat_idx..messages.len()).rev().find(|&i| {
+            messages[i].role == "user"
+                && !is_synthetic_bot_user_message(
+                    &messages[i].content,
+                    messages[i].memo.as_deref(),
+                    Some(&real_user_memos),
+                )
+        });
+    }
+
+    let last_chat_idx = (first_chat_idx..messages.len()).rev().find(|&i| {
+        messages[i].role == "assistant"
+            || (messages[i].role == "user"
+                && !is_synthetic_bot_user_message(
+                    &messages[i].content,
+                    messages[i].memo.as_deref(),
+                    Some(&real_user_memos),
+                ))
+    });
+
+    let tail_start_idx = last_real_user_idx
+        .map(|i| i + 1)
+        .or_else(|| last_chat_idx.map(|i| i + 1))
+        .unwrap_or(messages.len());
+    if tail_start_idx >= messages.len() {
+        return messages.to_vec();
+    }
+
+    let mut hoisted_static_blocks = Vec::new();
+    let mut pre_user_dynamic_blocks = Vec::new();
+    let mut post_user_locks = Vec::new();
+
+    for m in &messages[tail_start_idx..] {
+        let content = &m.content;
+        if is_preset_final_lock(content) {
+            post_user_locks.push(m.clone());
+            continue;
+        }
+        if m.role == "user" {
+            let memo_str = m.memo.as_deref().map(str::trim).unwrap_or("");
+            let is_known_real_user = (!memo_str.is_empty() && real_user_memos.contains(memo_str))
+                || if pre_edit_messages.is_empty() {
+                    !is_synthetic_bot_user_message(content, Some(memo_str), Some(&real_user_memos))
+                } else {
+                    pre_user_contents.contains(content.trim())
+                        && !is_synthetic_bot_user_message(
+                            content,
+                            Some(memo_str),
+                            Some(&real_user_memos),
+                        )
+                };
+            if !is_known_real_user
+                || is_synthetic_bot_user_message(content, Some(memo_str), Some(&real_user_memos))
+            {
+                let mut demoted = m.clone();
+                demoted.role = "system".to_string();
+                pre_user_dynamic_blocks.push(demoted);
+            } else {
+                post_user_locks.push(m.clone());
+            }
+            continue;
+        }
+        if m.role == "system" {
+            let (static_candidate, dynamic_note) = split_static_and_dynamic_scene_trailer(content);
+            if is_static_hoistable_bot_block(&static_candidate) {
+                if !dynamic_note.is_empty() {
+                    let mut hoisted = m.clone();
+                    hoisted.content = static_candidate;
+                    hoisted_static_blocks.push(hoisted);
+                    pre_user_dynamic_blocks.push(PromptMessage::new("system", dynamic_note));
+                } else {
+                    hoisted_static_blocks.push(m.clone());
+                }
+            } else {
+                pre_user_dynamic_blocks.push(m.clone());
+            }
+            continue;
+        }
+        post_user_locks.push(m.clone());
+    }
+
+    let mut prefix_sys: Vec<PromptMessage> = messages[..first_chat_idx].to_vec();
+    if !hoisted_static_blocks.is_empty()
+        && prefix_sys
+            .last()
+            .is_some_and(|last| last.cache_point == Some(true))
+    {
+        if let Some(last) = prefix_sys.last_mut() {
+            last.cache_point = None;
+        }
+        if let Some(last_hoisted) = hoisted_static_blocks.last_mut() {
+            last_hoisted.cache_point = Some(true);
+        }
+    }
+
+    let chat_body_end = last_real_user_idx.unwrap_or(tail_start_idx);
+    let mut result = Vec::with_capacity(messages.len() + 2);
+    result.extend(prefix_sys);
+    result.extend(hoisted_static_blocks);
+    result.extend(messages[first_chat_idx..chat_body_end].iter().cloned());
+    result.extend(pre_user_dynamic_blocks);
+    if let Some(lru) = last_real_user_idx {
+        result.push(messages[lru].clone());
+    }
+    result.extend(post_user_locks);
+    result
+}
+
+/// Prunes superseded transient `[P]` hooks older than 3 turns inside `<ARAYA_MEMORY>`.
+pub fn prune_stale_araya_pending_hooks(messages: &[PromptMessage]) -> Vec<PromptMessage> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+
+    let mut saw_first_user = false;
+    let mut assistant_after_first_user = 0usize;
+    for m in messages {
+        if m.role == "user" {
+            saw_first_user = true;
+        } else if m.role == "assistant" && saw_first_user {
+            assistant_after_first_user += 1;
+        }
+    }
+
+    let transient_re = Regex::with_flags(
+        r"답을 기다|전송 후.*기다|기다리는 중|신호가 바뀌|건너려 함|따라 나와|동행해야|메뉴를 골라|화면 꺼지기 전|waiting for (?:a )?reply|waiting for the (?:signal|light)|about to cross|follow (?:her|him) down",
+        "i",
+    )
+    .expect("re");
+    let long_term_re = Regex::with_flags(
+        r"시험|합격|마감|기한|돌려주|비밀|빚|약속|계약|목표|계획|exam|deadline|promise|secret|return|plan",
+        "i",
+    )
+    .expect("re");
+    let block_re = Regex::new(r"<ARAYA_MEMORY>\r?\n([\s\S]*?)\r?\n</ARAYA_MEMORY>").expect("re");
+    let turn_tag_re = Regex::new(r"\[T(\d+)\]").expect("re");
+    let next_sec_re = Regex::new(r"\n\[(?:ACTIVE SCENE|STORY ARCS|PAST EPISODES)\]").expect("re");
+    let p_sec_re = Regex::new(r"(?:^|\n)\[P\]\r?\n([\s\S]*?)(?=\n\[(?:E|W|N|P)\]|$)").expect("re");
+    let item_re = Regex::new(r"^\s*-\s*\[T(\d+)\]\s*(.+)$").expect("re");
+    let any_axis_re = Regex::new(r"\n?\[(?:E|W|N|P)\]\r?\n").expect("re");
+    let nl3_re = Regex::new(r"\n{3,}").expect("re");
+
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        if m.role != "system" {
+            out.push(m.clone());
+            continue;
+        }
+        let src = &m.content;
+        let Some(block_match) = block_re.find(src) else {
+            out.push(m.clone());
+            continue;
+        };
+        let Some(inner_range) = block_match.group(1) else {
+            out.push(m.clone());
+            continue;
+        };
+        let inner = &src[inner_range];
+        let mut max_turn_tag = 0usize;
+        for tm in turn_tag_re.find_iter(inner) {
+            if let Some(tr) = tm.group(1) {
+                if let Ok(n) = inner[tr].parse::<usize>() {
+                    max_turn_tag = max_turn_tag.max(n);
+                }
+            }
+        }
+        let latest_turn = assistant_after_first_user.max(max_turn_tag);
+        let Some(axis_start) = inner.find("[AXIS SUMMARY]") else {
+            out.push(m.clone());
+            continue;
+        };
+        let after_header = axis_start + "[AXIS SUMMARY]".len();
+        let axis_end = next_sec_re
+            .find(&inner[after_header..])
+            .map(|nm| after_header + nm.start())
+            .unwrap_or(inner.len());
+        let axis_seg = &inner[axis_start..axis_end];
+        let Some(p_match) = p_sec_re.find(axis_seg) else {
+            out.push(m.clone());
+            continue;
+        };
+        let Some(p_inner_range) = p_match.group(1) else {
+            out.push(m.clone());
+            continue;
+        };
+        let mut kept_lines = Vec::new();
+        let mut pruned_any = false;
+        for line in axis_seg[p_inner_range].split(['\n', '\r']) {
+            if let Some(im) = item_re.find(line) {
+                if let (Some(tr), Some(br)) = (im.group(1), im.group(2)) {
+                    let turn_num = line[tr].parse::<usize>().unwrap_or(0);
+                    let body = &line[br];
+                    if latest_turn.saturating_sub(turn_num) >= 3
+                        && transient_re.find(body).is_some()
+                        && long_term_re.find(body).is_none()
+                    {
+                        pruned_any = true;
+                        continue;
+                    }
+                }
+            }
+            if !line.trim().is_empty() {
+                kept_lines.push(line);
+            }
+        }
+        if !pruned_any {
+            out.push(m.clone());
+            continue;
+        }
+        let p_block_full = &axis_seg[p_match.start()..p_match.end()];
+        let p_replacement = if kept_lines.is_empty() {
+            String::new()
+        } else {
+            let lead = if p_block_full.starts_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            format!("{lead}[P]\n{}", kept_lines.join("\n"))
+        };
+        let mut next_axis = format!(
+            "{}{}{}",
+            &axis_seg[..p_match.start()],
+            p_replacement,
+            &axis_seg[p_match.end()..]
+        );
+        if any_axis_re.find(&next_axis).is_none() {
+            next_axis.clear();
+        }
+        let next_inner_raw = format!(
+            "{}{}{}",
+            &inner[..axis_start],
+            next_axis,
+            &inner[axis_end..]
+        );
+        let next_inner = regex_replace_all(&nl3_re, &next_inner_raw, "\n\n")
+            .trim()
+            .to_string();
+        let next_block = format!("<ARAYA_MEMORY>\n{next_inner}\n</ARAYA_MEMORY>");
+        let mut copy = m.clone();
+        copy.content = format!(
+            "{}{}{}",
+            &src[..block_match.start()],
+            next_block,
+            &src[block_match.end()..]
+        );
+        out.push(copy);
+    }
+    out
+}
+
+/// Extracts the trailing visible prose (`max_chars`) from the most recent assistant message.
+pub fn extract_terminal_scene_tail(
+    history_messages: &[ChatHistoryMessage],
+    max_chars: usize,
+) -> String {
+    let limit = if max_chars == 0 { 2400 } else { max_chars };
+    for m in history_messages.iter().rev() {
+        let r = m.role.to_ascii_lowercase();
+        if r == "user" || r == "system" {
+            continue;
+        }
+        let cleaned = strip_aux_blocks_from_prose(m.body_raw());
+        if cleaned.is_empty() {
+            continue;
+        }
+        return tail_chars(&cleaned, limit).trim().to_string();
+    }
+    String::new()
+}
+
+/// Detects stray Chinese/Hanzi, Japanese kana, or English word leaks inside Korean prose.
+pub fn detect_foreign_language_leaks_in_korean_prose(
+    text: &str,
+    user_text: &str,
+    char_name: &str,
+    persona_name: &str,
+    allowed_terms: &[String],
+) -> ForeignLanguageLeaks {
+    let visible = strip_aux_blocks_from_prose(text);
+    let re_fenced = Regex::new(r"```[\s\S]*?```").expect("re");
+    let re_inline_code = Regex::new(r"`[^`\n]+`").expect("re");
+    let re_lbdata = Regex::with_flags(r"\[LBDATA START\][\s\S]*?\[LBDATA END\]", "i").expect("re");
+    let re_date_line = Regex::new(r"^\s*\[\s*\d{2}/\d{2}[^\n]*\]\s*$").expect("re");
+    let re_cg_line = Regex::new(r"^\s*◈CG[^\n]*$").expect("re");
+    let re_clock_line = Regex::new(r"^\s*⏱️[^\n]*$").expect("re");
+    let re_heading = Regex::new(r"^\s*#{1,4}\s*(?:Chatindex|응답)[^\n]*$").expect("re");
+    let re_tag = Regex::new(r"<[^>]+>").expect("re");
+    let re_cbs = Regex::new(r"\{\{[^}]+\}\}").expect("re");
+    let re_url = Regex::with_flags(r"https?://\S+", "i").expect("re");
+
+    let s = regex_replace_all(&re_fenced, &visible, " ");
+    let s = regex_replace_all(&re_inline_code, &s, " ");
+    let s = regex_replace_all(&re_lbdata, &s, " ");
+    let s = regex_replace_all(&re_date_line, &s, " ");
+    let s = regex_replace_all(&re_cg_line, &s, " ");
+    let s = regex_replace_all(&re_clock_line, &s, " ");
+    let s = regex_replace_all(&re_heading, &s, " ");
+    let s = s
+        .split('\n')
+        .map(|l| {
+            if is_emoji_status_bracket_line(l.trim()) {
+                " "
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let s = regex_replace_all(&re_tag, &s, " ");
+    let s = regex_replace_all(&re_cbs, &s, " ");
+    let plain = regex_replace_all(&re_url, &s, " ");
+
+    let hangul_count = plain
+        .chars()
+        .filter(|c| ('\u{AC00}'..='\u{D7A3}').contains(c))
+        .count();
+    let latin_count = plain.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    if hangul_count < 30 || hangul_count <= latin_count * 2 {
+        return ForeignLanguageLeaks::default();
+    }
+
+    let push_unique = |arr: &mut Vec<String>, seen: &mut BTreeSet<String>, tok: &str| {
+        if !tok.is_empty() && seen.insert(tok.to_string()) {
+            arr.push(tok.to_string());
+        }
+    };
+
+    let re_parens = Regex::new(r"\([^)\n]{1,40}\)").expect("re");
+    let plain_for_cjk = regex_replace_all(&re_parens, &plain, " ");
+    let cjk_re = Regex::new(
+        r"[\u4E00-\u9FFF]{2,}|(?<=[가-힣])[\u4E00-\u9FFF]|[\u4E00-\u9FFF](?=[가-힣])|(?<=[가-힣\s])[他她它这那们着过为说让把被的了](?=[가-힣\s,.!?…—])|[\u3040-\u309F\u30A0-\u30FF]+",
+    )
+    .expect("re");
+    let mut cjk_leaks = Vec::new();
+    let mut cjk_seen = BTreeSet::new();
+    for m in cjk_re.find_iter(&plain_for_cjk) {
+        let tok = &plain_for_cjk[m.start()..m.end()];
+        if !user_text.contains(tok) {
+            push_unique(&mut cjk_leaks, &mut cjk_seen, tok);
+        }
+    }
+
+    let mut allowed_words: BTreeSet<String> = COMMON_KO_LOAN_ABBREVS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let word_re = Regex::new(r"[A-Za-z]{2,}").expect("re");
+    for src in [user_text, char_name, persona_name]
+        .into_iter()
+        .chain(allowed_terms.iter().map(String::as_str))
+    {
+        for m in word_re.find_iter(src) {
+            allowed_words.insert(src[m.start()..m.end()].to_ascii_lowercase());
+        }
+    }
+
+    let mut english_leaks = Vec::new();
+    let mut en_seen = BTreeSet::new();
+    let lower_re = Regex::new(
+        r"(?<![A-Za-z0-9_]|(?:[A-Za-z0-9_]\.))[a-z]{2,}(?![A-Za-z0-9_]|(?:\.[A-Za-z0-9_]))",
+    )
+    .expect("re");
+    for m in lower_re.find_iter(&plain) {
+        let w = &plain[m.start()..m.end()];
+        if !allowed_words.contains(w) {
+            push_unique(&mut english_leaks, &mut en_seen, w);
+        }
+    }
+
+    let cap_re = Regex::new(
+        r"(?<![A-Za-z0-9_]|(?:[A-Za-z0-9_]\.))[A-Z][a-z]+(?![A-Za-z0-9_]|(?:\.[A-Za-z0-9_]))",
+    )
+    .expect("re");
+    for line in plain.split(['\n', '\r']) {
+        if !line.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)) {
+            continue;
+        }
+        for m in cap_re.find_iter(line) {
+            let w = &line[m.start()..m.end()];
+            if CAPITALIZED_EN_PROSE_LEAKS.contains(&w)
+                && !allowed_words.contains(&w.to_ascii_lowercase())
+            {
+                push_unique(&mut english_leaks, &mut en_seen, w);
+            }
+        }
+    }
+
+    let mut all_leaks = Vec::with_capacity(cjk_leaks.len() + english_leaks.len());
+    all_leaks.extend(cjk_leaks.iter().cloned());
+    all_leaks.extend(english_leaks.iter().cloned());
+    ForeignLanguageLeaks {
+        cjk_leaks,
+        english_leaks,
+        all_leaks,
+    }
+}
+
+pub fn build_two_pass_foreign_leak_repair_messages(
+    draft_text: &str,
+    leaks: &[String],
+) -> Vec<PromptMessage> {
+    let preview = leaks
+        .iter()
+        .take(12)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        PromptMessage::new(
+            "system",
+            [
+                "[SURGICAL LANGUAGE-PURITY REPAIR — KOREAN PROSE ONLY]".to_string(),
+                format!("The completed draft below accidentally leaked stray foreign words/characters into Korean prose ({preview})."),
+                "Replace ONLY those leaked foreign/Chinese/Japanese/English words or phrases in narration and spoken dialogue with natural, idiomatic Korean matching the surrounding sentence and speaker voice.".to_string(),
+                "STRICT PRESERVATION RULES:".to_string(),
+                "- Preserve EVERY `<img ...>` tag, `<statusdata>...</statusdata>` block, character-card status line (`[ ... ]` / `◈CG`), and `<!-- ARAYA_PKT ... -->` packet verbatim in its exact position.".to_string(),
+                "- Preserve plot events, paragraph breaks, character voices, and valid parenthetical Hanja glosses like `대인(大人)`.".to_string(),
+                "- Output ONLY the repaired full response with zero commentary.".to_string(),
+            ]
+            .join("\n"),
+        ),
+        PromptMessage::new("user", draft_text),
+    ]
+}
+
+/// Resolves an image/media asset token with exact, case-insensitive, whitespace-collapsed,
+/// and hallucinated trailing stage digit (` 1`..` 4`) fallback lookup.
+pub fn lookup_asset_token_with_fallback<F>(raw_token: &str, mut lookup_fn: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let tok = raw_token.trim();
+    if tok.is_empty() {
+        return String::new();
+    }
+    let ext_re = Regex::with_flags(MEDIA_EXT_PATTERN, "i").expect("re");
+    let lower = tok.to_lowercase();
+    let ext_str = ext_re
+        .find(&lower)
+        .map(|m| lower[m.start()..m.end()].to_string())
+        .unwrap_or_default();
+    let no_ext = regex_replace_all(&ext_re, &lower, "");
+
+    let mut try_keys = |keys: &[&str]| -> String {
+        for k in keys {
+            if k.is_empty() {
+                continue;
+            }
+            if let Some(hit) = lookup_fn(k) {
+                if !hit.is_empty() {
+                    return hit;
+                }
+            }
+        }
+        String::new()
+    };
+
+    let exact_hit = try_keys(&[tok, &lower, &no_ext]);
+    if !exact_hit.is_empty() {
+        return exact_hit;
+    }
+
+    let ws_re = Regex::new(r"\s+").expect("re");
+    let collapsed = regex_replace_all(&ws_re, &lower, " ").trim().to_string();
+    let collapsed_no_ext = regex_replace_all(&ext_re, &collapsed, "");
+    if collapsed != lower {
+        let hit = try_keys(&[&collapsed, &collapsed_no_ext]);
+        if !hit.is_empty() {
+            return hit;
+        }
+    }
+
+    let stage_re = Regex::new(r"\s+[1-4]$").expect("re");
+    if stage_re.find(&collapsed_no_ext).is_some() {
+        let stripped_no_ext = regex_replace_all(&stage_re, &collapsed_no_ext, "")
+            .trim()
+            .to_string();
+        if !stripped_no_ext.is_empty() {
+            let stripped_with_ext = if ext_str.is_empty() {
+                stripped_no_ext.clone()
+            } else {
+                format!("{stripped_no_ext}{ext_str}")
+            };
+            let hit = try_keys(&[&stripped_with_ext, &stripped_no_ext]);
+            if !hit.is_empty() {
+                return hit;
+            }
+        }
+    }
+
+    String::new()
+}
+
+pub struct DeterministicAuditOptions<'a> {
+    pub prev_assistant_text: &'a str,
+    pub user_text: &'a str,
+    pub persona_name: &'a str,
+    pub is_rp_mode: bool,
+    pub intimate_asset_mode: bool,
+    pub registered_assets: Option<&'a [String]>,
+}
+
+fn normalize_spaces(s: &str) -> String {
+    let ws_re = Regex::new(r"\s+").expect("re");
+    regex_replace_all(&ws_re, s, " ").trim().to_string()
+}
+
+fn split_with_regex<'a>(re: &Regex, input: &'a str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut last = 0usize;
+    for m in re.find_iter(input) {
+        out.push(&input[last..m.start()]);
+        last = m.end();
+    }
+    out.push(&input[last..]);
+    out
+}
+
+/// Runs all 7 deterministic guards on a Pass 1 draft before Pass 2 polish.
+pub fn audit_draft_with_deterministic_guards(
+    draft_text: &str,
+    opts: &DeterministicAuditOptions<'_>,
+) -> DraftAuditResult {
+    let mut issues = Vec::new();
+    let visible_draft = strip_aux_blocks_from_prose(draft_text);
+
+    // 1) Prior-turn regression check
+    let prev_norm = normalize_spaces(&strip_aux_blocks_from_prose(opts.prev_assistant_text));
+    if prev_norm.chars().count() >= 30 && visible_draft.chars().count() >= 30 {
+        let sent_re = Regex::new(r"(?<=[.!?…。！？\n])\s+").expect("re");
+        let draft_sentences: Vec<String> = split_with_regex(&sent_re, &visible_draft)
+            .into_iter()
+            .map(normalize_spaces)
+            .filter(|s| s.chars().count() >= 16)
+            .collect();
+        if draft_sentences.len() >= 2 {
+            let matched = draft_sentences
+                .iter()
+                .filter(|s| prev_norm.contains(s.as_str()))
+                .count();
+            if (matched as f64 / draft_sentences.len() as f64) >= 0.35 {
+                issues.push(DraftAuditIssue {
+                    code: "prior_turn_regression".into(),
+                    message: format!(
+                        "Prior-turn regression ({matched}/{} sentences repeat the previous assistant response). Advance forward directly from the terminal boundary instead of replaying earlier beats.",
+                        draft_sentences.len()
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2) RP Persona impersonation check
+    if opts.is_rp_mode {
+        let clean_persona = opts.persona_name.trim();
+        let user_norm_lower = normalize_spaces(opts.user_text).to_lowercase();
+        let third_person_patterns = [
+            r"(?:^|[\s.!?…”’'\x22])(?:그가|그녀가)\s+[가-힣]{1,12}(?:을|를|에|에서|에게|로|으로)?\s*(?:들었|받았|받아\s*들|주워\s*들|말했|웃었|고개를|일어섰|걸어|내밀|바라보|움직|대답|물었)",
+            r"(?:^|[.!?…”’'\x22\n]\s*)(?:he|she)\s+(?:took|picked\s+up|replied|nodded|grabbed|smiled|stood\s+up|walked\s+over|handed|reached\s+out|answered)\b",
+            r"(?:^|[。！？「」『』\n\s])(?:彼|彼女)(?:は|が)[^。！？\n]{0,16}(?:受け取|拾い上げ|拾っ|拾い|言っ|言い|笑っ|笑い|頷い|立ち上が|歩き出|手を伸ば|握っ|握り)",
+        ];
+        let mut impersonated = false;
+        if clean_persona.chars().count() >= 2 && !clean_persona.eq_ignore_ascii_case("user") {
+            let escaped = escape_regexp_str(clean_persona);
+            let persona_patterns = [
+                (
+                    format!(
+                        r"{escaped}(?:은|는|이|가)\s+[^.!?\n]{{2,32}}(?:했다|말했다|물었다|받았다|들었다|웃었다|움직였다|대답했다)"
+                    ),
+                    "",
+                ),
+                (
+                    format!(
+                        r"\b{escaped}\s+(?:said|asked|replied|took|picked\s+up|grabbed|smiled|nodded|turned|stood\s+up|walked|reached|answered)\b"
+                    ),
+                    "i",
+                ),
+                (
+                    format!(
+                        r"{escaped}(?:は|が)[^。！？\n]{{0,20}}(?:言った|聞いた|答えた|受け取った|拾った|笑った|頷いた|立ち上がった|歩いた|掴んだ)"
+                    ),
+                    "",
+                ),
+            ];
+            for (pat, flags) in persona_patterns {
+                if let Ok(re) = Regex::with_flags(&pat, flags) {
+                    if let Some(m) = re.find(&visible_draft) {
+                        let snippet = normalize_spaces(&visible_draft[m.start()..m.end()]);
+                        let head = truncate_chars(&snippet, 14).to_lowercase();
+                        if !user_norm_lower.contains(&head) {
+                            impersonated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !impersonated {
+            for pat in third_person_patterns {
+                if let Ok(re) = Regex::with_flags(pat, "i") {
+                    if let Some(m) = re.find(&visible_draft) {
+                        let hit_norm =
+                            normalize_spaces(&visible_draft[m.start()..m.end()]).to_lowercase();
+                        if !user_norm_lower.contains(&hit_norm) {
+                            impersonated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if impersonated {
+            issues.push(DraftAuditIssue {
+                code: "rp_impersonation".into(),
+                message: "RP agency violation detected (inventing {{user}} actions/dialogue or third-person proxying via 그가/그녀가 / he/she / 彼/彼女). Delete every invented {{user}} beat and stop cleanly at the NPC/world reaction.".into(),
+            });
+        }
+    }
+
+    // 3) Crutch adverb overuse check
+    let ko_crutch = Regex::new(r"아주\s*(?:천천히|짧게|낮게|미세하게|조용하게|조용히|느리게|얇게|가볍게|살짝|잠시|작게|조금|살며시|조심스럽게|은근히)").expect("re");
+    let en_crutch = Regex::with_flags(
+        r"\b(?:very|ever\s+so|almost|barely|faintly|slightly)\s+(?:slowly|quietly|softly|slightly|gently|briefly|lowly|faintly)\b",
+        "i",
+    )
+    .expect("re");
+    let jp_crutch = Regex::new(
+        r"(?:とても|ごく|ほんの|かすかに|すごく)\s*(?:ゆっくり|小さく|わずかに|静かに|低く|薄く|少し|軽く|短く)",
+    )
+    .expect("re");
+    let crutch_count = ko_crutch.find_iter(&visible_draft).count()
+        + en_crutch.find_iter(&visible_draft).count()
+        + jp_crutch.find_iter(&visible_draft).count();
+    if crutch_count >= 2 {
+        issues.push(DraftAuditIssue {
+            code: "crutch_adverb_overuse".into(),
+            message: format!("Repetitive crutch intensifier adverbs detected ({crutch_count} matches). Keep at most 1 per scene and replace the rest with concrete physical timing or motion."),
+        });
+    }
+
+    // 4) User-quote echo in opening
+    let user_quote_re =
+        Regex::new(r#"(?:["“']([^"”']{6,40})["”']|[「『]([^」』]{4,40})[」』])"#).expect("re");
+    if let Some(m) = user_quote_re.find(opts.user_text) {
+        let quoted_raw = m
+            .group(1)
+            .or_else(|| m.group(2))
+            .map(|r| &opts.user_text[r])
+            .unwrap_or("");
+        let quoted = normalize_spaces(quoted_raw);
+        if !quoted.is_empty() {
+            let head = normalize_spaces(truncate_chars(&visible_draft, 240));
+            if head.contains(&format!("\"{quoted}\""))
+                || head.contains(&format!("“{quoted}”"))
+                || head.contains(&format!("「{quoted}」"))
+                || head.contains(&format!("『{quoted}』"))
+                || head.contains(&quoted)
+            {
+                issues.push(DraftAuditIssue {
+                    code: "user_quote_echo".into(),
+                    message: format!("Echo-loop detected: opening repeats user phrase \"{quoted}\". Open directly with the NPC's own voice or physical reaction."),
+                });
+            }
+        }
+    }
+
+    // 4b) Intra-scene verbatim ellipsis-echoed dialogue
+    {
+        let quote_re =
+            Regex::new(r#"(?:["“]([^"”\n]{1,60})["”]|[「『]([^」』\n]{1,60})[」』])"#).expect("re");
+        struct Span {
+            raw: String,
+            idx: usize,
+            end: usize,
+        }
+        let mut quote_spans = Vec::new();
+        for m in quote_re.find_iter(&visible_draft) {
+            let raw = m
+                .group(1)
+                .or_else(|| m.group(2))
+                .map(|r| visible_draft[r].trim().to_string())
+                .unwrap_or_default();
+            quote_spans.push(Span {
+                raw,
+                idx: m.start(),
+                end: m.end(),
+            });
+        }
+        let trivial_echoes: BTreeSet<&str> = [
+            "네",
+            "예",
+            "응",
+            "어",
+            "아니",
+            "아니요",
+            "아니야",
+            "뭐",
+            "왜",
+            "잠깐",
+            "잠깐만",
+            "글쎄",
+            "알았어",
+            "알겠어요",
+            "괜찮아",
+            "괜찮아요",
+            "고마워",
+            "미안",
+            "yes",
+            "no",
+            "yeah",
+            "ok",
+            "okay",
+            "what",
+            "why",
+            "wait",
+            "はい",
+            "いいえ",
+            "うん",
+            "えっ",
+            "なに",
+        ]
+        .into_iter()
+        .collect();
+        let has_word_char_re = Regex::new(r"[가-힣A-Za-zぁ-んァ-ヶ一-龥]").expect("re");
+        let ellipsis_lead_re = Regex::new(r"^[….\-—]").expect("re");
+        let norm_echo_quote = |s: &str| -> String {
+            let trimmed = s
+                .trim_start_matches(['…', '.', '-', '—', '·', ' ', '\t'])
+                .trim_end_matches(['.', '?', '!', '~', '…', ' ', '\t']);
+            normalize_spaces(trimmed)
+        };
+        let mut echo_hits = Vec::new();
+        for pair in quote_spans.windows(2) {
+            let prev = &pair[0];
+            let curr = &pair[1];
+            if curr.idx.saturating_sub(prev.end) > 260 {
+                continue;
+            }
+            if prev.raw.contains([':', '{', '}', '[', ']'])
+                || curr.raw.contains([':', '{', '}', '[', ']'])
+            {
+                continue;
+            }
+            let a = norm_echo_quote(&prev.raw);
+            let b = norm_echo_quote(&curr.raw);
+            if a.is_empty() || b.chars().count() < 2 {
+                continue;
+            }
+            if has_word_char_re.find(&b).is_none() {
+                continue;
+            }
+            if trivial_echoes.contains(b.to_lowercase().as_str()) {
+                continue;
+            }
+            if a == b && ellipsis_lead_re.find(&curr.raw).is_some() {
+                echo_hits.push(format!("\"{}\" -> \"{}\"", prev.raw, curr.raw));
+            }
+        }
+        if !echo_hits.is_empty() {
+            issues.push(DraftAuditIssue {
+                code: "dialogue_echo_loop".into(),
+                message: format!(
+                    "Echo dialogue detected ({}). Replace parroted repeat lines with a direct character reaction, deflection, action, or counter-move.",
+                    echo_hits.into_iter().take(3).collect::<Vec<_>>().join("; ")
+                ),
+            });
+        }
+    }
+
+    // 5) Footer order check
+    let hud_re = Regex::with_flags(r"<statusdata>", "i").expect("re");
+    let hud_idx = hud_re.find(draft_text).map(|m| m.start());
+    let card_date_re = Regex::new(r"^\s*\[\s*\d{2}/\d{2}\b[^\n]*\]").expect("re");
+    let card_cg_re = Regex::new(r"^\s*(?:◈CG\b|<hy-status\b)").expect("re");
+    let card_status_idx =
+        find_first_card_status_byte_offset(draft_text, &card_date_re, &card_cg_re);
+    if let (Some(h), Some(c)) = (hud_idx, card_status_idx) {
+        if c < h {
+            issues.push(DraftAuditIssue {
+                code: "footer_order_violation".into(),
+                message: "Footer order violation: Character-Card Status Line appeared before <statusdata>. Always output Prose -> <statusdata> -> Card Status Line -> External Memory Packet (HAYAKU / ARAYA).".into(),
+            });
+        }
+    }
+
+    // 6) Foreign language leaks
+    let lang_leaks = detect_foreign_language_leaks_in_korean_prose(
+        &visible_draft,
+        opts.user_text,
+        "",
+        opts.persona_name,
+        &[],
+    );
+    if !lang_leaks.cjk_leaks.is_empty() {
+        issues.push(DraftAuditIssue {
+            code: "cjk_language_leak".into(),
+            message: format!(
+                "Stray Chinese/Hanzi or Japanese kana leaked into Korean prose ({}). Replace every leaked foreign character with natural pure Korean.",
+                lang_leaks.cjk_leaks.into_iter().take(4).collect::<Vec<_>>().join(", ")
+            ),
+        });
+    }
+    if !lang_leaks.english_leaks.is_empty() {
+        issues.push(DraftAuditIssue {
+            code: "english_language_leak".into(),
+            message: format!(
+                "Stray English words leaked into Korean prose ({}). Replace every leaked foreign word with natural pure Korean.",
+                lang_leaks.english_leaks.into_iter().take(6).collect::<Vec<_>>().join(", ")
+            ),
+        });
+    }
+
+    // 7) Intimate asset SFW fallback & name validation guard
+    if opts.intimate_asset_mode {
+        let cmd_re = Regex::with_flags(
+            r#"<img\b(?:[^>]*?\s(?:cmd|src)\s*=|\s*=)\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))|\{\{(?:img|asset|image|emotion)::([^}]+)\}\}"#,
+            "i",
+        )
+        .expect("re");
+        let ext_url_re = Regex::with_flags(r"^(?:https?:|data:|blob:|/api/)", "i").expect("re");
+        let mut img_cmds = Vec::new();
+        for m in cmd_re.find_iter(&visible_draft) {
+            let val = [1, 2, 3, 4]
+                .into_iter()
+                .find_map(|g| m.group(g).map(|r| visible_draft[r].trim()))
+                .unwrap_or("");
+            if !val.is_empty() && ext_url_re.find(val).is_none() {
+                img_cmds.push(val.to_string());
+            }
+        }
+        if !img_cmds.is_empty() {
+            let mut invalid_details = Vec::new();
+            let ext_re = Regex::with_flags(MEDIA_EXT_PATTERN, "i").expect("re");
+            let ws2_re = Regex::new(r"\s{2,}").expect("re");
+            let ws_re = Regex::new(r"\s+").expect("re");
+
+            if let Some(reg_list) = opts.registered_assets.filter(|a| !a.is_empty()) {
+                let mut registered_canonical: BTreeMap<String, String> = BTreeMap::new();
+                for raw_name in reg_list {
+                    let name = raw_name.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let lower = name.to_lowercase();
+                    let no_ext = regex_replace_all(&ext_re, &lower, "");
+                    registered_canonical
+                        .entry(name.to_string())
+                        .or_insert_with(|| name.to_string());
+                    registered_canonical
+                        .entry(lower)
+                        .or_insert_with(|| name.to_string());
+                    if !no_ext.is_empty() {
+                        registered_canonical
+                            .entry(no_ext)
+                            .or_insert_with(|| name.to_string());
+                    }
+                }
+                for cmd in &img_cmds {
+                    let lower = cmd.to_lowercase();
+                    let no_ext = regex_replace_all(&ext_re, &lower, "");
+                    let exact_hit = registered_canonical
+                        .get(cmd)
+                        .or_else(|| registered_canonical.get(&lower))
+                        .or_else(|| registered_canonical.get(&no_ext));
+                    if exact_hit.is_none() {
+                        let suggested = lookup_asset_token_with_fallback(cmd, |k| {
+                            registered_canonical.get(k).cloned()
+                        });
+                        if !suggested.is_empty() {
+                            invalid_details.push(format!("\"{cmd}\" -> \"{suggested}\""));
+                        } else {
+                            invalid_details.push(format!("\"{cmd}\""));
+                        }
+                    }
+                }
+            } else {
+                for cmd in &img_cmds {
+                    if ws2_re.find(cmd).is_some() {
+                        let clean = regex_replace_all(&ws_re, cmd, " ").trim().to_string();
+                        invalid_details.push(format!("\"{cmd}\" -> \"{clean}\""));
+                    }
+                }
+            }
+
+            if !invalid_details.is_empty() {
+                issues.push(DraftAuditIssue {
+                    code: "intimate_asset_invalid_tag".into(),
+                    message: format!(
+                        "Image tag(s) did not match exact registered asset names or contained malformed double spaces ({}). Copy exact registered asset filenames verbatim without adding stage numbers to single-entry keywords or inserting double spaces.",
+                        invalid_details.into_iter().take(4).collect::<Vec<_>>().join("; ")
+                    ),
+                });
+            }
+
+            let active_sex_re = Regex::with_flags(
+                r"(?:삽입|질내|질\s*안|질구|애널|후배위|기승위|정상위|대면좌위|입위|수면간|윤간|구강성교|펠라|커닐링구스|파이즈리|수음|핸드잡|풋잡|자위|딜도|바이브|진동기|애널비즈|스팽킹|유두|가슴.{0,8}(?:주무|만지|움켜|빨|쓰다듬|애무)|손가락.{0,8}(?:넣|찔|문질|자극)|허리를\s*(?:밀|움직|흔들|쳐올)|사정|절정|정액|자지|보지|성기|애무|blowjob|fellatio|handjob|footjob|paizuri|cunnilingus|penetration|cowgirl|doggy|missionary|analsex|fingering|dildo|vibrator|analbeads|spanking|masturbat|tribadism|gangbang|sleepsex|breast[\s_-]?caress|ejaculat|orgasm|thrusting)",
+                "i",
+            )
+            .expect("re");
+            if active_sex_re.find(&visible_draft).is_some() {
+                let nsfw_tag_re = Regex::with_flags(
+                    r"(?:sex|cowgirl|missionary|doggy|standing[\s_.-]?sex|spooning|mating|fullnelson|blowjob|fellatio|handjob|footjob|cunnilingus|fingering|paizuri|irrumatio|69position|kiss|breast[\s_.-]?(?:grab|caress|fondl|play|suck)|nipple|vibrator|dildo|anal|spanking|straddle|suspended|masturbation|gangbang|sleepsex|pregnant|(?:^|[\s_.-])p[mdc]_[1-4](?:$|[\s_.-])|\.cum\b|aftercum|bukkake|tribadism|creampie|groupsex|mfm\.)",
+                    "i",
+                )
+                .expect("re");
+                let has_nsfw_tag = img_cmds.iter().any(|cmd| nsfw_tag_re.find(cmd).is_some());
+                if !has_nsfw_tag {
+                    issues.push(DraftAuditIssue {
+                        code: "intimate_asset_sfw_fallback".into(),
+                        message: format!(
+                            "Active sexual beat used only generic SFW expression or idle tags ({}). Replace them with exact matching NSFW act/position/stage/climax asset tags registered in the active character card or lorebook protocol (obeying its authorized NSFW outfit/segment mapping, exact spelling, progression numbers or climax suffixes, and file extensions).",
+                            img_cmds.into_iter().take(4).collect::<Vec<_>>().join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    DraftAuditResult {
+        ok: issues.is_empty(),
+        issues,
+    }
+}
+
+fn find_first_card_status_byte_offset(
+    draft_text: &str,
+    card_date_re: &Regex,
+    card_cg_re: &Regex,
+) -> Option<usize> {
+    let mut offset = 0usize;
+    for segment in draft_text.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let tr = line.trim();
+        if is_emoji_status_bracket_line(tr)
+            || card_date_re.find(line).is_some()
+            || card_cg_re.find(line).is_some()
+        {
+            return Some(offset);
+        }
+        offset += segment.len();
+    }
+    None
+}
+
+pub fn preset_defines_toggle(preset: &PresetData, toggle_key: &str) -> bool {
+    let bare = toggle_key
+        .trim()
+        .strip_prefix("toggle_")
+        .or_else(|| {
+            if toggle_key.len() >= 7 && toggle_key[..7].eq_ignore_ascii_case("toggle_") {
+                Some(&toggle_key[7..])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(toggle_key)
+        .trim();
+    if bare.is_empty() {
+        return false;
+    }
+    let full = format!("toggle_{bare}");
+    let syntax = preset.effective_toggle_syntax();
+    let def_vars = preset.effective_default_variables();
+    let key_pat = format!(
+        r"(?:^|\r?\n)\s*(?:{}|{})\s*=",
+        escape_regexp_str(bare),
+        escape_regexp_str(&full)
+    );
+    if let Ok(re) = Regex::with_flags(&key_pat, "i") {
+        if re.find(syntax).is_some() || re.find(def_vars).is_some() {
+            return true;
+        }
+    }
+    let macro_pat = format!(r"\b{}\b", escape_regexp_str(&full));
+    if let Ok(re) = Regex::with_flags(&macro_pat, "i") {
+        return preset
+            .prompt_template
+            .iter()
+            .any(|it| it.text.as_deref().is_some_and(|t| re.find(t).is_some()));
+    }
+    false
+}
+
+pub fn preset_supports_native_ooc_toggle(preset: &PresetData) -> bool {
+    let re = Regex::with_flags(r"toggle_ooc_mode\b", "i").expect("re");
+    preset
+        .prompt_template
+        .iter()
+        .any(|it| it.text.as_deref().is_some_and(|t| re.find(t).is_some()))
+}
+
+pub fn has_active_status_data_contract(messages: &[PromptMessage]) -> bool {
+    let re = Regex::with_flags(
+        r"<statusdata>|STEP 2\s*—\s*LEAVE (?:HUD|STATE TRACKER)|STATE HUD CARD:|STATE TRACKER TAG:",
+        "i",
+    )
+    .expect("re");
+    let mut saw_contract = false;
+    for m in messages {
+        if m.role != "system" || m.content.is_empty() {
+            continue;
+        }
+        if m.content.contains("STEP 2 — LEAVE HUD: Disabled") {
+            return false;
+        }
+        if re.find(&m.content).is_some() {
+            saw_contract = true;
+        }
+    }
+    saw_contract
+}
+
+pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<PromptMessage> {
+    let safe_char = if input.char_name.is_empty() {
+        "Character"
+    } else {
+        input.char_name
+    };
+    let has_status_data = input
+        .expect_status_data
+        .unwrap_or_else(|| has_active_status_data_contract(input.built_messages));
+
+    let tier1_re = Regex::with_flags(
+        r"<ARAYA_MEMORY>|<LIBRA_MEMORY>|\[ACTIVE SCENE\]|\[STORY ARCS\]|\[AXIS SUMMARY\]|\[Memory\]|\[CHARACTER LORE\b|\[Character Description\]|\[Character:|\[USER PERSONA\b|\[User Persona:|\[Author's Note\]|\[OOC DIRECTOR NOTES\b",
+        "i",
+    )
+    .expect("re");
+    let tier2_re =
+        Regex::with_flags(r"\[(?:Static World|World\s*/\s*Module) Lorebook\]", "i").expect("re");
+    let tier3_re = Regex::with_flags(
+        r"\[LEAVE ENGINE\b|\[LEAVE WRITING MODE\b|\[LEAVE CORE AIDE\b|\[LEAVE STATE HUD\b|\[SUB-AIDE:|\[LEAVE AIDE\b|\[LEAVE MATURE GUIDANCE\b|\[LEAVE BIANCA LOVE FRAME\b",
+        "i",
+    )
+    .expect("re");
+    let re_araya_guide = Regex::with_flags(
+        r"\[ARAYA_PACKET_GUIDE\][\s\S]*?\[/ARAYA_PACKET_GUIDE\]",
+        "i",
+    )
+    .expect("re");
+    let re_araya_pkt = Regex::with_flags(
+        r"(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*```)?",
+        "i",
+    )
+    .expect("re");
+    let re_skip_sys = Regex::with_flags(
+        r"\[LEAVE FINAL EXECUTION CHECK\b|\[FINAL OUTPUT LOCK\b|\[HARD STOP CHECK\]|\[LEAVE OOC COMMITMENT LOCK\b|HAYAKU SIDE-WRITE FINAL REMINDER|HAYAKU_STATE_PACKET_START",
+        "i",
+    )
+    .expect("re");
+    let re_strip_line1 = Regex::with_flags(
+        r"^[ \t]*-\s*(?:STATE HUD CARD|STATE TRACKER TAG|FOOTER ORDER OVERRIDE|(?:STRUCTURED|ARAYA|EXTERNAL)\s+MEMORY PACKET CONTRACT|\[?`?ARAYA_PACKET_GUIDE`?\]?)[^\n]*(?:\n|$)",
+        "im",
+    )
+    .expect("re");
+    let re_strip_line2 = Regex::with_flags(
+        r"^[ \t]*\*[ \t]*\*\*(?:Leave HUD & Character-Card Status Exception|Post-Prose Output Contract Preservation)\*\*[^\n]*(?:\n|$)",
+        "im",
+    )
+    .expect("re");
+    let re_bianca =
+        Regex::with_flags(r"BIANCA WORKSPACE PERSONA|BIANCA WRITING DISCIPLINE", "i").expect("re");
+
+    struct Candidate {
+        idx: usize,
+        text: String,
+        tier: u8,
+        max_chars: usize,
+    }
+    let mut candidates = Vec::new();
+    for (idx, m) in input.built_messages.iter().enumerate() {
+        if m.role != "system" || m.content.is_empty() {
+            continue;
+        }
+        let s = regex_replace_all(&re_araya_guide, &m.content, "");
+        let clean_sys = regex_replace_all(&re_araya_pkt, &s, "").trim().to_string();
+        if clean_sys.is_empty() || re_skip_sys.find(&clean_sys).is_some() {
+            continue;
+        }
+        let s1 = regex_replace_all(&re_strip_line1, &clean_sys, "");
+        let pass1_sys = regex_replace_all(&re_strip_line2, &s1, "")
+            .trim()
+            .to_string();
+        if pass1_sys.is_empty() {
+            continue;
+        }
+        let (tier, max_chars) = if tier1_re.find(&pass1_sys).is_some() {
+            (1, 24000)
+        } else if tier2_re.find(&pass1_sys).is_some() {
+            (2, 24000)
+        } else if tier3_re.find(&pass1_sys).is_some() {
+            (3, 12000)
+        } else if re_bianca.find(&pass1_sys).is_some() {
+            (4, 24000)
+        } else {
+            (4, 6000)
+        };
+        candidates.push(Candidate {
+            idx,
+            text: pass1_sys,
+            tier,
+            max_chars,
+        });
+    }
+
+    candidates.sort_by(|a, b| a.tier.cmp(&b.tier).then_with(|| a.idx.cmp(&b.idx)));
+    const TOTAL_BUDGET: usize = 60000;
+    let mut selected: Vec<(usize, String)> = Vec::new();
+    let mut used_chars = 0usize;
+    for item in candidates {
+        let sep_len = if selected.is_empty() { 0 } else { 2 };
+        if used_chars + sep_len >= TOTAL_BUDGET {
+            break;
+        }
+        let remaining = TOTAL_BUDGET - used_chars - sep_len;
+        if item.tier >= 3 && remaining < 64 {
+            continue;
+        }
+        let cap = item.max_chars.min(remaining);
+        let chunk = truncate_chars(&item.text, cap).trim().to_string();
+        if chunk.is_empty() {
+            continue;
+        }
+        let chunk_len = chunk.encode_utf16().count();
+        used_chars += sep_len + chunk_len;
+        selected.push((item.idx, chunk));
+    }
+    selected.sort_by_key(|(idx, _)| *idx);
+    let compacted_context = selected
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let hist_arr = filter_ooc_turns_from_history(input.history_messages);
+    let status_block_re =
+        Regex::with_flags(r"<statusdata\b[^>]*>([\s\S]*?)(?:</statusdata>|$)", "i").expect("re");
+    let status_tag_re = Regex::with_flags(r"</?statusdata>", "i").expect("re");
+    let mut latest_status_data = String::new();
+    for hm in hist_arr.iter().rev() {
+        if hm.role == "user" {
+            continue;
+        }
+        let raw = hm.body_raw();
+        if let Some(m) = status_block_re.find(raw) {
+            if let Some(range) = m.group(1) {
+                let inner = regex_replace_all(&status_tag_re, &raw[range], "")
+                    .trim()
+                    .to_string();
+                let clipped = truncate_chars(&inner, 1500).to_string();
+                if !clipped.is_empty() {
+                    latest_status_data = clipped;
+                    break;
+                }
+            }
+        }
+    }
+
+    let persona_label = if input.persona_name.is_empty() {
+        "{{user}}"
+    } else {
+        input.persona_name
+    };
+    let writing_mode_rule = match input.is_rp_mode {
+        None => "- WRITING MODE & AGENCY: Strictly follow the active preset's writing-mode, POV, and user-agency rules without inventing unauthorized user actions.".to_string(),
+        Some(true) => "- RP AGENCY LOCK: {{user}} performs ONLY what their latest input explicitly states. Never invent unstated {{user}} dialogue, actions, feelings, or third-person proxying (\"그가/그녀가\" / \"he/she\" / \"彼/彼女\").".to_string(),
+        Some(false) => format!("- NOVEL MODE (ACTIVE FULL-CAST FICTION): Treat {persona_label} as an active, full lead character — NOT a silent RP observer. Actively write {persona_label}'s spoken back-and-forth dialogue, physical actions, gaze exchanges, reactions, and inner texture matching the [USER PERSONA] profile while advancing the full cast naturally and honoring explicit author reservations."),
+    };
+    let prose_only_rule = if has_status_data {
+        "- PROSE ONLY: Output ONLY the raw in-world prose draft. Omit <thinking>, <statusdata>, character-card status lines, and trailing memory packets (Pass 2 will polish and append footers)."
+    } else {
+        "- PROSE ONLY: Output ONLY the raw in-world prose draft. Omit reasoning tags (<thinking>), status/HUD blocks, character-card status lines, and trailing memory packets (Pass 2 will polish and append any closing blocks required by the active preset or card)."
+    };
+
+    let persona_suffix = if input.persona_name.is_empty() {
+        String::new()
+    } else {
+        format!(" (User persona: {})", input.persona_name)
+    };
+    let mut sys_parts = vec![
+        "[TWO-PASS DRAFT ENGINE — PASS 1 (IN-WORLD SCENE DRAFT)]".to_string(),
+        format!("- You are writing a clean Pass 1 scene draft for \"{safe_char}\"{persona_suffix}."),
+        writing_mode_rule,
+        "- TERMINAL-FIRST CONTINUITY: Continue seamlessly from the immediately preceding scene tail without replaying earlier turns or adding sudden contrived interruptions.".to_string(),
+        "- CANON & LORE FIDELITY: Strictly honor [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and the latest continuity snapshot (relationships, shared residence/locations, known secrets, asset tags, and speech registers). Never treat an established neighbor, relationship, or known fact as newly discovered.".to_string(),
+        "- CHARACTER VOICE FIDELITY: Match each speaker's character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats.".to_string(),
+        "- NATURAL PHYSICAL TRANSITIONS: When a character moves into a physical context that implies attire or posture changes (e.g., entering a bath or shower to wash), show the natural undressing/transition on-screen rather than keeping them awkwardly clothed.".to_string(),
+        "- ANATOMICAL & SPATIAL FEASIBILITY: Strictly honor physical reach, insertion depth, occlusion, and knowledge boundaries — never have a character touch, see, or detect something physically unreachable in the current posture (e.g., feeling the enclosed tip or pinhole of a condom with external fingers while fully inserted during penetration) or leak hidden secrets they have no sensory path to learn.".to_string(),
+        "- OUTPUT LANGUAGE PURITY: Write newly composed prose strictly in the established narrative language — zero stray Chinese/Hanzi characters (e.g., 他的手, 她的), Japanese kana, or leaked English words (e.g., here, softly, his) inside Korean narration or dialogue.".to_string(),
+    ];
+    if input.intimate_asset_mode {
+        sys_parts.push("- INTIMATE ASSET TAGS: During active sexual beats (foreplay, breast/nipple play, oral/manual, paizuri, toys, penetration, position shifts, climax/ejaculation), emit exact registered NSFW act/position/stage/climax image tags from the active card/lorebook protocol (strictly obeying its authorized NSFW outfit/segment mapping, exact spelling, progression stage numbers or climax suffixes, and file extensions) instead of generic SFW expression or idle tags.".to_string());
+    }
+    sys_parts.push(prose_only_rule.to_string());
+    if !compacted_context.is_empty() {
+        sys_parts.push(compacted_context);
+    }
+    if !latest_status_data.is_empty() {
+        sys_parts.push(format!(
+            "[LATEST CONTINUITY SNAPSHOT (READ-ONLY — DO NOT EMIT <statusdata> IN PASS 1)]\n{latest_status_data}"
+        ));
+    }
+
+    let mut msgs = vec![PromptMessage::new("system", sys_parts.join("\n\n"))];
+    let recent_start = hist_arr.len().saturating_sub(8);
+    for cm in &hist_arr[recent_start..] {
+        let body = strip_aux_blocks_from_prose(cm.body_raw());
+        if body.is_empty() {
+            continue;
+        }
+        let role = if cm.role == "user" {
+            "user"
+        } else {
+            "assistant"
+        };
+        msgs.push(PromptMessage::new(role, body));
+    }
+    if !input.terminal_tail.is_empty() {
+        msgs.push(PromptMessage::new(
+            "system",
+            format!(
+                "[TERMINAL SCENE TAIL — LAST 2,400 CHARS BEFORE THIS TURN]\n{}",
+                input.terminal_tail
+            ),
+        ));
+    }
+    if !input.user_text.is_empty() {
+        msgs.push(PromptMessage::new("user", input.user_text));
+    } else if msgs.len() == 1 {
+        msgs.push(PromptMessage::new(
+            "user",
+            "Continue directly from the current scene.",
+        ));
+    }
+    msgs
+}
+
+pub fn append_two_pass_polish_directive(
+    final_msgs: &[PromptMessage],
+    draft_text: &str,
+    terminal_tail: &str,
+    audit: Option<&DraftAuditResult>,
+    expect_status_data: Option<bool>,
+    is_korean_output: bool,
+) -> Vec<PromptMessage> {
+    let mut list = final_msgs.to_vec();
+    let has_status_data =
+        expect_status_data.unwrap_or_else(|| has_active_status_data_contract(&list));
+    let issues = audit.map(|a| a.issues.as_slice()).unwrap_or(&[]);
+    let audit_block = if issues.is_empty() {
+        "NONE — Candidate passed all structural checks. Elevate prose cadence, sensory specificity, and strict closing footer order.".to_string()
+    } else {
+        issues
+            .iter()
+            .enumerate()
+            .map(|(idx, it)| format!("{}. [{}] {}", idx + 1, it.code, it.message))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let korean_numeral_clause = if is_korean_output {
+        ", checking idiomatic Korean numeral-counter usage (e.g., `십일 층`/`11층` not `열한 층`, `열한 시` not `십일 시`)"
+    } else {
+        ""
+    };
+    let closing_order_clause = if has_status_data {
+        "and appending all required closing blocks in exact order (Prose -> <statusdata> -> Card Status Line -> External Memory Packet)."
+    } else {
+        "and appending any closing status lines or external memory packets required by the active preset, character card, or plugins in exact order (do NOT invent an unrequested <statusdata> block)."
+    };
+
+    let mut parts = vec![
+        "[TWO-PASS EDITORIAL POLISH — PASS 2 FINISHING]".to_string(),
+        format!("Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., \"아주 천천히\", \"아주 작게\", \"아주 조금\", \"very slowly\", \"とてもゆっくり\" max 1), eliminating parroted echo dialogue{korean_numeral_clause}, balancing sentence rhythm, {closing_order_clause}"),
+        "Protect each speaker's living voice (character sheet / Voice Guard cadence, endings like \"~\", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash).".to_string(),
+        "CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue.".to_string(),
+    ];
+    if !terminal_tail.is_empty() {
+        parts.push(format!(
+            "\n<terminal_scene_tail_anchor>\n{}\n</terminal_scene_tail_anchor>",
+            tail_chars(terminal_tail, 1200)
+        ));
+    }
+    parts.push(format!(
+        "\n<deterministic_guard_audit>\n{audit_block}\n</deterministic_guard_audit>"
+    ));
+    parts.push(format!(
+        "\n<pass1_candidate_draft>\n{}\n</pass1_candidate_draft>",
+        truncate_chars(draft_text, 9000)
+    ));
+    list.push(PromptMessage::new("system", parts.join("\n")));
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_sliding_stripped_tags() {
+        let pre = vec![
+            PromptMessage::new("system", "Use <hy-status>ok</hy-status>."),
+            PromptMessage::new("assistant", "First line here.\n\n<hy-status>s1</hy-status>")
+                .with_memo(Some("a1".into())),
+            PromptMessage::new("user", "next"),
+            PromptMessage::new(
+                "assistant",
+                "Second line here.\n\n<hy-status>s2</hy-status>",
+            )
+            .with_memo(Some("a2".into())),
+        ];
+        let post = vec![
+            PromptMessage::new("system", "Use <hy-status>ok</hy-status>."),
+            PromptMessage::new("assistant", "First line here.").with_memo(Some("a1".into())),
+            PromptMessage::new("user", "next"),
+            PromptMessage::new(
+                "assistant",
+                "Second line here.\n\n<hy-status>s2</hy-status>",
+            )
+            .with_memo(Some("a2".into())),
+        ];
+        let restored = restore_sliding_stripped_assistant_tags(&pre, &post);
+        assert!(restored[1].content.contains("<hy-status>s1</hy-status>"));
+    }
+
+    #[test]
+    fn audits_korean_foreign_leaks_and_impersonation() {
+        let draft = "서연이 차분하게 숨을 고르며 창밖을 바라보았다. 바람이 불어오고 거리에는 조용한 오후의 햇살이 내려앉아 있었다. 무릎을 그의 손他的手 위로 올렸고 softly 미소 지었다.\n\n[☀️ 03/04 | Park]\n<statusdata>hud</statusdata>";
+        let audit = audit_draft_with_deterministic_guards(
+            draft,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "",
+                user_text: "창밖을 보자.",
+                persona_name: "민수",
+                is_rp_mode: true,
+                intimate_asset_mode: false,
+                registered_assets: None,
+            },
+        );
+        let codes: Vec<&str> = audit.issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes.contains(&"cjk_language_leak"), "codes={codes:?}");
+        assert!(codes.contains(&"english_language_leak"), "codes={codes:?}");
+        assert!(codes.contains(&"footer_order_violation"), "codes={codes:?}");
+    }
+
+    #[test]
+    fn prunes_stale_transient_araya_hooks() {
+        let msgs = vec![
+            PromptMessage::new(
+                "system",
+                "<ARAYA_MEMORY>\n[AXIS SUMMARY]\n[P]\n- [T1] 답을 기다리는 중\n- [T1] 비밀 약속을 지켜야 함\n[N]\n- [T4] 산책함\n</ARAYA_MEMORY>",
+            ),
+            PromptMessage::new("user", "u1"),
+            PromptMessage::new("assistant", "a1"),
+            PromptMessage::new("user", "u2"),
+            PromptMessage::new("assistant", "a2"),
+            PromptMessage::new("user", "u3"),
+            PromptMessage::new("assistant", "a3"),
+            PromptMessage::new("user", "u4"),
+            PromptMessage::new("assistant", "a4"),
+        ];
+        let pruned = prune_stale_araya_pending_hooks(&msgs);
+        assert!(!pruned[0].content.contains("답을 기다리는 중"));
+        assert!(pruned[0].content.contains("비밀 약속을 지켜야 함"));
+    }
+
+    #[test]
+    fn hoists_static_bot_block_and_moves_cache_point() {
+        let long_static = format!(
+            "[Opening rules]\nopening scenario: {}\nPICTURES (cat, dog)",
+            "a".repeat(310)
+        );
+        let mut sys = PromptMessage::new("system", "Main sys");
+        sys.cache_point = Some(true);
+        let msgs = vec![
+            sys,
+            PromptMessage::new("assistant", "Hello").with_memo(Some("a1".into())),
+            PromptMessage::new("user", "Real input").with_memo(Some("u1".into())),
+            PromptMessage::new("system", long_static),
+            PromptMessage::new("user", "[Scene]\n{\"latest\":1}"),
+            PromptMessage::new("system", "[FINAL OUTPUT LOCK] Stop cleanly."),
+        ];
+        let normalized = normalize_post_chat_bot_injections(&msgs, &[], "u1", "Real input");
+        assert!(normalized[0].cache_point.is_none());
+        assert_eq!(normalized[1].cache_point, Some(true));
+        assert_eq!(normalized[3].role, "system");
+        assert!(normalized[3].content.contains("[Scene]"));
+        assert_eq!(normalized[4].content, "Real input");
+        assert!(normalized[5].content.contains("[FINAL OUTPUT LOCK]"));
+    }
+}

@@ -2,13 +2,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
+const { execFileSync, spawn } = require('node:child_process');
 
-const { REPO, makeInstall, tmpDir } = require('./helpers.cjs');
+const { REPO, fakeBinaryFor, findRealHostBinary, makeInstall, tmpDir } = require('./helpers.cjs');
 const rv = require('../tools/release_version.cjs');
 const rt = require('../tools/release_transaction.cjs');
-const { build, assertPayloadDependencies, UPDATE_URL } = require('../tools/build_release.cjs');
-const updater = require('../risustand-updater.cjs');
+const br = require('../tools/build_release.cjs');
 
 test('repo version is consistent across every declared location', () => {
     rv.verifyVersionConsistency(REPO);
@@ -16,7 +17,7 @@ test('repo version is consistent across every declared location', () => {
 
 test('plugin header: exact update URL, version within the first 512 bytes, constant in sync', () => {
     const src = fs.readFileSync(path.join(REPO, 'risustand.js'), 'utf8');
-    assert.deepEqual(src.match(/^\/\/@update-url\b[^\r\n]*$/gm), [`//@update-url ${UPDATE_URL}`]);
+    assert.deepEqual(src.match(/^\/\/@update-url\b[^\r\n]*$/gm), [`//@update-url ${br.UPDATE_URL}`]);
     const at = src.indexOf('//@version');
     assert.ok(Buffer.byteLength(src.slice(0, at)) < 400);
     const version = src.match(/^\/\/@version (\S+)$/m)[1];
@@ -24,22 +25,45 @@ test('plugin header: exact update URL, version within the first 512 bytes, const
 });
 
 test('applyReleaseVersion bumps every location and refuses non-increasing versions', () => {
-    const dir = makeInstall();
-    const cur = rv.readCurrentVersion(dir);
-    const next = rv.nextPatchVersion(cur);
-    const r = rv.applyReleaseVersion(dir, next);
-    assert.equal(r.version, next);
-    assert.deepEqual(r.changedFiles, [...rv.VERSION_TRANSACTION_FILES].sort());
-    rv.verifyVersionConsistency(dir, next);
-    assert.throws(() => rv.applyReleaseVersion(dir, next), /version_must_increase/);
-    assert.throws(() => rv.applyReleaseVersion(dir, cur), /version_must_increase/);
+    const { dir } = makeInstall();
+    try {
+        const cur = rv.readCurrentVersion(dir);
+        const next = rv.nextPatchVersion(cur);
+        const r = rv.applyReleaseVersion(dir, next);
+        assert.equal(r.version, next);
+        assert.deepEqual(r.changedFiles, [...rv.VERSION_TRANSACTION_FILES].sort());
+        rv.verifyVersionConsistency(dir, next);
+        assert.throws(() => rv.applyReleaseVersion(dir, next), /version_must_increase/);
+        assert.throws(() => rv.applyReleaseVersion(dir, cur), /version_must_increase/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
-test('version drift is detected', () => {
-    const dir = makeInstall();
-    const f = path.join(dir, 'risustand-relay-server.js');
-    fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/const RELAY_VERSION = '[^']+';/, "const RELAY_VERSION = '0.0.1';"));
-    assert.throws(() => rv.verifyVersionConsistency(dir), /RELAY_VERSION/);
+test('version drift is detected across Cargo.toml and Cargo.lock', () => {
+    const { dir } = makeInstall();
+    try {
+        const cargoPath = path.join(dir, 'Cargo.toml');
+        fs.writeFileSync(
+            cargoPath,
+            fs.readFileSync(cargoPath, 'utf8').replace(/^version = "[^"]+"$/m, 'version = "0.0.1"')
+        );
+        assert.throws(() => rv.verifyVersionConsistency(dir), /Cargo\.toml/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const { dir: dir2 } = makeInstall();
+    try {
+        const lockPath = path.join(dir2, 'Cargo.lock');
+        fs.writeFileSync(
+            lockPath,
+            fs.readFileSync(lockPath, 'utf8').replace('name = "risustand-server"\nversion = "', 'name = "risustand-server"\nversion = "9.9.9')
+        );
+        assert.throws(() => rv.verifyVersionConsistency(dir2), /Cargo\.lock/);
+    } finally {
+        fs.rmSync(dir2, { recursive: true, force: true });
+    }
 });
 
 test('release transaction: prepare / current / resume', () => {
@@ -70,130 +94,197 @@ test('release transaction: prepare / current / resume', () => {
     assert.equal(rt.resolveReleaseTarget({ state: taggedBase, currentVersion: '1.2.4', requestedVersion: '1.3.0' }).targetVersion, '1.3.0');
 });
 
-test('builder output is reproducible and accepted by the shipped updater', () => {
-    const src = makeInstall();
-    const a = build({ check: true, outputDir: tmpDir(), root: src, generatedAt: '2026-11-26T00:00:00Z' });
-    const b = build({ check: true, outputDir: tmpDir(), root: src, generatedAt: '2026-11-26T00:00:00Z' });
-    assert.equal(a.report.archiveSha256, b.report.archiveSha256);
-    const zip = fs.readFileSync(a.zipPath);
-    const v = rv.readCurrentVersion(src);
-    const verified = updater.verifyReleaseArchive(zip, { expectedVersion: v });
-    assert.equal(verified.manifest.repository, 'rusinus12-droid/RisuStand');
-    for (const sh of updater.EXECUTABLE_FILES) {
-        assert.equal(verified.modes.get(sh), 0o755);
+test('builder output is reproducible across all 3 OS targets and passes archive verification', () => {
+    for (const plat of br.KNOWN_PLATFORMS) {
+        const { dir, binPath } = makeInstall('rs-plat-', { platform: plat, useFakeBinary: true });
+        const outA = tmpDir('rs-out-a-');
+        const outB = tmpDir('rs-out-b-');
+        try {
+            const a = br.build({
+                check: true,
+                outputDir: outA,
+                root: dir,
+                platform: plat,
+                binary: binPath,
+                generatedAt: '2026-12-01T00:00:00Z',
+            });
+            const b = br.build({
+                check: true,
+                outputDir: outB,
+                root: dir,
+                platform: plat,
+                binary: binPath,
+                generatedAt: '2026-12-01T00:00:00Z',
+            });
+            assert.equal(a.report.archiveSha256, b.report.archiveSha256);
+            const zip = fs.readFileSync(a.zipPath);
+            const v = rv.readCurrentVersion(dir);
+            const verified = br.verifyBuiltArchive(zip, v, plat);
+            assert.equal(verified.manifest.repository, 'rusinus12-droid/RisuStand');
+            assert.equal(verified.manifest.platform, plat);
+            for (const sh of br.EXECUTABLE_FILES) {
+                assert.equal(verified.modes.get(sh), 0o755);
+            }
+            if (!plat.startsWith('windows')) {
+                assert.equal(verified.modes.get(br.binaryNameForPlatform(plat)), 0o755);
+            }
+            assert.throws(
+                () => br.build({ check: true, outputDir: path.dirname(a.zipPath), root: dir, platform: plat, binary: binPath }),
+                /refusing_to_overwrite/
+            );
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+            fs.rmSync(outA, { recursive: true, force: true });
+            fs.rmSync(outB, { recursive: true, force: true });
+        }
     }
-    assert.throws(() => build({ check: true, outputDir: path.dirname(a.zipPath), root: src }), /refusing_to_overwrite/);
 });
 
 test('secrets never ship: git ignores them and the builder refuses leaked values', () => {
-    const { execFileSync } = require('node:child_process');
     let ignored = null;
     try {
-        ignored = execFileSync('git', ['check-ignore', '.risustand-token', '.risustand-config.json', '.update/journal.json', 'dist/x.zip'], { cwd: REPO, encoding: 'utf8' });
+        ignored = execFileSync(
+            'git',
+            ['check-ignore', '.risustand-token', '.risustand-config.json', '.update/journal.json', 'dist/x.zip', 'risustand.exe.old'],
+            { cwd: REPO, encoding: 'utf8' }
+        );
     } catch (_) {}
-    if (ignored !== null) assert.equal(ignored.trim().split(/\r?\n/).length, 4);
+    if (ignored !== null) assert.equal(ignored.trim().split(/\r?\n/).length, 5);
 
-    const src = makeInstall();
-    const token = 'tok_' + 'abcdef0123456789';
-    fs.writeFileSync(path.join(src, '.risustand-token'), token);
-    const zip = fs.readFileSync(build({ check: true, outputDir: tmpDir(), root: src }).zipPath);
-    assert.ok(!zip.includes(Buffer.from(token)), 'token file is not packaged');
-    assert.ok(!updater.readZip(zip).some((e) => /\.risustand-/.test(e.name)));
+    const { dir, binPath, platform } = makeInstall();
+    const out1 = tmpDir('rs-sec-1-');
+    const out2 = tmpDir('rs-sec-2-');
+    try {
+        const token = 'tok_' + 'abcdef0123456789';
+        fs.writeFileSync(path.join(dir, '.risustand-token'), token);
+        const zip = fs.readFileSync(br.build({ check: true, outputDir: out1, root: dir, platform, binary: binPath }).zipPath);
+        assert.ok(!zip.includes(Buffer.from(token)), 'token file is not packaged');
+        assert.ok(!br.readZip(zip).some((e) => /\.risustand-/.test(e.name)));
 
-    fs.appendFileSync(path.join(src, 'README.md'), `\n${token}\n`);
-    assert.throws(() => build({ check: true, outputDir: tmpDir(), root: src }), /secret_value_in_payload:README\.md/);
-});
-
-test('prebuilt CI release (if provided) passes updater verification', { skip: !process.env.RISUSTAND_PREBUILT_RELEASE_DIR }, () => {
-    const dir = process.env.RISUSTAND_PREBUILT_RELEASE_DIR;
-    const zipName = fs.readdirSync(dir).find((n) => updater.parseAssetVersion(n));
-    const v = updater.parseAssetVersion(zipName);
-    assert.equal(v, rv.readCurrentVersion(REPO));
-    updater.verifyReleaseArchive(fs.readFileSync(path.join(dir, zipName)), { expectedVersion: v });
-});
-
-test('assertPayloadDependencies rejects missing relative require targets', () => {
-    assert.doesNotThrow(() => {
-        assertPayloadDependencies([
-            { rel: 'a.js', data: Buffer.from("require('./b.cjs');\n") },
-            { rel: 'b.cjs', data: Buffer.from('module.exports = {};\n') },
-        ]);
-    });
-    assert.throws(
-        () => assertPayloadDependencies([{ rel: 'a.js', data: Buffer.from("require('./missing.cjs');\n") }]),
-        /payload_missing_dependency:a\.js->\.\/missing\.cjs/
-    );
-});
-
-test('extracted release ZIP boots standalone relay server, Leave preset, and Lua WASM engine', async () => {
-    const { spawnSync } = require('node:child_process');
-    const prebuiltDir = process.env.RISUSTAND_PREBUILT_RELEASE_DIR;
-    let zipBuf;
-    let v;
-    if (prebuiltDir) {
-        const zipName = fs.readdirSync(prebuiltDir).find((n) => updater.parseAssetVersion(n));
-        v = updater.parseAssetVersion(zipName);
-        zipBuf = fs.readFileSync(path.join(prebuiltDir, zipName));
-    } else {
-        const outDir = tmpDir('rs-smoke-build-');
-        const built = build({ check: true, outputDir: outDir });
-        v = built.report.packageVersion;
-        zipBuf = fs.readFileSync(built.zipPath);
-        fs.rmSync(outDir, { recursive: true, force: true });
+        fs.appendFileSync(path.join(dir, 'README.md'), `\n${token}\n`);
+        assert.throws(
+            () => br.build({ check: true, outputDir: out2, root: dir, platform, binary: binPath }),
+            /secret_value_in_payload:README\.md/
+        );
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(out1, { recursive: true, force: true });
+        fs.rmSync(out2, { recursive: true, force: true });
     }
-    const verified = updater.verifyReleaseArchive(zipBuf, { expectedVersion: v });
+});
+
+test('prebuilt CI release (if provided) passes archive verification', { skip: !process.env.RISUSTAND_PREBUILT_RELEASE_DIR }, () => {
+    const dir = process.env.RISUSTAND_PREBUILT_RELEASE_DIR;
+    const plat = br.detectHostPlatform();
+    const expectedVer = rv.readCurrentVersion(REPO);
+    const zipName = br.expectedAssetName(expectedVer, plat);
+    assert.ok(fs.existsSync(path.join(dir, zipName)), `missing ${zipName}`);
+    br.verifyBuiltArchive(fs.readFileSync(path.join(dir, zipName)), expectedVer, plat);
+});
+
+function getFreePort() {
+    return new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.listen(0, '127.0.0.1', () => {
+            const { port } = srv.address();
+            srv.close(() => resolve(port));
+        });
+        srv.on('error', reject);
+    });
+}
+
+test('extracted release ZIP boots standalone Rust binary relay server', async () => {
+    const prebuiltDir = process.env.RISUSTAND_PREBUILT_RELEASE_DIR;
+    const plat = br.detectHostPlatform();
+    const v = rv.readCurrentVersion(REPO);
+    let zipBuf;
+    if (prebuiltDir) {
+        zipBuf = fs.readFileSync(path.join(prebuiltDir, br.expectedAssetName(v, plat)));
+    } else {
+        const hostBin = findRealHostBinary(REPO);
+        assert.ok(hostBin, 'Run `cargo build --release --bin risustand` (or debug build) before release smoke test');
+        const outDir = tmpDir('rs-smoke-build-');
+        try {
+            const built = br.build({ check: true, outputDir: outDir, platform: plat, binary: hostBin });
+            zipBuf = fs.readFileSync(built.zipPath);
+        } finally {
+            fs.rmSync(outDir, { recursive: true, force: true });
+        }
+    }
+
+    const verified = br.verifyBuiltArchive(zipBuf, v, plat);
     const appDir = tmpDir('rs-smoke-app-');
+    let child = null;
     try {
         for (const [rel, data] of verified.files) {
-            if (updater.META_FILES.includes(rel)) continue;
+            if (br.META_FILES.includes(rel)) continue;
             const dest = path.join(appDir, rel);
             fs.mkdirSync(path.dirname(dest), { recursive: true });
             fs.writeFileSync(dest, data);
         }
-        const smokeScript = [
-            "const relay = require('./risustand-relay-server.js');",
-            "const mod = require('./risustand-module-adapter.cjs');",
-            "const plug = require('./risustand-plugin-adapter.cjs');",
-            "const tts = require('./risustand-tts-provider.cjs');",
-            "const img = require('./risustand-image-provider.cjs');",
-            "const admin = require('./risustand-admin.cjs');",
-            "if (typeof plug.createPluginAdapter !== 'function' || typeof tts.createTtsProvider !== 'function' || typeof tts.normalizeVoiceProfiles !== 'function' || typeof img.createImageProvider !== 'function' || typeof admin.rotateToken !== 'function') throw new Error('missing_runtime_exports');",
-            "if (typeof relay.restoreSlidingStrippedAssistantTags !== 'function' || typeof relay.normalizePostChatBotInjections !== 'function' || typeof relay.pruneStaleArayaPendingHooks !== 'function') throw new Error('missing_prompt_cache_exports');",
-            "(async () => {",
-            "  const srv = relay.createRelayServer({ token: 'smoke-test-token-1234' });",
-            "  await new Promise((r) => srv.listen(0, '127.0.0.1', r));",
-            "  const port = srv.address().port;",
-            "  const status = await fetch('http://127.0.0.1:' + port + '/api/update/status', {",
-            "    headers: { 'X-RisuStand-Token': 'smoke-test-token-1234' },",
-            "  }).then((r) => r.json());",
-            `  if (!status || status.available !== true || status.relayVersion !== ${JSON.stringify(v)}) throw new Error('update_status_invalid');`,
-            "  const leave = await fetch('http://127.0.0.1:' + port + '/api/presets/leave', {",
-            "    headers: { 'X-RisuStand-Token': 'smoke-test-token-1234' },",
-            "  }).then((r) => r.json());",
-            "  if (!leave || leave.ok !== true || leave.filename !== 'Leave_RisuAI_Preset.risup') throw new Error('leave_preset_unavailable');",
-            "  const ttsScripts = await fetch('http://127.0.0.1:' + port + '/api/tts/scripts', {",
-            "    headers: { 'X-RisuStand-Token': 'smoke-test-token-1234' },",
-            "  }).then((r) => r.json());",
-            "  if (!ttsScripts || ttsScripts.ok !== true || !Array.isArray(ttsScripts.scripts)) throw new Error('tts_scripts_unavailable');",
-            "  const ma = mod.createModuleAdapter({ hostRpc: null });",
-            "  await ma.prepareTurn({ charIndex: 0, chatIndex: 0, charObj: { name: 'Bot', triggerscript: [{ effect: [{ type: 'triggerlua', code: 'function onStart() return true end' }] }] }, chatObj: { message: [] } });",
-            "  await ma.runTriggerMode('start');",
-            "  ma.dispose();",
-            "  await new Promise((r) => srv.close(r));",
-            "})().catch((e) => { console.error(e); process.exit(1); });",
-        ].join('\n');
-        const res = spawnSync(process.execPath, ['-e', smokeScript], { cwd: appDir, encoding: 'utf8', timeout: 30000 });
-        assert.equal(res.status, 0, res.stderr || res.stdout);
+        const binPath = path.join(appDir, br.binaryNameForPlatform(plat));
+        if (!plat.startsWith('windows')) fs.chmodSync(binPath, 0o755);
+
+        const port = await getFreePort();
+        const smokeToken = 'smoke-test-token-1234';
+        child = spawn(binPath, ['serve', '--host', '127.0.0.1', '--port', String(port), '--token', smokeToken, '--root', appDir, '--no-persist'], {
+            cwd: appDir,
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+
+        let ready = false;
+        for (let i = 0; i < 60; i += 1) {
+            if (child.exitCode !== null) break;
+            try {
+                const res = await fetch(`http://127.0.0.1:${port}/api/update/status`, {
+                    headers: { 'X-RisuStand-Token': smokeToken },
+                });
+                if (res.ok) {
+                    const status = await res.json();
+                    assert.equal(status.available, true);
+                    assert.equal(status.relayVersion, v);
+                    ready = true;
+                    break;
+                }
+            } catch (_) {}
+            await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.ok(ready, 'Rust relay binary did not become ready in time');
+
+        const leave = await fetch(`http://127.0.0.1:${port}/api/presets/leave`, {
+            headers: { 'X-RisuStand-Token': smokeToken },
+        }).then((r) => r.json());
+        assert.equal(leave.ok, true);
+        assert.equal(leave.filename, 'Leave_RisuAI_Preset.risup');
+
+        const ttsScripts = await fetch(`http://127.0.0.1:${port}/api/tts/scripts`, {
+            headers: { 'X-RisuStand-Token': smokeToken },
+        }).then((r) => r.json());
+        assert.equal(ttsScripts.ok, true);
+        assert.ok(Array.isArray(ttsScripts.scripts));
+
+        const pluginsRes = await fetch(`http://127.0.0.1:${port}/api/plugins`, {
+            headers: { 'X-RisuStand-Token': smokeToken },
+        }).then((r) => r.json());
+        assert.equal(pluginsRes.ok, true);
+        assert.ok(Array.isArray(pluginsRes.plugins));
     } finally {
+        if (child && child.exitCode === null) {
+            child.kill();
+            await new Promise((r) => child.once('exit', r));
+        }
         fs.rmSync(appDir, { recursive: true, force: true });
     }
 });
 
-test('manual-release workflow uses Node 24 actions and RUNNER_TEMP metadata path', () => {
+test('manual-release workflow uses Node 24 actions, 3-OS matrix, and RUNNER_TEMP metadata path', () => {
     const wf = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'manual-release.yml'), 'utf8');
     assert.ok(wf.includes('uses: actions/checkout@v7'));
     assert.ok(wf.includes('uses: actions/setup-node@v7'));
     assert.ok(wf.includes('uses: actions/upload-artifact@v7'));
     assert.ok(wf.includes('node-version: 24'));
     assert.ok(!wf.includes('/tmp/risustand-release.json'));
+    for (const plat of br.KNOWN_PLATFORMS) {
+        assert.ok(wf.includes(plat), `missing platform in workflow: ${plat}`);
+    }
 });

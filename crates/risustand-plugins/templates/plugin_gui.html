@@ -1,0 +1,688 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root {
+    color-scheme: __THEME_SCHEME__;
+    --bg: __THEME_BG__;
+    --text: __THEME_TEXT__;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Malgun Gothic", sans-serif;
+  }
+  #__rs_boot_state {
+    padding: 20px;
+    font-size: 13px;
+    opacity: 0.72;
+  }
+</style>
+</head>
+<body>
+<div id="__rs_boot_state">플러그인 GUI를 불러오는 중...</div>
+<script id="__rs_meta" type="application/json">__SAFE_META_JSON__</script>
+<script id="__rs_plugin_code" type="application/json">__SAFE_SCRIPT_JSON__</script>
+<script>
+(function() {
+  const meta = JSON.parse(document.getElementById('__rs_meta').textContent || '{}');
+  const pluginCode = JSON.parse(document.getElementById('__rs_plugin_code').textContent || '""');
+  let rpcSeq = 0;
+  // One id per boot of this GUI copy: the server keeps this copy's instance-lock storage keys
+  // (e.g. "active-instance" claims) apart from the backend VM copy that receives chat hooks.
+  const guiInstanceId = 'gui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  const pendingRpc = new Map();
+  const chatListeners = new Set();
+  const BATCHABLE_RPC_RX = /^(?:pluginStorage|safeLocalStorage|localPluginStorage|webStorage)\.|^db\.|^getArg(?:ument)?$|^ipc\.poll$/;
+  let rpcBatchQueue = [];
+  let rpcBatchTimer = null;
+
+  function flushRpcBatch() {
+    if (rpcBatchTimer) {
+      clearTimeout(rpcBatchTimer);
+      rpcBatchTimer = null;
+    }
+    if (!rpcBatchQueue.length) return;
+    const items = rpcBatchQueue.splice(0, 64);
+    if (rpcBatchQueue.length && !rpcBatchTimer) {
+      rpcBatchTimer = setTimeout(flushRpcBatch, 0);
+    }
+    if (items.length === 1) {
+      const one = items[0];
+      window.parent.postMessage({
+        __rsGuiRpc: 1,
+        reqId: one.reqId,
+        pluginName: meta.name,
+        guiInstanceId,
+        method: one.method,
+        args: one.args,
+      }, '*');
+      return;
+    }
+    window.parent.postMessage({
+      __rsGuiRpcBatch: 1,
+      pluginName: meta.name,
+      guiInstanceId,
+      calls: items,
+    }, '*');
+  }
+
+  function rpcCall(method, args) {
+    return new Promise((resolve, reject) => {
+      const reqId = 'gui_' + (++rpcSeq) + '_' + Date.now();
+      const timer = setTimeout(() => {
+        pendingRpc.delete(reqId);
+        reject(new Error('GUI RPC timeout: ' + method));
+      }, 45000);
+      pendingRpc.set(reqId, { resolve, reject, timer });
+      const argList = Array.isArray(args) ? args : [];
+      if (BATCHABLE_RPC_RX.test(String(method || ''))) {
+        rpcBatchQueue.push({ reqId, method, args: argList });
+        if (rpcBatchQueue.length >= 48) {
+          flushRpcBatch();
+        } else if (!rpcBatchTimer) {
+          rpcBatchTimer = setTimeout(flushRpcBatch, 4);
+        }
+        return;
+      }
+      window.parent.postMessage({
+        __rsGuiRpc: 1,
+        reqId,
+        pluginName: meta.name,
+        guiInstanceId,
+        method,
+        args: argList,
+      }, '*');
+    });
+  }
+
+  window.addEventListener('message', (ev) => {
+    const d = ev && ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.__rsGuiRpcBatchRes === 1 && Array.isArray(d.results)) {
+      for (const r of d.results) {
+        if (!r || !r.reqId || !pendingRpc.has(r.reqId)) continue;
+        const p = pendingRpc.get(r.reqId);
+        pendingRpc.delete(r.reqId);
+        clearTimeout(p.timer);
+        if (r.ok) p.resolve(r.value);
+        else p.reject(new Error(r.error || 'RPC error'));
+      }
+      if (!autoOpened && !meta.entryId && uiRegistry.length > 0 && pendingRpc.size === 0) {
+        scheduleAutoOpen(180);
+      }
+      return;
+    }
+    if (d.__rsGuiRpcRes === 1 && d.reqId && pendingRpc.has(d.reqId)) {
+      const p = pendingRpc.get(d.reqId);
+      pendingRpc.delete(d.reqId);
+      clearTimeout(p.timer);
+      if (d.ok) p.resolve(d.value);
+      else p.reject(new Error(d.error || 'RPC error'));
+      if (!autoOpened && !meta.entryId && uiRegistry.length > 0 && pendingRpc.size === 0) {
+        scheduleAutoOpen(180);
+      }
+      return;
+    }
+    if (d.__rsGuiInvokeEntry === 1) {
+      invokeEntry(d.entryId || '');
+      return;
+    }
+    if (d.__rsGuiChatChanged === 1) {
+      for (const fn of [...chatListeners]) {
+        if (typeof fn === 'function') {
+          try { fn(d.payload || { source: 'risustand' }); } catch (e) { console.error(e); }
+        }
+      }
+      return;
+    }
+    if (d.__rsGuiChannelDeliver === 1 && d.channel) {
+      const set = channelListeners.get(String(d.channel));
+      if (set && set.size) {
+        for (const fn of [...set]) {
+          if (typeof fn === 'function') {
+            try { fn(d.message, { sender: String(d.sender || ''), channel: String(d.channel) }); } catch (e) { console.error(e); }
+          }
+        }
+      }
+    }
+  });
+
+  // RisuAI SafeElement / SafeDocument compatibility helpers on DOM prototypes
+  try {
+    const ep = Element.prototype;
+    if (!ep.setInnerHTML) ep.setInnerHTML = async function(v) { this.innerHTML = String(v ?? ''); };
+    if (!ep.getInnerHTML) ep.getInnerHTML = async function() { return this.innerHTML; };
+    if (!ep.setTextContent) ep.setTextContent = async function(v) { this.textContent = String(v ?? ''); };
+    if (!ep.getTextContent) ep.getTextContent = async function() { return this.textContent; };
+    if (!ep.setStyle) ep.setStyle = async function(k, v) { this.style[k] = String(v ?? ''); };
+    if (!ep.getStyle) ep.getStyle = async function(k) { return this.style[k] || ''; };
+    if (!ep.setStyleAttribute) ep.setStyleAttribute = async function(v) { this.setAttribute('style', String(v ?? '')); };
+    if (!ep.getStyleAttribute) ep.getStyleAttribute = async function() { return this.getAttribute('style') || ''; };
+    if (!ep.getChildren) ep.getChildren = async function() { return Array.from(this.children); };
+    if (!ep.getParent) ep.getParent = async function() { return this.parentElement; };
+    if (!ep.setClassName) ep.setClassName = async function(v) { this.className = String(v ?? ''); };
+    if (!ep.getClassName) ep.getClassName = async function() { return this.className; };
+    if (!ep.addClass) ep.addClass = async function() { this.classList.add.apply(this.classList, arguments); };
+    if (!ep.removeClass) ep.removeClass = async function() { this.classList.remove.apply(this.classList, arguments); };
+    if (!ep.hasClass) ep.hasClass = async function(c) { return this.classList.contains(c); };
+    if (!ep.getValue) ep.getValue = async function() { return this.value; };
+    if (!ep.setValue) ep.setValue = async function(v) { this.value = String(v ?? ''); };
+    if (!ep.getChecked) ep.getChecked = async function() { return Boolean(this.checked); };
+    if (!ep.setChecked) ep.setChecked = async function(v) { this.checked = Boolean(v); };
+  } catch (_) {}
+
+  const uiRegistry = [];
+  const channelListeners = new Map();
+  let uiSeq = 0;
+  let invokerTimer = null;
+  let autoOpened = false;
+  let activeEntryId = '';
+  const bootStartedAt = Date.now();
+  const MAX_AUTO_OPEN_WAIT_MS = 1600;
+
+  function pickPreferredEntry(targetId) {
+    if (!uiRegistry.length) return null;
+    const wanted = String(targetId || '').trim();
+    if (wanted) {
+      const exact = uiRegistry.find((u) => u && (u.id === wanted || u.name === wanted));
+      if (exact) return exact;
+    }
+    const scoreEntry = (u) => {
+      if (!u || typeof u !== 'object') return -999;
+      let score = 0;
+      const kind = String(u.kind || '').toLowerCase();
+      const loc = String(u.location || '').toLowerCase();
+      const name = String(u.name || '');
+      if (kind === 'setting') score += 100;
+      else if (kind === 'button' && /^(?:setting|settings|hamburger|sidebar|menu|drawer|global)$/.test(loc)) score += 60;
+      else score += 20;
+      if (/(?:설정|setting|config|main|메인|대시보드|dashboard|관리|manager|studio|스튜디오|panel|패널|gui|옵션|option|열기|open)/i.test(name)) {
+        score += 25;
+      }
+      if (/(?:인풋|input|작성|compose|이어가기|continue|확장|expand|전송|send|리롤|reroll|생성|generate|번역|translate)/i.test(name)) {
+        score -= 50;
+      }
+      return score;
+    };
+    let best = uiRegistry[0];
+    let bestScore = scoreEntry(best);
+    for (let i = 1; i < uiRegistry.length; i += 1) {
+      const sc = scoreEntry(uiRegistry[i]);
+      if (sc > bestScore) {
+        best = uiRegistry[i];
+        bestScore = sc;
+      }
+    }
+    return best;
+  }
+
+  function reportUiItems() {
+    window.parent.postMessage({
+      __rsGuiItems: 1,
+      pluginName: meta.name,
+      activeEntryId,
+      items: uiRegistry.map((u) => ({
+        id: u.id,
+        name: u.name,
+        kind: u.kind,
+        location: u.location || '',
+        icon: u.icon || '',
+        iconType: u.iconType || 'none',
+      })),
+    }, '*');
+  }
+
+  async function invokeEntry(targetId) {
+    const pick = pickPreferredEntry(targetId);
+    if (!pick || typeof pick.callback !== 'function') return false;
+    const boot = document.getElementById('__rs_boot_state');
+    if (boot) boot.remove();
+    autoOpened = true;
+    activeEntryId = pick.id;
+    window.parent.postMessage({
+      __rsGuiActiveEntry: 1,
+      pluginName: meta.name,
+      entryId: pick.id,
+      name: pick.name,
+    }, '*');
+    reportUiItems();
+    try {
+      await pick.callback();
+    } catch (e) {
+      const box = document.createElement('pre');
+      box.style.cssText = 'margin:16px;padding:12px;border-radius:10px;background:#450a0a;color:#fecaca;white-space:pre-wrap;font-size:12px;';
+      box.textContent = 'GUI 실행 오류: ' + (e && e.stack ? e.stack : String(e));
+      document.body.appendChild(box);
+    }
+    return true;
+  }
+
+  function scheduleAutoOpen(delayMs) {
+    if (autoOpened) return;
+    if (invokerTimer) clearTimeout(invokerTimer);
+    const reqDelay = typeof delayMs === 'number' && delayMs >= 0 ? delayMs : 200;
+    const elapsed = Date.now() - bootStartedAt;
+    const wait = elapsed >= MAX_AUTO_OPEN_WAIT_MS
+      ? 20
+      : Math.min(reqDelay, Math.max(20, MAX_AUTO_OPEN_WAIT_MS - elapsed));
+    invokerTimer = setTimeout(() => {
+      if (autoOpened) return;
+      if (uiRegistry.length) {
+        if (pendingRpc.size > 0 && !meta.entryId && (Date.now() - bootStartedAt) < MAX_AUTO_OPEN_WAIT_MS) {
+          scheduleAutoOpen(180);
+          return;
+        }
+        invokeEntry(meta.entryId);
+      } else {
+        const boot = document.getElementById('__rs_boot_state');
+        if (boot) {
+          boot.textContent = '이 플러그인은 별도의 GUI 설정 화면(registerSetting/registerButton)을 등록하지 않았습니다.';
+        }
+      }
+    }, uiRegistry.length ? wait : 450);
+  }
+
+  function decodeBase64ToBytes(b64) {
+    const bin = atob(String(b64 || ''));
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+
+  function encodeBytesToBase64(bytes) {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function packAssetArg(data) {
+    if (data instanceof Uint8Array) return { __b64: encodeBytesToBase64(data) };
+    if (data instanceof ArrayBuffer) return { __b64: encodeBytesToBase64(new Uint8Array(data)) };
+    if (ArrayBuffer.isView(data)) return { __b64: encodeBytesToBase64(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) };
+    return data;
+  }
+
+  const baseApi = {
+    apiVersion: '3.0',
+    apiVersionCompatibleWith: ['3.0'],
+    getArgument: (k) => rpcCall('getArgument', [String(k || '')]),
+    setArgument: (k, v) => rpcCall('setArgument', [String(k || ''), v]),
+    getArg: (k) => rpcCall('getArg', [String(k || '')]),
+    setArg: (k, v) => rpcCall('setArg', [String(k || ''), v]),
+
+    pluginStorage: {
+      getItem: (k) => rpcCall('pluginStorage.getItem', [String(k ?? '')]),
+      setItem: (k, v) => rpcCall('pluginStorage.setItem', [String(k ?? ''), v]),
+      removeItem: (k) => rpcCall('pluginStorage.removeItem', [String(k ?? '')]),
+      clear: () => rpcCall('pluginStorage.clear', []),
+      keys: () => rpcCall('pluginStorage.keys', []),
+      key: (i) => rpcCall('pluginStorage.key', [Number(i)]),
+      length: () => rpcCall('pluginStorage.length', []),
+    },
+    safeLocalStorage: {
+      getItem: (k) => rpcCall('safeLocalStorage.getItem', [String(k ?? '')]),
+      setItem: (k, v) => rpcCall('safeLocalStorage.setItem', [String(k ?? ''), String(v ?? '')]),
+      removeItem: (k) => rpcCall('safeLocalStorage.removeItem', [String(k ?? '')]),
+      clear: () => rpcCall('safeLocalStorage.clear', []),
+      keys: () => rpcCall('safeLocalStorage.keys', []),
+      key: (i) => rpcCall('safeLocalStorage.key', [Number(i)]),
+      length: () => rpcCall('safeLocalStorage.length', []),
+    },
+    getLocalPluginStorage: async () => ({
+      __classType: 'REMOTE_REQUIRED',
+      getItem: (k) => rpcCall('localPluginStorage.getItem', [String(k ?? '')]),
+      setItem: (k, v) => rpcCall('localPluginStorage.setItem', [String(k ?? ''), v]),
+      removeItem: (k) => rpcCall('localPluginStorage.removeItem', [String(k ?? '')]),
+      keys: () => rpcCall('localPluginStorage.keys', []),
+      key: (i) => rpcCall('localPluginStorage.key', [Number(i)]),
+      length: () => rpcCall('localPluginStorage.length', []),
+      clear: () => rpcCall('localPluginStorage.clear', []),
+    }),
+
+    getDatabase: (keys) => rpcCall('db.getDatabase', [keys === undefined ? 'all' : keys]),
+    setDatabase: (patch) => rpcCall('db.setDatabase', [patch]),
+    setDatabaseLite: (patch) => rpcCall('db.setDatabaseLite', [patch]),
+    getCharacter: () => rpcCall('db.getCharacterActive', []),
+    getChar: () => rpcCall('db.getCharacterActive', []),
+    setCharacter: (c) => rpcCall('db.setCharacterActive', [c]),
+    setChar: (c) => rpcCall('db.setCharacterActive', [c]),
+    getCharacterFromIndex: (idx) => rpcCall('db.getCharacter', [Number(idx)]),
+    setCharacterToIndex: (idx, c) => rpcCall('db.setCharacter', [Number(idx), c]),
+    getCurrentCharacterIndex: () => rpcCall('db.getCurrentCharacterIndex', []),
+    getCurrentChatIndex: () => rpcCall('db.getCurrentChatIndex', []),
+    getChat: () => rpcCall('db.getChatActive', []),
+    getCurrentChat: () => rpcCall('db.getChatActive', []),
+    setChat: (chat) => rpcCall('db.setChatActive', [chat]),
+    setCurrentChat: (chat) => rpcCall('db.setChatActive', [chat]),
+    getChatFromIndex: (cIdx, chIdx) => rpcCall('db.getChat', [Number(cIdx), Number(chIdx)]),
+    setChatToIndex: (cIdx, chIdx, chat) => rpcCall('db.setChat', [Number(cIdx), Number(chIdx), chat]),
+    loadPlugins: async () => {
+      await rpcCall('db.reloadPcPlugins', [meta.name]);
+      window.parent.postMessage({ __rsGuiReloadPlugin: 1, pluginName: meta.name }, '*');
+      return true;
+    },
+    reloadPlugins: async () => {
+      await rpcCall('db.reloadPcPlugins', [meta.name]);
+      window.parent.postMessage({ __rsGuiReloadPlugin: 1, pluginName: meta.name }, '*');
+      return true;
+    },
+    reload: async () => {
+      await rpcCall('db.reloadPcPlugins', [meta.name]);
+      window.parent.postMessage({ __rsGuiReloadPlugin: 1, pluginName: meta.name }, '*');
+      return true;
+    },
+    readImage: async (p) => {
+      const r = await rpcCall('asset.readImage', [String(p || '')]);
+      return (r && r.__b64) ? decodeBase64ToBytes(r.__b64) : null;
+    },
+    saveAsset: async (data) => rpcCall('asset.saveAsset', [packAssetArg(data)]),
+    readInlay: (id) => rpcCall('asset.readInlay', [String(id || '')]),
+    createInlay: async (data, opts) => rpcCall('asset.createInlay', [packAssetArg(data), opts || {}]),
+
+    getRootDocument: async () => document,
+    getRootContainer: async () => document.body,
+    getPluginRoot: async () => document.body,
+    createMutationObserver: async (cb) => new MutationObserver(cb),
+    showContainer: async () => {
+      const boot = document.getElementById('__rs_boot_state');
+      if (boot) boot.remove();
+      window.parent.postMessage({ __rsGuiShown: 1, pluginName: meta.name }, '*');
+      return true;
+    },
+    hideContainer: async () => {
+      window.parent.postMessage({ __rsGuiClose: 1, pluginName: meta.name }, '*');
+      return true;
+    },
+
+    registerSetting: async (name, callback, icon = '', iconType = 'none', providedId) => {
+      const id = providedId || ('ui_set_' + (++uiSeq));
+      const item = { id, kind: 'setting', name: String(name || '설정'), icon: String(icon || ''), iconType: iconType || 'none', callback };
+      const idx = uiRegistry.findIndex((x) => x.id === id);
+      if (idx >= 0) uiRegistry[idx] = item;
+      else uiRegistry.push(item);
+      reportUiItems();
+      if (!autoOpened && meta.entryId && (id === meta.entryId || item.name === meta.entryId)) {
+        setTimeout(() => { if (!autoOpened) invokeEntry(meta.entryId); }, 30);
+      } else {
+        scheduleAutoOpen(200);
+      }
+      return { id };
+    },
+    registerButton: async (opts, callback) => {
+      const arg = opts && typeof opts === 'object' ? opts : {};
+      const id = arg.id || ('ui_btn_' + (++uiSeq));
+      const item = { id, kind: 'button', location: arg.location || 'action', name: String(arg.name || 'GUI'), icon: String(arg.icon || ''), iconType: arg.iconType || 'none', callback };
+      const idx = uiRegistry.findIndex((x) => x.id === id);
+      if (idx >= 0) uiRegistry[idx] = item;
+      else uiRegistry.push(item);
+      reportUiItems();
+      if (!autoOpened && meta.entryId && (id === meta.entryId || item.name === meta.entryId)) {
+        setTimeout(() => { if (!autoOpened) invokeEntry(meta.entryId); }, 30);
+      } else {
+        scheduleAutoOpen(200);
+      }
+      return { id };
+    },
+    unregisterUIPart: async (id) => {
+      const idx = uiRegistry.findIndex((x) => x.id === String(id));
+      if (idx >= 0) uiRegistry.splice(idx, 1);
+      reportUiItems();
+      return true;
+    },
+
+    nativeFetch: async (url, init = {}) => {
+      const headers = {};
+      if (init && init.headers) {
+        new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
+      }
+      let bodyStr = null;
+      if (init && init.body !== undefined && init.body !== null) {
+        bodyStr = typeof init.body === 'string' ? init.body : JSON.stringify(init.body);
+      }
+      const res = await rpcCall('nativeFetch', [String(url || ''), {
+        method: (init && init.method) || (bodyStr !== null ? 'POST' : 'GET'),
+        headers,
+        body: bodyStr,
+      }]);
+      const bytes = decodeBase64ToBytes(res && res.bodyBase64);
+      const status = Number((res && res.status) || 200);
+      return new Response(status === 204 || status === 304 ? null : bytes, {
+        status,
+        statusText: (res && res.statusText) || '',
+        headers: (res && res.headers) || {},
+      });
+    },
+    risuFetch: async (url, opts = {}) => {
+      const r = await rpcCall('risuFetch', [String(url || ''), opts || {}]);
+      if (r && typeof r === 'object') {
+        r.json = async () => (typeof r.data === 'string' ? JSON.parse(r.data) : r.data);
+        r.text = async () => (typeof r.data === 'string' ? r.data : JSON.stringify(r.data ?? ''));
+      }
+      return r;
+    },
+    runLLMModel: (req) => rpcCall('runLLMModel', [req || {}]),
+    parseRisuChat: (src, opts = {}) => rpcCall('parseRisuChat', [String(src ?? ''), opts && typeof opts === 'object' ? opts : {}]),
+
+    addPluginChannelListener: async (ch, fn) => {
+      if (typeof fn !== 'function') return false;
+      const chKey = String(ch);
+      let set = channelListeners.get(chKey);
+      if (!set) {
+        set = new Set();
+        channelListeners.set(chKey, set);
+      }
+      set.add(fn);
+      if (!window.__rsIpcCursorProm) {
+        window.__rsLastIpcSeq = 0;
+        window.__rsIpcCursorProm = rpcCall('ipc.poll', [0, true]).then((initRes) => {
+          if (initRes && typeof initRes.latestSeq === 'number') {
+            window.__rsLastIpcSeq = Math.max(window.__rsLastIpcSeq || 0, initRes.latestSeq);
+          }
+        }).catch(() => {});
+      }
+      await window.__rsIpcCursorProm;
+      if (!window.__rsPollIpcNow) {
+        let polling = false;
+        window.__rsPollIpcNow = async () => {
+          if (polling || channelListeners.size === 0) return;
+          polling = true;
+          try {
+            const res = await rpcCall('ipc.poll', [window.__rsLastIpcSeq || 0]);
+            if (res && typeof res.latestSeq === 'number') {
+              window.__rsLastIpcSeq = Math.max(window.__rsLastIpcSeq || 0, res.latestSeq);
+            }
+            const list = Array.isArray(res && res.events) ? res.events : [];
+            for (const ev of list) {
+              const targetSet = channelListeners.get(String(ev.channel || ''));
+              if (!targetSet || !targetSet.size) continue;
+              const metaObj = { sender: String(ev.sender || ''), channel: String(ev.channel || '') };
+              for (const listener of [...targetSet]) {
+                if (typeof listener === 'function') {
+                  try { listener(ev.message, metaObj); } catch (e) { console.error(e); }
+                }
+              }
+            }
+          } catch (_) {} finally {
+            polling = false;
+          }
+        };
+      }
+      if (!window.__rsIpcPollTimer) {
+        window.__rsIpcPollTimer = setInterval(window.__rsPollIpcNow, 120);
+      }
+      return true;
+    },
+    removePluginChannelListener: async (ch, fn) => {
+      const chKey = String(ch);
+      if (typeof fn === 'function') {
+        const set = channelListeners.get(chKey);
+        if (set) {
+          set.delete(fn);
+          if (!set.size) channelListeners.delete(chKey);
+        }
+      } else {
+        channelListeners.delete(chKey);
+      }
+      return true;
+    },
+    unregisterPluginChannelListener: async (ch, fn) => {
+      const chKey = String(ch);
+      if (typeof fn === 'function') {
+        const set = channelListeners.get(chKey);
+        if (set) {
+          set.delete(fn);
+          if (!set.size) channelListeners.delete(chKey);
+        }
+      } else {
+        channelListeners.delete(chKey);
+      }
+      return true;
+    },
+    postPluginChannelMessage: async (target, ch, msg) => {
+      const ok = await rpcCall('ipc.post', [String(target || ''), String(ch || ''), msg]);
+      if (typeof window.__rsPollIpcNow === 'function' && channelListeners.size > 0) {
+        setTimeout(() => { void window.__rsPollIpcNow(); }, 15);
+        setTimeout(() => { void window.__rsPollIpcNow(); }, 75);
+      }
+      return ok;
+    },
+
+    getRuntimeInfo: async () => ({ apiVersion: '3.0', platform: 'risustand-remote-gui', saveMethod: 'local' }),
+    requestPluginPermission: async () => true,
+    getColorScheme: async () => ({ type: meta.theme === 'light' ? 'light' : 'dark', bgcolor: meta.theme === 'light' ? '#ffffff' : '#0f172a', textcolor: meta.theme === 'light' ? '#1b1c1d' : '#e2e8f0' }),
+    getTextTheme: async () => ({ name: 'standard', customTheme: {} }),
+    changeColorScheme: async () => {},
+    setColorScheme: async () => {},
+    changeTextTheme: async () => {},
+    setCustomTextTheme: async () => {},
+    unwarpSafeArray: async (a) => (Array.isArray(a) ? a : []),
+    alertError: async (msg) => { window.alert(String(msg || 'Error')); },
+    log: (...a) => console.log(...a),
+    onUnload: async () => {},
+    addRisuChatListener: async (modeOrFn, fn) => {
+      const listener = typeof modeOrFn === 'function' ? modeOrFn : fn;
+      if (typeof listener === 'function') chatListeners.add(listener);
+    },
+    removeRisuChatListener: async (modeOrFn, fn) => {
+      const listener = typeof modeOrFn === 'function' ? modeOrFn : fn;
+      if (typeof listener === 'function') chatListeners.delete(listener);
+    },
+    addRisuReplacer: async () => {},
+    removeRisuReplacer: async () => {},
+    addRisuScriptHandler: async () => {},
+    removeRisuScriptHandler: async () => {},
+    registerBodyIntercepter: async () => ({ id: 'gui-noop' }),
+    unregisterBodyIntercepter: async () => {},
+  };
+
+  const apiProxy = new Proxy(baseApi, {
+    get(target, prop) {
+      if (Reflect.has(target, prop)) return Reflect.get(target, prop);
+      if (typeof prop === 'symbol' || prop === 'then' || prop === 'catch' || prop === 'finally') return undefined;
+      return async () => undefined;
+    },
+  });
+
+  function makeIframeWebStorage(scope, initialObj) {
+    const map = new Map();
+    if (initialObj && typeof initialObj === 'object') {
+      for (const [k, v] of Object.entries(initialObj)) {
+        map.set(String(k), String(v ?? ''));
+      }
+    }
+    const methods = {
+      getItem: (k) => (map.has(String(k)) ? map.get(String(k)) : null),
+      setItem: (k, v) => {
+        const key = String(k);
+        const val = String(v);
+        map.set(key, val);
+        rpcCall('webStorage.setItem', [scope, key, val]).catch(() => {});
+      },
+      removeItem: (k) => {
+        const key = String(k);
+        map.delete(key);
+        rpcCall('webStorage.removeItem', [scope, key]).catch(() => {});
+      },
+      clear: () => {
+        map.clear();
+        rpcCall('webStorage.clear', [scope]).catch(() => {});
+      },
+      key: (i) => {
+        const idx = Number(i);
+        const ks = Array.from(map.keys());
+        return (Number.isInteger(idx) && idx >= 0 && idx < ks.length) ? ks[idx] : null;
+      },
+    };
+    return new Proxy(methods, {
+      get(target, prop) {
+        if (prop === 'length') return map.size;
+        if (Reflect.has(target, prop)) return Reflect.get(target, prop);
+        if (typeof prop === 'string') return map.has(prop) ? map.get(prop) : undefined;
+        return undefined;
+      },
+      set(target, prop, value) {
+        if (typeof prop === 'string' && prop !== 'length' && !Reflect.has(target, prop)) {
+          target.setItem(prop, value);
+          return true;
+        }
+        return Reflect.set(target, prop, value);
+      },
+      deleteProperty(target, prop) {
+        if (typeof prop === 'string' && prop !== 'length' && !Reflect.has(target, prop)) {
+          target.removeItem(prop);
+          return true;
+        }
+        return false;
+      },
+      has(target, prop) {
+        return Reflect.has(target, prop) || (typeof prop === 'string' && (prop === 'length' || map.has(prop)));
+      },
+      ownKeys() {
+        return Array.from(map.keys());
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === 'string' && map.has(prop)) {
+          return { enumerable: true, configurable: true, writable: true, value: map.get(prop) };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+  }
+
+  const syncLocalStorage = makeIframeWebStorage('local', meta.webLocalSnapshot);
+  const syncSessionStorage = makeIframeWebStorage('session', meta.webSessionSnapshot);
+  try { Object.defineProperty(window, 'localStorage', { configurable: true, get: () => syncLocalStorage }); } catch (_) {}
+  try { Object.defineProperty(window, 'sessionStorage', { configurable: true, get: () => syncSessionStorage }); } catch (_) {}
+
+  window.Risuai = window.RisuAI = window.risuai = window.risuApi = window.risuAPI = apiProxy;
+
+  try {
+    const fn = new Function('localStorage', 'sessionStorage', pluginCode);
+    const maybePromise = fn(syncLocalStorage, syncSessionStorage);
+    if (maybePromise && typeof maybePromise.catch === 'function') {
+      maybePromise.catch((err) => {
+        console.error('[Plugin GUI Async Error]', err);
+      });
+    }
+    scheduleAutoOpen();
+  } catch (err) {
+    const boot = document.getElementById('__rs_boot_state') || document.body;
+    boot.innerHTML = '';
+    const pre = document.createElement('pre');
+    pre.style.cssText = 'margin:16px;padding:12px;border-radius:10px;background:#450a0a;color:#fecaca;white-space:pre-wrap;font-size:12px;';
+    pre.textContent = '플러그인 GUI 로드 실패: ' + (err && err.stack ? err.stack : String(err));
+    boot.appendChild(pre);
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,65 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main, feat/rust-rewrite]
+  pull_request:
+    branches: [main, feat/rust-rewrite]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (x86_64-pc-windows-msvc)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            run_tests: true
+          - name: Linux (x86_64-unknown-linux-gnu)
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            run_tests: true
+          - name: macOS ARM64 (aarch64-apple-darwin)
+            os: macos-14
+            target: aarch64-apple-darwin
+            run_tests: true
+          - name: macOS x86_64 (x86_64-apple-darwin)
+            os: macos-14
+            target: x86_64-apple-darwin
+            run_tests: false
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check formatting
+        if: matrix.run_tests
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+
+      - name: Run tests
+        if: matrix.run_tests
+        run: cargo test --workspace --target ${{ matrix.target }}
+
+      - name: Cross-build binary
+        if: "!matrix.run_tests"
+        run: cargo build --workspace --target ${{ matrix.target }}

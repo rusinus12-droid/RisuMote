@@ -2,9 +2,10 @@
 set -e
 cd "$(dirname "$0")"
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "[ERROR] Node.js is not installed. Install Node.js 18+ from https://nodejs.org"
+if [ ! -f "./risustand" ]; then
+  echo "[ERROR] ./risustand not found in $(pwd)"
   exit 1
 fi
+chmod +x ./risustand 2>/dev/null || true
 
-node risustand-admin.cjs token "$@"
+./risustand admin token "$@"

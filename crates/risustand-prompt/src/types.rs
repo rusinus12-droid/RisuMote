@@ -1,0 +1,299 @@
+//! Shared types for prompt messages, character snapshots, and RisuAI presets.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::lorebook::LoreEntry;
+use crate::ooc::{ChatHistoryMessage, OocThreadEntry};
+
+/// Serialized OpenAI-style message with optional RisuAI metadata fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+    #[serde(rename = "_cachePoint", skip_serializing_if = "Option::is_none")]
+    pub cache_point: Option<bool>,
+}
+
+impl PromptMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            memo: None,
+            cache_point: None,
+        }
+    }
+
+    pub fn with_memo(mut self, memo: Option<String>) -> Self {
+        self.memo = memo.filter(|m| !m.is_empty());
+        self
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| {
+            serde_json::json!({
+                "role": self.role,
+                "content": self.content,
+            })
+        })
+    }
+}
+
+/// One entry in a RisuAI preset `promptTemplate`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresetTemplateItem {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type2: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role2: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub range_start: Value,
+    #[serde(default)]
+    pub range_end: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inner_format: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// RisuAI preset structure consumed by the Direct Prompt Builder.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresetData {
+    pub id: String,
+    pub name: String,
+    pub prompt_template: Vec<PresetTemplateItem>,
+    pub toggle_syntax: String,
+    pub custom_prompt_template_toggle: String,
+    pub default_variables: String,
+    pub template_default_variables: String,
+    pub global_note: String,
+    pub main_prompt: String,
+    pub jailbreak: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_response: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl PresetData {
+    pub fn effective_toggle_syntax(&self) -> &str {
+        if !self.toggle_syntax.is_empty() {
+            &self.toggle_syntax
+        } else {
+            &self.custom_prompt_template_toggle
+        }
+    }
+
+    pub fn effective_default_variables(&self) -> &str {
+        if !self.default_variables.is_empty() {
+            &self.default_variables
+        } else {
+            &self.template_default_variables
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DepthPrompt {
+    pub prompt: String,
+    pub depth: isize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomToggleBlock {
+    pub syntax: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Character/persona metadata inside a PC browser snapshot (`snap.charContext`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharContext {
+    pub char_id: String,
+    pub name: String,
+    pub system_prompt: String,
+    pub desc: String,
+    pub personality: String,
+    pub scenario: String,
+    pub persona_name: String,
+    pub persona_prompt: String,
+    pub note: String,
+    pub memory: String,
+    pub replace_global_note: String,
+    pub module_lore: String,
+    pub lore_entries: Option<Vec<LoreEntry>>,
+    pub lore_depth: usize,
+    pub lore_token_budget: usize,
+    pub lore_recursive: bool,
+    pub lore_full_word: bool,
+    pub fm_index: Option<isize>,
+    pub total_chat_messages: Option<usize>,
+    pub depth_prompt: Option<DepthPrompt>,
+    pub char_asset_names: Vec<String>,
+    pub emotion_names: Vec<String>,
+    pub module_asset_map: BTreeMap<String, Vec<String>>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for CharContext {
+    fn default() -> Self {
+        Self {
+            char_id: String::new(),
+            name: String::new(),
+            system_prompt: String::new(),
+            desc: String::new(),
+            personality: String::new(),
+            scenario: String::new(),
+            persona_name: String::new(),
+            persona_prompt: String::new(),
+            note: String::new(),
+            memory: String::new(),
+            replace_global_note: String::new(),
+            module_lore: String::new(),
+            lore_entries: None,
+            lore_depth: 0,
+            lore_token_budget: 0,
+            lore_recursive: true,
+            lore_full_word: false,
+            fm_index: None,
+            total_chat_messages: None,
+            depth_prompt: None,
+            char_asset_names: Vec::new(),
+            emotion_names: Vec::new(),
+            module_asset_map: BTreeMap::new(),
+            extra: Map::new(),
+        }
+    }
+}
+
+/// Active browser snapshot passed to direct prompt assembly.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PromptSnapshot {
+    pub char_index: Option<isize>,
+    pub char_name: String,
+    pub fm_index: Option<isize>,
+    pub total_messages: Option<usize>,
+    pub char_context: Option<CharContext>,
+    pub messages: Vec<ChatHistoryMessage>,
+    pub custom_toggle_blocks: Vec<CustomToggleBlock>,
+    pub global_toggle_values: BTreeMap<String, Value>,
+    pub local_toggle_values: BTreeMap<String, Value>,
+    pub use_locally_set_global_variables: bool,
+    pub chat_variables: BTreeMap<String, Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Manual preset toggle block saved in config.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ManualPresetToggle {
+    pub id: String,
+    pub parent_preset_id: String,
+    pub enabled: bool,
+    pub syntax: String,
+}
+
+impl Default for ManualPresetToggle {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            parent_preset_id: String::new(),
+            enabled: true,
+            syntax: String::new(),
+        }
+    }
+}
+
+/// Input parameters for [`crate::builder::build_direct_prompt_messages`].
+#[derive(Debug, Clone, Default)]
+pub struct DirectPromptInput<'a> {
+    pub preset: Option<&'a PresetData>,
+    pub snap: Option<&'a PromptSnapshot>,
+    pub history_messages: &'a [ChatHistoryMessage],
+    pub user_text: &'a str,
+    pub staged_user_chat_id: &'a str,
+    pub remote_toggle_values: Option<&'a BTreeMap<String, String>>,
+    pub config_direct_preset_id: &'a str,
+    pub config_preset_toggles: &'a [ManualPresetToggle],
+    pub disabled_lore_uids: &'a [String],
+    pub enabled_module_lore_uids: &'a [String],
+    pub pinned_lore_uids: &'a [String],
+    pub model_name: &'a str,
+    pub selected_ooc_entries: &'a [OocThreadEntry],
+    pub ooc_thread_entries: &'a [OocThreadEntry],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftAuditIssue {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftAuditResult {
+    pub ok: bool,
+    pub issues: Vec<DraftAuditIssue>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ForeignLanguageLeaks {
+    pub cjk_leaks: Vec<String>,
+    pub english_leaks: Vec<String>,
+    pub all_leaks: Vec<String>,
+}
+
+/// Standalone OOC prompt builder input.
+#[derive(Debug, Clone, Default)]
+pub struct StandaloneOocInput<'a> {
+    pub snap: Option<&'a PromptSnapshot>,
+    pub history_messages: &'a [ChatHistoryMessage],
+    pub user_text: &'a str,
+    pub persona_mode: &'a str,
+    pub output_lang: &'a str,
+    pub config_direct_preset_id: &'a str,
+    pub config_preset_toggles: &'a [ManualPresetToggle],
+    pub disabled_lore_uids: &'a [String],
+    pub enabled_module_lore_uids: &'a [String],
+    pub pinned_lore_uids: &'a [String],
+    pub ooc_thread_entries: &'a [OocThreadEntry],
+}
+
+/// Pass 1 two-pass draft builder input.
+#[derive(Debug, Clone, Default)]
+pub struct TwoPassDraftInput<'a> {
+    pub built_messages: &'a [PromptMessage],
+    pub history_messages: &'a [ChatHistoryMessage],
+    pub terminal_tail: &'a str,
+    pub user_text: &'a str,
+    pub char_name: &'a str,
+    pub persona_name: &'a str,
+    pub is_rp_mode: Option<bool>,
+    pub intimate_asset_mode: bool,
+    pub expect_status_data: Option<bool>,
+}

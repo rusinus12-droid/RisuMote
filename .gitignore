@@ -16,10 +16,16 @@
 .update/
 *.new
 *.rs-tmp-*
+*.rs-failed-*
+risustand.exe.old*
+risustand.old*
 
 # ── Release builder output ──
 dist/
 RELEASES/
+
+# ── Rust build output ──
+/target/
 
 # ── OS / editor noise ──
 .DS_Store

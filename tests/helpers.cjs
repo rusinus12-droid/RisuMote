@@ -4,50 +4,64 @@ const os = require('node:os');
 const path = require('node:path');
 
 const REPO = path.resolve(__dirname, '..');
-const updater = require('../risustand-updater.cjs');
+const br = require('../tools/build_release.cjs');
 
-/** Copies the shippable files into a fresh temp dir (never touches the repo). */
-function makeInstall(prefix = 'rs-test-') {
+function fakeBinaryFor(platform, marker = 'test') {
+    let head;
+    if (platform.startsWith('windows')) {
+        head = Buffer.alloc(64, 0);
+        head[0] = 0x4d;
+        head[1] = 0x5a;
+    } else if (platform.startsWith('linux')) {
+        head = Buffer.alloc(32, 0);
+        head[0] = 0x7f;
+        head[1] = 0x45;
+        head[2] = 0x4c;
+        head[3] = 0x46;
+    } else {
+        head = Buffer.alloc(32, 0);
+        head.writeUInt32LE(0xfeedfacf, 0);
+    }
+    return Buffer.concat([head, Buffer.from(marker, 'utf8')]);
+}
+
+function findRealHostBinary(root = REPO) {
+    const plat = br.detectHostPlatform();
+    const binName = br.binaryNameForPlatform(plat);
+    const triple = br.TARGET_FOR_PLATFORM[plat];
+    const candidates = [
+        path.join(root, 'target', 'release', binName),
+        triple ? path.join(root, 'target', triple, 'release', binName) : null,
+        path.join(root, 'target', 'debug', binName),
+        triple ? path.join(root, 'target', triple, 'debug', binName) : null,
+    ].filter(Boolean);
+    return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+/** Copies the versioned & shippable files into a fresh temp dir (never touches the repo). */
+function makeInstall(prefix = 'rs-test-', { platform = br.detectHostPlatform(), useFakeBinary = true } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-    for (const rel of updater.PAYLOAD_FILES) {
+    const files = [...br.COMMON_ASSETS, ...br.LAUNCHER_FILES, 'Cargo.toml', 'Cargo.lock'];
+    for (const rel of files) {
+        const src = path.join(REPO, rel);
+        if (!fs.existsSync(src)) continue;
         const dest = path.join(dir, rel);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.copyFileSync(path.join(REPO, rel), dest);
+        fs.copyFileSync(src, dest);
     }
-    return dir;
+    const binName = br.binaryNameForPlatform(platform);
+    const destBin = path.join(dir, binName);
+    const realBin = !useFakeBinary ? findRealHostBinary(REPO) : null;
+    if (realBin && platform === br.detectHostPlatform()) {
+        fs.copyFileSync(realBin, destBin);
+    } else {
+        fs.writeFileSync(destBin, fakeBinaryFor(platform, '1.3.0'));
+    }
+    return { dir, binPath: destBin, platform };
 }
 
 function tmpDir(prefix = 'rs-out-') {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-/** Fake fetch serving one GitHub "latest release" with the given zip. */
-function fakeGitHub({ version, zip, digest, assetName = updater.expectedAssetName(version), draft = false }) {
-    const calls = [];
-    const crypto = require('node:crypto');
-    const sha = digest === undefined ? crypto.createHash('sha256').update(zip).digest('hex') : digest;
-    const fetchImpl = async (url) => {
-        calls.push(url);
-        if (url.endsWith('/releases/latest')) {
-            return {
-                ok: true,
-                status: 200,
-                json: async () => ({
-                    tag_name: `v${version}`,
-                    draft,
-                    prerelease: false,
-                    html_url: `https://github.com/rusinus12-droid/RisuStand/releases/tag/v${version}`,
-                    body: 'notes',
-                    assets: [{ name: assetName, browser_download_url: 'https://example.invalid/asset.zip', size: zip.length, digest: sha ? `sha256:${sha}` : null }],
-                }),
-            };
-        }
-        if (url === 'https://example.invalid/asset.zip') {
-            return { ok: true, status: 200, arrayBuffer: async () => zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.length) };
-        }
-        return { ok: false, status: 404 };
-    };
-    return { fetchImpl, calls };
-}
-
-module.exports = { REPO, makeInstall, tmpDir, fakeGitHub };
+module.exports = { REPO, fakeBinaryFor, findRealHostBinary, makeInstall, tmpDir };

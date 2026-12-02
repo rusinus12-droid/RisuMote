@@ -1,0 +1,20 @@
+[package]
+name = "risustand-modules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = "0.4"
+futures-util.workspace = true
+hex.workspace = true
+mlua = { version = "0.10", features = ["lua54", "vendored", "async", "serialize", "send"] }
+rand.workspace = true
+regress = "0.10"
+risustand-core = { path = "../risustand-core" }
+risustand-prompt = { path = "../risustand-prompt" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
