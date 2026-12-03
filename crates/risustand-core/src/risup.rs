@@ -249,6 +249,32 @@ mod tests {
             .expect("promptTemplate array missing");
         assert!(!tpl.is_empty(), "promptTemplate empty");
 
+        let regexes = obj
+            .get("regex")
+            .and_then(|v| v.as_array())
+            .expect("regex array missing");
+        let idx_disp = regexes.iter().position(|r| {
+            r.get("type").and_then(|v| v.as_str()) == Some("editdisplay")
+                && r.get("out")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("억결"))
+        });
+        let idx_out = regexes.iter().position(|r| {
+            r.get("type").and_then(|v| v.as_str()) == Some("editoutput")
+                && r.get("out")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("억결"))
+        });
+        let idx_card = regexes.iter().position(|r| {
+            r.get("comment")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("<statusdata> 자동 카드 표시"))
+        });
+        assert!(
+            matches!((idx_disp, idx_out, idx_card), (Some(d), Some(o), Some(c)) if d < c && o < c),
+            "Leave HUD 억결 normalization regexes must appear before <statusdata> card renderer"
+        );
+
         let reencoded = encode_risup_preset(&decoded).expect("re-encode .risup");
         let redecoded = decode_risup_preset(&reencoded).expect("decode re-encoded .risup");
         assert_eq!(redecoded, decoded);

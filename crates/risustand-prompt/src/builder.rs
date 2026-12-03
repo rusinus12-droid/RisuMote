@@ -1444,4 +1444,192 @@ mod tests {
         assert!(!off_sys.contains("ORAL & SPEECH PHYSICS LOCK (RECENCY CHECK)"));
         assert!(!off_sys.contains("[SUB-AIDE: Dialogue & Speechcraft]"));
     }
+
+    #[test]
+    fn leave_preset_group_intimate_asset_alignment_and_i18n() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Alice".to_string(),
+            char_context: Some(CharContext {
+                name: "Alice".into(),
+                desc: "Companion.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Traveler.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("The room grew quiet.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |pairs: &[(&str, &str)]| -> String {
+            let mut remote = BTreeMap::new();
+            for (k, v) in pairs {
+                remote.insert((*k).to_string(), (*v).to_string());
+            }
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Continue.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                model_name: "claude-3-7-sonnet",
+                ..Default::default()
+            });
+            msgs.iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for lang in ["0", "1", "2"] {
+            let sys = run_case(&[
+                ("toggle_output_lang", lang),
+                ("toggle_nsfw_mode", "3"),
+                ("toggle_sub_intimacy", "1"),
+                ("toggle_sub_intimacy_asset", "1"),
+            ]);
+            assert!(
+                sys.contains("Group & Multi-Participant Asset Alignment"),
+                "missing group alignment rule for lang={lang}"
+            );
+            assert!(
+                sys.contains("Individual Male Arousal Buildup & Natural Ejaculation"),
+                "missing male climax rule for lang={lang}"
+            );
+            assert!(
+                sys.contains("Individual Female Arousal, Erogenous Sensitivity, Lubrication & Natural Climax"),
+                "missing female climax rule for lang={lang}"
+            );
+            assert!(
+                sys.contains("group/threesome/MFM/FFM/gangbang/orgy/double-penetration"),
+                "missing group clause in recency lock for lang={lang}"
+            );
+            if lang == "1" || lang == "2" {
+                assert!(
+                    !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                    "lang={lang} Leave system messages leaked Hangul"
+                );
+            }
+        }
+
+        let off_sys = run_case(&[
+            ("toggle_nsfw_mode", "3"),
+            ("toggle_sub_intimacy", "1"),
+            ("toggle_sub_intimacy_asset", "0"),
+        ]);
+        assert!(!off_sys.contains("Group & Multi-Participant Asset Alignment"));
+    }
+
+    #[test]
+    fn leave_preset_temporal_continuity_clock_and_i18n_hud() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Bomi".to_string(),
+            char_context: Some(CharContext {
+                name: "Bomi".into(),
+                desc: "College student.".into(),
+                persona_name: "Puding".into(),
+                persona_prompt: "Neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Monday 09:20.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |lang: &str| -> String {
+            let mut remote = BTreeMap::new();
+            remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            remote.insert("toggle_pipeline_mode".to_string(), "1".to_string());
+            remote.insert("toggle_sub_forced_bond".to_string(), "1".to_string());
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Bring a heated mat.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                model_name: "deepseek-v4.1-flash",
+                ..Default::default()
+            });
+            msgs.iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let ko_sys = run_case("0");
+        assert!(ko_sys.contains("Timestamp Drift Override"));
+        assert!(ko_sys.contains("Past-Event Actor/Target Fidelity"));
+        assert!(ko_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
+        assert!(ko_sys.contains("Calendar Date + Story-Day Format (Always Anchored)"));
+        assert!(ko_sys.contains("Recalled Past-Event Distance Cap"));
+        assert!(ko_sys.contains("Off-Screen Overnight Rest Default"));
+        assert!(ko_sys.contains("Prior-Turn HUD Carryover Override"));
+        assert!(ko_sys.contains("TIME & ELAPSED-CLOCK LOCK (RECENCY CHECK)"));
+        assert!(ko_sys.contains("[YYYY.MM.DD (N일차) · 시각 (직전 대비 +경과)]"));
+        assert!(ko_sys.contains("라벨 '억결' 원형 유지"));
+        assert!(!ko_sys.contains("{{#if"));
+        assert!(!ko_sys.contains("{{/if}}"));
+
+        let en_sys = run_case("1");
+        assert!(en_sys.contains("Timestamp Drift Override"));
+        assert!(en_sys.contains("Past-Event Actor/Target Fidelity"));
+        assert!(en_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
+        assert!(en_sys.contains("Calendar Date + Story-Day Format (Always Anchored)"));
+        assert!(en_sys.contains("Recalled Past-Event Distance Cap"));
+        assert!(en_sys.contains("Off-Screen Overnight Rest Default"));
+        assert!(en_sys.contains("Prior-Turn HUD Carryover Override"));
+        assert!(en_sys.contains("TIME & ELAPSED-CLOCK LOCK (RECENCY CHECK)"));
+        assert!(en_sys.contains("[YYYY.MM.DD (Day N) · Time (+elapsed since prev turn)]"));
+        assert!(
+            !en_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "EN Leave system messages leaked Hangul"
+        );
+
+        let jp_sys = run_case("2");
+        assert!(jp_sys.contains("Timestamp Drift Override"));
+        assert!(jp_sys.contains("Past-Event Actor/Target Fidelity"));
+        assert!(jp_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
+        assert!(jp_sys.contains("Calendar Date + Story-Day Format (Always Anchored)"));
+        assert!(jp_sys.contains("Recalled Past-Event Distance Cap"));
+        assert!(jp_sys.contains("Off-Screen Overnight Rest Default"));
+        assert!(jp_sys.contains("Prior-Turn HUD Carryover Override"));
+        assert!(jp_sys.contains("TIME & ELAPSED-CLOCK LOCK (RECENCY CHECK)"));
+        assert!(jp_sys.contains("[YYYY.MM.DD (N日目) · 時刻 (前回比 +経過)]"));
+        assert!(
+            !jp_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "JP Leave system messages leaked Hangul"
+        );
+    }
 }

@@ -38,8 +38,9 @@ pub use ooc::{
     build_ooc_auto_title, dedupe_trailing_status_lines, extract_legacy_ooc_turns,
     extract_ooc_inner_text, filter_ooc_turns_from_history, format_recent_ooc_thread_block,
     format_selected_ooc_context_block, is_ooc_assistant_message, is_ooc_mode_active_from_vars,
-    strip_aux_blocks_from_prose, strip_ooc_blocks_from_text, strip_reasoning_tags_from_history,
-    strip_thoughts_and_reasoning_blocks, ChatHistoryMessage, OocThreadEntry,
+    normalize_leave_hud_labels, strip_aux_blocks_from_prose, strip_ooc_blocks_from_text,
+    strip_reasoning_tags_from_history, strip_thoughts_and_reasoning_blocks, ChatHistoryMessage,
+    OocThreadEntry,
 };
 pub use types::{
     CharContext, CustomToggleBlock, DepthPrompt, DirectPromptInput, DraftAuditIssue,

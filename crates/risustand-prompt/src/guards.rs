@@ -1635,13 +1635,13 @@ pub fn audit_draft_with_deterministic_guards(
             }
 
             let active_sex_re = Regex::with_flags(
-                r"(?:삽입|질내|질\s*안|질구|애널|후배위|기승위|정상위|대면좌위|입위|수면간|윤간|구강성교|펠라|커닐링구스|파이즈리|수음|핸드잡|풋잡|자위|딜도|바이브|진동기|애널비즈|스팽킹|유두|가슴.{0,8}(?:주무|만지|움켜|빨|쓰다듬|애무)|손가락.{0,8}(?:넣|찔|문질|자극)|허리를\s*(?:밀|움직|흔들|쳐올)|사정|절정|정액|자지|보지|성기|애무|blowjob|fellatio|handjob|footjob|paizuri|cunnilingus|penetration|cowgirl|doggy|missionary|analsex|fingering|dildo|vibrator|analbeads|spanking|masturbat|tribadism|gangbang|sleepsex|breast[\s_-]?caress|ejaculat|orgasm|thrusting)",
+                r"(?:삽입|질내|질\s*안|질구|애널|후배위|기승위|정상위|대면좌위|입위|수면간|윤간|난교|쓰리썸|쓰리섬|포썸|그룹\s*(?:성교|섹스|플레이)|다인\s*(?:성교|섹스|플레이)|단체\s*(?:성교|섹스|플레이)|하렘\s*(?:성교|섹스|플레이)|양구멍|동시\s*삽입|앞뒤로\s*(?:찔|박|삽입|물고|채우)|이라마치오|아라마치오|딥쓰롯|구강성교|펠라|커닐링구스|파이즈리|수음|핸드잡|풋잡|자위|딜도|바이브|진동기|애널비즈|스팽킹|유두|가슴.{0,8}(?:주무|만지|움켜|빨|쓰다듬|애무)|손가락.{0,8}(?:넣|찔|문질|자극)|허리를\s*(?:밀|움직|흔들|쳐올)|사정|절정|정액|자지|보지|성기|애무|blowjob|fellatio|handjob|footjob|paizuri|cunnilingus|penetration|cowgirl|doggy|missionary|analsex|fingering|dildo|vibrator|analbeads|spanking|masturbat|tribadism|gangbang|threesome|foursome|group\s*sex|orgy|spitroast|double\s*penetration|mfm|ffm|mmf|fmm|fmf|fff|mmff|harem\s*sex|deepthroat|irrumatio|(?:3|4|5)\s*[pP]\b|sleepsex|breast[\s_-]?caress|ejaculat|orgasm|thrusting|乱交|輪姦|グループセックス|二穴同時)",
                 "i",
             )
             .expect("re");
             if active_sex_re.find(&visible_draft).is_some() {
                 let nsfw_tag_re = Regex::with_flags(
-                    r"(?:sex|cowgirl|missionary|doggy|standing[\s_.-]?sex|spooning|mating|fullnelson|blowjob|fellatio|handjob|footjob|cunnilingus|fingering|paizuri|irrumatio|69position|kiss|breast[\s_.-]?(?:grab|caress|fondl|play|suck)|nipple|vibrator|dildo|anal|spanking|straddle|suspended|masturbation|gangbang|sleepsex|pregnant|(?:^|[\s_.-])p[mdc]_[1-4](?:$|[\s_.-])|\.cum\b|aftercum|bukkake|tribadism|creampie|groupsex|mfm\.)",
+                    r"(?:sex|cowgirl|missionary|doggy|standing[\s_.-]?sex|spooning|mating|fullnelson|blowjob|fellatio|handjob|footjob|cunnilingus|fingering|paizuri|irrumatio|deepthroat|69position|kiss|breast[\s_.-]?(?:grab|caress|fondl|play|suck)|nipple|vibrator|dildo|anal|spanking|straddle|suspended|masturbation|gangbang|sleepsex|pregnant|(?:^|[\s_.-])p[mdc]_[1-4](?:$|[\s_.-])|\.cum\b|aftercum|bukkake|tribadism|creampie|group[\s_.-]?(?:sex|play|fuck|oral|blowjob|cum|bukkake|creampie|action|scene)|double[\s_.-]?(?:penetration|blowjob|fellatio|handjob|paizuri|oral|vaginal|anal|sex)|threesome|3some|foursome|4some|orgy|spitroast|harem|sandwich|trio|(?:^|[\s_.-])(?:group|mfm|ffm|mmf|fmm|fmf|fff|mmff|3p|4p|5p|dp)(?:$|[\s_.-]|[1-4]))",
                     "i",
                 )
                 .expect("re");
@@ -1651,9 +1651,43 @@ pub fn audit_draft_with_deterministic_guards(
                         code: "intimate_asset_sfw_fallback".into(),
                         message: format!(
                             "Active sexual beat used only generic SFW expression or idle tags ({}). Replace them with exact matching NSFW act/position/stage/climax asset tags registered in the active character card or lorebook protocol (obeying its authorized NSFW outfit/segment mapping, exact spelling, progression numbers or climax suffixes, and file extensions).",
-                            img_cmds.into_iter().take(4).collect::<Vec<_>>().join(", ")
+                            img_cmds.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
                         ),
                     });
+                }
+
+                let group_sex_prose_re = Regex::with_flags(
+                    r"(?:쓰리썸|쓰리섬|포썸|윤간|난교|그룹\s*(?:성교|섹스|플레이)|다인\s*(?:성교|섹스|플레이)|단체\s*(?:성교|섹스|플레이)|하렘\s*(?:성교|섹스|플레이)|양구멍|이혈|동시\s*삽입|앞뒤로\s*(?:찔|박|삽입|밀어\s*넣|물고|채우)|번갈아\s*(?:삽입|박|찔)|(?:두|세|네)\s*명(?:이|과)\s*(?:동시에|함께|번갈아|양쪽에서|앞뒤에서).{0,18}(?:삽입|애무|빨|박|흔들|성교|섹스|정사)|(?:3|4|5)\s*[pP]\b|\b(?:threesome|foursome|group\s*sex|gangbang|orgy|spitroast(?:ing|ed)?|double\s*penetration|mfm|ffm|mmf|fmm|fmf|fff|mmff|3some|4some|harem\s*sex|sandwich\s*sex|two\s+cocks?\s+at\s+once|both\s+holes\s+(?:filled|penetrated))\b|乱交|輪姦|グループセックス|ハーレムセックス|二穴同時|前後から(?:突|挿|貫))",
+                    "i",
+                )
+                .expect("re");
+                if group_sex_prose_re.find(&visible_draft).is_some() {
+                    let group_asset_tag_re = Regex::with_flags(
+                        r"(?:group[\s_.-]?(?:sex|play|fuck|oral|blowjob|cum|bukkake|creampie|action|scene)|double[\s_.-]?(?:penetration|blowjob|fellatio|handjob|paizuri|oral|vaginal|anal|sex)|gangbang|threesome|3some|foursome|4some|orgy|spitroast|harem|sandwich|trio|(?:^|[\s_.-])(?:group|mfm|ffm|mmf|fmm|fmf|fff|mmff|3p|4p|5p|dp)(?:$|[\s_.-]|[1-4]))",
+                        "i",
+                    )
+                    .expect("re");
+                    if let Some(reg_list) = opts.registered_assets.filter(|a| !a.is_empty()) {
+                        let registered_group_assets: Vec<&str> = reg_list
+                            .iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty() && group_asset_tag_re.find(s).is_some())
+                            .collect();
+                        if !registered_group_assets.is_empty()
+                            && !img_cmds
+                                .iter()
+                                .any(|cmd| group_asset_tag_re.find(cmd).is_some())
+                        {
+                            issues.push(DraftAuditIssue {
+                                code: "intimate_asset_group_mismatch".into(),
+                                message: format!(
+                                    "Active group/multi-participant sexual beat used only 1-on-1 or non-group asset tags ({}), even though the active card/lorebook registers group-sex assets (e.g., {}). Replace them with the exact matching registered group/multi-partner NSFW asset tag(s).",
+                                    img_cmds.iter().take(4).cloned().collect::<Vec<_>>().join(", "),
+                                    registered_group_assets.into_iter().take(6).collect::<Vec<_>>().join(", ")
+                                ),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1788,6 +1822,33 @@ pub fn audit_draft_with_deterministic_guards(
                     suspect_quotes.join("; ")
                 ),
             });
+        }
+    }
+
+    // 9) Unprompted multi-day temporal continuity drift check
+    {
+        let user_timeskip_re = Regex::with_flags(
+            r"(?:이틀|사흘|나흘|닷새|엿새|이레|며칠|일주일|한\s*주|한\s*달|다음\s*날|이튿날|\d+\s*(?:일|주|달|개월)\s*(?:뒤|후|지나|만에|경과)|\b(?:next\s+(?:day|morning|week)|days?\s+later|weeks?\s+later|months?\s+later|(?:two|three|four|five|several|\d+)\s+days?\s+(?:later|pass|passed))\b|(?:翌日|次の日|数日後|[2-9]日後))",
+            "i",
+        )
+        .expect("re");
+        if user_timeskip_re.find(opts.user_text).is_none() {
+            let quote_strip_re = Regex::new(r#"["“][^"”\n]*["”]|[「『][^」』\n]*[」』]"#).expect("re");
+            let narration_only = regex_replace_all(&quote_strip_re, &visible_draft, " ");
+            let unprompted_multiday_re = Regex::with_flags(
+                r"(?:(?:이틀|사흘|나흘|닷새|엿새|이레|며칠|[2-9]\s*일|\d{2,}\s*일)\s*(?:후|뒤(?:\s|,|\.|에)|이\s*(?:지났|지나|흘렀|흐른)|가\s*(?:지났|지나|흘렀|흐른))|\b(?:two|three|four|five|several|[2-9])\s+days?\s+(?:later|had\s+passed|passed)\b|(?:数日|[2-9]日)(?:後|が過ぎた|が経った))",
+                "i",
+            )
+            .expect("re");
+            if let Some(m) = unprompted_multiday_re.find(&narration_only) {
+                let hit = normalize_spaces(&narration_only[m.start()..m.end()]);
+                issues.push(DraftAuditIssue {
+                    code: "temporal_continuity_drift".into(),
+                    message: format!(
+                        "Unprompted multi-day time leap detected in narration (\"{hit}\") without user time-skip direction. Remove the fabricated day jump, advance time strictly by actual on-page duration from the previous turn's clock, and never call same-day or few-hours-ago beats \"yesterday\" due to drifted memory timestamps."
+                    ),
+                });
+            }
         }
     }
 
@@ -2056,16 +2117,19 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
         format!("- You are writing a clean Pass 1 scene draft for \"{safe_char}\"{persona_suffix}."),
         writing_mode_rule,
         "- TERMINAL-FIRST CONTINUITY: Continue seamlessly from the immediately preceding scene tail without replaying earlier turns or adding sudden contrived interruptions.".to_string(),
-        "- CANON & LORE FIDELITY: Strictly honor [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and the latest continuity snapshot (relationships, shared residence/locations, known secrets, asset tags, and speech registers). Never treat an established neighbor, relationship, or known fact as newly discovered.".to_string(),
+        "- TIME & ELAPSED-CLOCK CONTINUITY: Compute current day and time strictly by adding the actual on-page duration of this turn to the immediately preceding turn's clock — NEVER invent unprompted multi-day skips, silently bump day counters within the same day, or call an event from earlier today or a few hours ago \"yesterday\" or \"days ago\". Visible recent chat and the prior HUD clock ALWAYS override drifted relative timestamps inside <ARAYA_MEMORY>. Assume normal off-screen overnight rest whenever days pass off-screen unless continuous on-page confinement or explicit text proves an all-nighter — never fabricate multi-day sleeplessness or copy stale unverified multi-day sleeplessness from prior HUDs. When referencing an older recalled event from <ARAYA_MEMORY>, check its stamped day/date against NOW (e.g., Day 1 vs. Day 4 = 3 days ago) and NEVER inflate a few-days-old canon event into distant-past phrasing (\"last semester\", \"months ago\", \"long ago\").".to_string(),
+        "- CANON & LORE FIDELITY: Strictly honor [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and the latest continuity snapshot (relationships, shared residence/locations, known secrets, asset tags, and speech registers). Never treat an established neighbor, relationship, or known fact as newly discovered. Preserve established past-event actor/target direction (who did what to whom) when the user alludes to an earlier incident with compact or syntactically ambiguous wording — never invert perpetrator and target unless an explicit retcon is stated.".to_string(),
         "- CHARACTER VOICE FIDELITY: Match each speaker's character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats.".to_string(),
         "- SITUATIONAL APPRAISAL & OUTLOOK RESPONSE: Judge each present character's perceived situational outlook (desperate/cornered, precarious/tense, hopeful/opening, hopeless/despairing, or relieved/ordinary) strictly from what they know and face right now, and express it through concrete decisions, timing, risk tolerance, posture, and voice filtered by their temperament (showing, never flatly labeling emotions, and never manufacturing crisis in ordinary scenes).".to_string(),
         "- NATURAL PHYSICAL TRANSITIONS: When a character moves into a physical context that implies attire or posture changes (e.g., entering a bath or shower to wash), show the natural undressing/transition on-screen rather than keeping them awkwardly clothed.".to_string(),
         "- ANATOMICAL & SPATIAL FEASIBILITY: Strictly honor physical reach, insertion depth, occlusion, and knowledge boundaries — never have a character touch, see, or detect something physically unreachable in the current posture (e.g., feeling the enclosed tip or pinhole of a condom with external fingers while fully inserted during penetration) or leak hidden secrets they have no sensory path to learn.".to_string(),
         "- ORAL & SPEECH CAUSALITY (KISS / IRRUMATIO / ORAL / GAG): Enforce vocal physics strictly — during irrumatio, deepthroat, or full mouth/gag obstruction, the obstructed character CANNOT pronounce crisp intelligible words (emit ONLY choked, gagging, or nasal muffled sounds like \"Mmmph—! Ghk...!\" until an explicit withdrawal/release beat restores airflow). During lip-locked kisses, NEITHER participant can speak fluent multi-word sentences — either show an explicit lip-separation beat BEFORE clear dialogue, OR render slurred, consonant-blurred muffled fragments.".to_string(),
+        "- INDIVIDUAL MALE AROUSAL & NATURAL EJACULATION: During active sexual scenes, track each male participant's own stamina and ejaculation threshold individually (shaped by age, experience, temperament, stimulation, and elapsed time — never synchronizing multiple men artificially). Show physical cues of rising urge and let each man naturally ejaculate on page once his threshold is crossed, matching his intent, contraception state, and scene boundaries.".to_string(),
+        "- INDIVIDUAL FEMALE AROUSAL, EROGENOUS ZONES, LUBRICATION & NATURAL CLIMAX: During active sexual scenes, track each female participant's own erogenous-zone sensitivity, arousal curve, progressive lubrication/wetness, and orgasm threshold individually (honoring character traits and differing between women rather than flattening or synchronizing). Reflect responsive sensation, wetness, and natural on-page climax once her own threshold and sensitive zones are engaged, while keeping mismatched or purely uncomfortable stimulation realistically slower or unarousing.".to_string(),
         "- OUTPUT LANGUAGE PURITY: Write newly composed prose strictly in the established narrative language — zero stray Chinese/Hanzi characters (e.g., 他的手, 她的), Japanese kana, or leaked English words (e.g., here, softly, his) inside Korean narration or dialogue.".to_string(),
     ];
     if input.intimate_asset_mode {
-        sys_parts.push("- INTIMATE ASSET TAGS: During active sexual beats (foreplay, breast/nipple play, oral/manual, paizuri, toys, penetration, position shifts, climax/ejaculation), emit exact registered NSFW act/position/stage/climax image tags from the active card/lorebook protocol (strictly obeying its authorized NSFW outfit/segment mapping, exact spelling, progression stage numbers or climax suffixes, and file extensions) instead of generic SFW expression or idle tags.".to_string());
+        sys_parts.push("- INTIMATE ASSET TAGS: During active sexual beats (foreplay, breast/nipple play, oral/manual, paizuri, toys, penetration, position shifts, group/threesome/MFM/FFM/gangbang/orgy/double-penetration multi-partner beats, climax/ejaculation), emit exact registered NSFW act/position/group/stage/climax image tags from the active card/lorebook protocol (strictly obeying its authorized NSFW outfit/segment mapping, exact spelling, progression stage numbers or climax suffixes, and file extensions) instead of generic SFW expression or idle tags. During group or multi-participant sexual beats, prioritize registered group or multi-character NSFW asset tags over 1-on-1 tags whenever registered (or emit exact registered per-participant NSFW tags without inventing unregistered filenames if no dedicated group tag exists).".to_string());
     }
     sys_parts.push(prose_only_rule.to_string());
     if !compacted_context.is_empty() {
@@ -2147,8 +2211,8 @@ pub fn append_two_pass_polish_directive(
     let mut parts = vec![
         "[TWO-PASS EDITORIAL POLISH — PASS 2 FINISHING]".to_string(),
         format!("Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., \"아주 천천히\", \"아주 작게\", \"아주 조금\", \"very slowly\", \"とてもゆっくり\" max 1), eliminating parroted echo dialogue{korean_numeral_clause}, balancing sentence rhythm, {closing_order_clause}"),
-        "Protect each speaker's living voice (character sheet / Voice Guard cadence, endings like \"~\", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Preserve each character's calibrated situational stakes and outlook-driven reactions (desperation, precarious tension, hope, despair, or relief) and realistic emotional inertia without flattening them into neutral tone or adding melodramatic mood-labeling. Enforce oral and speech physics strictly: never leave crisp fluent dialogue inside a lip-locked kiss, irrumatio, deepthroat, oral sex, or gag beat for an obstructed speaker — either insert an explicit physical separation/withdrawal beat first, or rewrite the obstructed speech into physically plausible choked/gagging/muffled/slurred sounds. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash).".to_string(),
-        "CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue.".to_string(),
+        "Protect each speaker's living voice (character sheet / Voice Guard cadence, endings like \"~\", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Preserve each character's calibrated situational stakes and outlook-driven reactions (desperation, precarious tension, hope, despair, or relief) and realistic emotional inertia without flattening them into neutral tone or adding melodramatic mood-labeling. Enforce oral and speech physics strictly: never leave crisp fluent dialogue inside a lip-locked kiss, irrumatio, deepthroat, oral sex, or gag beat for an obstructed speaker — either insert an explicit physical separation/withdrawal beat first, or rewrite the obstructed speech into physically plausible choked/gagging/muffled/slurred sounds. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash). In active sexual scenes, preserve both male and female participants' individualized arousal curves — each man's stamina buildup and natural on-page ejaculation once his threshold is crossed, and each woman's distinct erogenous-zone sensitivity, progressive lubrication/wetness, and natural on-page climax once her own threshold is met — rather than synchronizing participants or stalling indefinitely.".to_string(),
+        "CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Verify past-event actor/target direction (who acted upon whom in referenced earlier incidents) and fix any accidental role inversion caused by compact or ambiguous phrasing. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue. Verify temporal continuity strictly: advance the clock only by actual on-page elapsed time (never invent unprompted multi-day skips, silently bump day counters within the same day, or call same-day/few-hours-ago events \"yesterday\" because of drifted <ARAYA_MEMORY> relative stamps). Never inflate a recalled canon event from a few days ago (e.g., Day 1 vs. Day 4 = 3 days ago) into distant-past phrasing (\"last semester\", \"months ago\", \"long ago\") — match the true day gap against NOW. ALWAYS format the Leave HUD header as `YYYY.MM.DD (Day N)` (with localized day suffix counting from Story Day 1; anchor ONE realistic date fitting the setting/season if earlier HUDs omitted it instead of copying bare Day N), omit the sleep field and drop any stale/fabricated multi-day sleeplessness copied from prior HUDs across unshown nights unless explicitly proven on page, and preserve exact HUD slot labels (e.g., `• 억결:`, overriding any `• 얽결:` from prior turns).".to_string(),
     ];
     if !terminal_tail.is_empty() {
         parts.push(format!(
@@ -2338,6 +2402,11 @@ mod tests {
             "Pass 1 must preserve Situational Appraisal Sub-AIDE without truncation"
         );
         assert!(draft_sys.contains("SITUATIONAL APPRAISAL & OUTLOOK RESPONSE"));
+        assert!(draft_sys.contains("actor/target direction"));
+        assert!(draft_sys.contains("off-screen overnight rest"));
+        assert!(draft_sys.contains("distant-past phrasing"));
+        assert!(draft_sys.contains("INDIVIDUAL MALE AROUSAL & NATURAL EJACULATION"));
+        assert!(draft_sys.contains("INDIVIDUAL FEMALE AROUSAL, EROGENOUS ZONES, LUBRICATION & NATURAL CLIMAX"));
 
         let polished = append_two_pass_polish_directive(
             &built,
@@ -2350,6 +2419,13 @@ mod tests {
         let last_sys = &polished.last().expect("polish msg").content;
         assert!(last_sys.contains("calibrated situational stakes and outlook-driven reactions"));
         assert!(last_sys.contains("Enforce oral and speech physics strictly"));
+        assert!(last_sys.contains("natural on-page ejaculation"));
+        assert!(last_sys.contains("erogenous-zone sensitivity, progressive lubrication/wetness, and natural on-page climax"));
+        assert!(last_sys.contains("actor/target direction"));
+        assert!(last_sys.contains("`YYYY.MM.DD (Day N)`"));
+        assert!(last_sys.contains("ALWAYS format the Leave HUD header as `YYYY.MM.DD (Day N)`"));
+        assert!(last_sys.contains("`• 억결:`"));
+        assert!(last_sys.contains("distant-past phrasing"));
     }
 
     #[test]
@@ -2424,5 +2500,206 @@ mod tests {
             expect_status_data: Some(false),
         });
         assert!(draft_msgs[0].content.contains("ORAL & SPEECH CAUSALITY"));
+    }
+
+    #[test]
+    fn audits_group_sex_intimate_asset_mismatch_and_valid_group_tags() {
+        let group_assets = vec![
+            "alice_doggy.png".to_string(),
+            "alice_mfm.png".to_string(),
+            "alice_ffm_2.png".to_string(),
+            "groupsex_1.png".to_string(),
+            "alice_shy.png".to_string(),
+        ];
+        let single_only_assets = vec![
+            "alice_doggy.png".to_string(),
+            "alice_blowjob.png".to_string(),
+        ];
+
+        // 1) Group sex prose + 1-on-1 asset when group assets exist -> group mismatch only
+        let draft_mismatch =
+            "두 남자가 앞뒤로 찔러 넣는 쓰리썸 속에서 양구멍이 동시에 채워졌다.\n<img cmd=\"alice_doggy.png\">";
+        let res1 = audit_draft_with_deterministic_guards(
+            draft_mismatch,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "",
+                user_text: "계속.",
+                persona_name: "민수",
+                is_rp_mode: true,
+                intimate_asset_mode: true,
+                registered_assets: Some(&group_assets),
+            },
+        );
+        let codes1: Vec<&str> = res1.issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes1.contains(&"intimate_asset_group_mismatch"), "codes1={codes1:?}");
+        assert!(!codes1.contains(&"intimate_asset_sfw_fallback"), "codes1={codes1:?}");
+        let msg1 = &res1.issues.iter().find(|i| i.code == "intimate_asset_group_mismatch").unwrap().message;
+        assert!(msg1.contains("alice_mfm.png") && msg1.contains("groupsex_1.png"));
+
+        // 2) Valid registered group asset -> clean
+        for tag in ["alice_mfm.png", "alice_ffm_2.png", "groupsex_1.png"] {
+            let ok_draft = format!(
+                "세 명이 함께 얽힌 쓰리썸 정사가 이어졌다.\n<img cmd=\"{tag}\">"
+            );
+            let res_ok = audit_draft_with_deterministic_guards(
+                &ok_draft,
+                &DeterministicAuditOptions {
+                    prev_assistant_text: "",
+                    user_text: "계속.",
+                    persona_name: "민수",
+                    is_rp_mode: true,
+                    intimate_asset_mode: true,
+                    registered_assets: Some(&group_assets),
+                },
+            );
+            assert!(
+                res_ok.issues.is_empty(),
+                "expected clean result for {tag}, got {:?}",
+                res_ok.issues
+            );
+        }
+
+        // 3) Group sex prose + card with NO group assets -> clean (no hallucination pressure)
+        let res_no_group_reg = audit_draft_with_deterministic_guards(
+            draft_mismatch,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "",
+                user_text: "계속.",
+                persona_name: "민수",
+                is_rp_mode: true,
+                intimate_asset_mode: true,
+                registered_assets: Some(&single_only_assets),
+            },
+        );
+        assert!(
+            !res_no_group_reg
+                .issues
+                .iter()
+                .any(|i| i.code == "intimate_asset_group_mismatch"),
+            "must not flag mismatch when card registers no group assets: {:?}",
+            res_no_group_reg.issues
+        );
+
+        // 4) Group sex prose + SFW fallback when group assets exist -> flags BOTH sfw_fallback and group_mismatch
+        let sfw_draft =
+            "During the threesome, both partners moved in rhythm.\n<img cmd=\"alice_shy.png\">";
+        let res_both = audit_draft_with_deterministic_guards(
+            sfw_draft,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "",
+                user_text: "Continue.",
+                persona_name: "Minho",
+                is_rp_mode: true,
+                intimate_asset_mode: true,
+                registered_assets: Some(&group_assets),
+            },
+        );
+        let codes_both: Vec<&str> = res_both.issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes_both.contains(&"intimate_asset_sfw_fallback"), "codes={codes_both:?}");
+        assert!(codes_both.contains(&"intimate_asset_group_mismatch"), "codes={codes_both:?}");
+
+        // 5) Two-Pass Pass 1 includes group/multi-participant asset guidance
+        let draft_msgs = build_two_pass_draft_messages(&TwoPassDraftInput {
+            built_messages: &[],
+            history_messages: &[],
+            user_text: "Continue.",
+            terminal_tail: "",
+            char_name: "Alice",
+            persona_name: "Minho",
+            is_rp_mode: Some(true),
+            intimate_asset_mode: true,
+            expect_status_data: Some(false),
+        });
+        assert!(draft_msgs[0]
+            .content
+            .contains("group/threesome/MFM/FFM/gangbang/orgy/double-penetration"));
+    }
+
+    #[test]
+    fn audits_unprompted_multiday_temporal_drift_and_preserves_dialogue() {
+        let normal_user = "\"위에 깔 온열매트 하나 가져와.\"";
+        let base_opts = DeterministicAuditOptions {
+            prev_assistant_text: "",
+            user_text: normal_user,
+            persona_name: "푸딩",
+            is_rp_mode: true,
+            intimate_asset_mode: false,
+            registered_assets: None,
+        };
+
+        // 1) Unprompted KO and EN multi-day narration leaps -> flagged
+        for bad in [
+            "나흘 후, 창고 문이 다시 열렸다.",
+            "4일이 지났다. 그녀는 여전히 방 안에 있었다.",
+            "Four days later, the iron door creaked open.",
+        ] {
+            let res = audit_draft_with_deterministic_guards(bad, &base_opts);
+            assert!(
+                res.issues.iter().any(|i| i.code == "temporal_continuity_drift"),
+                "expected temporal_continuity_drift for `{bad}`, got {:?}",
+                res.issues
+            );
+        }
+
+        // 2) Explicit user-requested time skip -> clean
+        let skip_opts = DeterministicAuditOptions {
+            prev_assistant_text: "",
+            user_text: "나흘 뒤 아침으로 넘어가자.",
+            persona_name: "푸딩",
+            is_rp_mode: true,
+            intimate_asset_mode: false,
+            registered_assets: None,
+        };
+        let res_skip =
+            audit_draft_with_deterministic_guards("나흘 후, 창고 문이 다시 열렸다.", &skip_opts);
+        assert!(
+            !res_skip
+                .issues
+                .iter()
+                .any(|i| i.code == "temporal_continuity_drift"),
+            "unexpected flag when user requested timeskip: {:?}",
+            res_skip.issues
+        );
+
+        // 3) Dialogue mentioning multi-day duration -> clean
+        let dialogue_draft =
+            r#"그녀가 차분히 말했다. "사흘 뒤에 정산하자고요. 4일이 지나도 마찬가지예요.""#;
+        let res_dialogue = audit_draft_with_deterministic_guards(dialogue_draft, &base_opts);
+        assert!(
+            !res_dialogue
+                .issues
+                .iter()
+                .any(|i| i.code == "temporal_continuity_drift"),
+            "unexpected flag on dialogue: {:?}",
+            res_dialogue.issues
+        );
+
+        // 4) Pass 1 and Pass 2 include temporal continuity directives
+        let draft_msgs = build_two_pass_draft_messages(&TwoPassDraftInput {
+            built_messages: &[],
+            history_messages: &[],
+            user_text: normal_user,
+            terminal_tail: "",
+            char_name: "한봄이",
+            persona_name: "푸딩",
+            is_rp_mode: Some(true),
+            intimate_asset_mode: false,
+            expect_status_data: Some(true),
+        });
+        assert!(draft_msgs[0].content.contains("TIME & ELAPSED-CLOCK CONTINUITY"));
+
+        let polished = append_two_pass_polish_directive(
+            &[],
+            "남자가 온열매트를 들고 들어왔다.",
+            "",
+            None,
+            Some(true),
+            true,
+        );
+        assert!(polished
+            .last()
+            .expect("polish")
+            .content
+            .contains("Verify temporal continuity strictly"));
     }
 }

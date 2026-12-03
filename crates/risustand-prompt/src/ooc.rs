@@ -484,12 +484,47 @@ fn is_card_status_line(trimmed: &str) -> bool {
     re_cg.find(trimmed).is_some()
 }
 
+/// Normalizes misspelled Leave HUD slot labels (e.g. `• 얽결:` / `• 얼결:` -> `• 억결:`)
+/// strictly inside `<statusdata>...</statusdata>` blocks without touching prose.
+pub fn normalize_leave_hud_labels(text: &str) -> String {
+    if text.is_empty() || (!text.contains("얽결") && !text.contains("얼결")) {
+        return text.to_string();
+    }
+    let re_status =
+        Regex::with_flags(r"<statusdata\b[^>]*>[\s\S]*?(?:</statusdata>|$)", "i").expect("re");
+    let re_label =
+        Regex::with_flags(r"(^|\r?\n)([ \t]*[•\-\*][ \t]*)(?:얽결|얼결)([ \t]*[:：])", "m")
+            .expect("re");
+
+    let mut out = String::with_capacity(text.len());
+    let mut outer_last = 0usize;
+    for bm in re_status.find_iter(text) {
+        out.push_str(&text[outer_last..bm.start()]);
+        let block = &text[bm.start()..bm.end()];
+        let mut inner_last = 0usize;
+        for lm in re_label.find_iter(block) {
+            out.push_str(&block[inner_last..lm.start()]);
+            out.push_str(lm.group(1).map_or("", |r| &block[r]));
+            out.push_str(lm.group(2).map_or("", |r| &block[r]));
+            out.push_str("억결");
+            out.push_str(lm.group(3).map_or("", |r| &block[r]));
+            inner_last = lm.end();
+        }
+        out.push_str(&block[inner_last..]);
+        outer_last = bm.end();
+    }
+    out.push_str(&text[outer_last..]);
+    out
+}
+
 /// Deduplicates repeated trailing character-card status lines after `<statusdata>`
-/// while preserving any trailing Hayaku/Araya memory packet verbatim.
+/// while normalizing Leave HUD slot labels and preserving any trailing Hayaku/Araya memory packet verbatim.
 pub fn dedupe_trailing_status_lines(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
+    let normalized = normalize_leave_hud_labels(text);
+    let text = normalized.as_str();
     let re_packet = Regex::with_flags(
         r"\n*\s*(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?|(?:```[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b)[\s\S]*$",
         "i",
@@ -620,5 +655,13 @@ mod tests {
             out,
             "Prose.\n</statusdata>\n\n[☀️ 10/12 | Cafe]\n\n<!-- ARAYA_PKT {} -->"
         );
+    }
+
+    #[test]
+    fn normalizes_leave_hud_eokgyeol_label_only_inside_statusdata() {
+        let input = "봄이가 얽결에 대답했다.\n• 얽결: 본문 문장\n\n<statusdata>\n📖 Leave HUD · 2026.05.12 (4일차)\n• 얽결: A\n- 얼결: B\n</statusdata>";
+        let expected = "봄이가 얽결에 대답했다.\n• 얽결: 본문 문장\n\n<statusdata>\n📖 Leave HUD · 2026.05.12 (4일차)\n• 억결: A\n- 억결: B\n</statusdata>";
+        assert_eq!(normalize_leave_hud_labels(input), expected);
+        assert_eq!(dedupe_trailing_status_lines(input), expected);
     }
 }
