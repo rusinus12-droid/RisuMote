@@ -4333,9 +4333,9 @@
         let viewChatIndex = -1;
         const assetDataCache = new Map();
         const charIdByIndex = new Map(); // charIndex -> chaId
-        const unpersistedChars = new Map(); // chaId -> { charIndex, chaId, charName, chatIndex, chatId, chatName, messageCount, turnCount, walProtected, walFailed, autoReplayedAt, updatedAt }
+        const unpersistedChars = new Map(); // chaId::chatId -> { charIndex, chaId, charName, chatIndex, chatId, chatName, messageCount, turnCount, walProtected, walFailed, autoReplayedAt, updatedAt }
         let pcActivePersistTrack = { chaId: '', since: 0 };
-        const PC_PERSIST_SETTLE_MS = 2500;
+        const PC_PERSIST_SETTLE_MS = 12000;
         const CHAT_WAL_INDEX_KEY = 'risustand_chat_wal_index_v1';
         const CHAT_WAL_ITEM_PREFIX = 'risustand_chat_wal_v1:';
         let chatWalIndex = Object.create(null);
@@ -4612,11 +4612,12 @@
             const turnCount = computeUATurnStats(msgs).completedTurns;
             const pcActive = pcCharIdx >= 0 && pcCharIdx === ci;
             const chatIdStr = String((chatObj && chatObj.id) || chi);
+            const activeWalKey = makeChatWalKey(chaId, chatIdStr);
             if (!pcActive) {
                 const walRes = chatObj
                     ? await persistChatToWal({ cIdx: ci, chIdx: chi, chaId, charName, chatObj, prevChatBeforeWrite, isNewChat })
                     : { walProtected: false, walFailed: false };
-                unpersistedChars.set(chaId, {
+                unpersistedChars.set(activeWalKey, {
                     charIndex: ci,
                     chaId,
                     charName,
@@ -4645,7 +4646,6 @@
                 pcActivePersistTrack = { chaId, since: Date.now() };
             }
             await loadChatWalIndex();
-            const activeWalKey = makeChatWalKey(chaId, chatIdStr);
             if (chatWalIndex[activeWalKey] && chatObj) {
                 await persistChatToWal({ cIdx: ci, chIdx: chi, chaId, charName, chatObj, prevChatBeforeWrite, isNewChat });
             }
@@ -4673,8 +4673,14 @@
                 pcActivePersistTrack = { chaId, since: Date.now() };
             } else if (!isGenerating && (Date.now() - pcActivePersistTrack.since) >= PC_PERSIST_SETTLE_MS) {
                 const hasWalForChar = Object.values(chatWalIndex).some((e) => e && String(e.chaId || '') === chaId);
-                if (unpersistedChars.has(chaId) || hasWalForChar) {
-                    unpersistedChars.delete(chaId);
+                let hasUnpersistedForChar = false;
+                for (const [uk, uv] of unpersistedChars.entries()) {
+                    if ((uv && String(uv.chaId || '') === chaId) || uk.startsWith(`${chaId}::`)) {
+                        unpersistedChars.delete(uk);
+                        hasUnpersistedForChar = true;
+                    }
+                }
+                if (hasUnpersistedForChar || hasWalForChar) {
                     await clearChatWalForChar(chaId);
                 }
             }
@@ -4754,7 +4760,21 @@
                         }
                         if (deletedIds.length) {
                             await clearChatWalForChar(cid, deletedIds);
+                            for (const did of deletedIds) {
+                                unpersistedChars.delete(makeChatWalKey(cid, did));
+                            }
                         }
+                        await loadChatWalIndex();
+                        let walReindexed = false;
+                        for (const we of Object.values(chatWalIndex)) {
+                            if (!we || String(we.chaId || '') !== cid) continue;
+                            const newIdx = nextChats.findIndex((nc) => nc && String(nc.id || '') === String(we.chatId || ''));
+                            if (newIdx >= 0 && we.chatIndex !== newIdx) {
+                                we.chatIndex = newIdx;
+                                walReindexed = true;
+                            }
+                        }
+                        if (walReindexed) await saveChatWalIndexLocked();
                         if (nextActiveChat && nextActiveChat.id) {
                             const prevMatch = prevChats.find((pc) => pc && String(pc.id || '') === String(nextActiveChat.id));
                             if (prevMatch) {
@@ -4845,36 +4865,40 @@
                     }
                 }
 
-                // Recover brand new remote chat created while PC was away
+                // Recover missing branch/chat from WAL whenever its chat UUID is absent on PC (intentional deletes clear WAL).
                 if (chIdx < 0) {
-                    if (payload.isNewChat || !payload.baseFingerprint) {
-                        try {
-                            const updatedChar = JSON.parse(JSON.stringify(charObj));
-                            if (!Array.isArray(updatedChar.chats)) updatedChar.chats = [];
-                            updatedChar.chats.push(payload.chatObj);
+                    try {
+                        const updatedChar = JSON.parse(JSON.stringify(charObj));
+                        if (!Array.isArray(updatedChar.chats)) updatedChar.chats = [];
+                        updatedChar.chats.push(payload.chatObj);
+                        if (typeof updatedChar.chatPage !== 'number' || updatedChar.chatPage < 0) {
                             updatedChar.chatPage = updatedChar.chats.length - 1;
-                            await risuai.setCharacterToIndex(cIdx, updatedChar);
-                            const msgs = payload.chatObj.message;
-                            unpersistedChars.set(cid, {
-                                charIndex: cIdx,
-                                chaId: cid,
-                                charName: String(charObj.name || walEntry.charName || ''),
-                                chatIndex: updatedChar.chatPage,
-                                chatId: String(payload.chatObj.id || walEntry.chatId || ''),
-                                chatName: String(payload.chatObj.name || walEntry.chatName || ''),
-                                messageCount: msgs.length,
-                                turnCount: computeUATurnStats(msgs).completedTurns,
-                                walProtected: true,
-                                walFailed: false,
-                                autoReplayedAt: Date.now(),
-                                updatedAt: Date.now(),
-                            });
-                            console.log('[RisuStand] Auto-replayed new WAL chat into PC RAM:', walEntry.charName, walEntry.chatName);
-                        } catch (err) {
-                            console.warn('[RisuStand] WAL new chat replay failed:', err && err.message ? err.message : err);
                         }
-                    } else {
-                        await removeEntryLocked(walKey);
+                        await risuai.setCharacterToIndex(cIdx, updatedChar);
+                        const insertedIdx = updatedChar.chats.length - 1;
+                        const msgs = payload.chatObj.message;
+                        unpersistedChars.set(walKey, {
+                            charIndex: cIdx,
+                            chaId: cid,
+                            charName: String(charObj.name || walEntry.charName || ''),
+                            chatIndex: insertedIdx,
+                            chatId: String(payload.chatObj.id || walEntry.chatId || ''),
+                            chatName: String(payload.chatObj.name || walEntry.chatName || ''),
+                            messageCount: msgs.length,
+                            turnCount: computeUATurnStats(msgs).completedTurns,
+                            walProtected: true,
+                            walFailed: false,
+                            autoReplayedAt: Date.now(),
+                            updatedAt: Date.now(),
+                        });
+                        if (chatWalIndex[walKey]) {
+                            chatWalIndex[walKey].chatIndex = insertedIdx;
+                            chatWalIndex[walKey].conflict = false;
+                            indexDirty = true;
+                        }
+                        console.log('[RisuStand] Auto-replayed missing WAL chat/branch into PC RAM:', walEntry.charName, walEntry.chatName);
+                    } catch (err) {
+                        console.warn('[RisuStand] WAL missing chat replay failed:', err && err.message ? err.message : err);
                     }
                     continue;
                 }
@@ -4902,7 +4926,7 @@
                             throw new Error('read-back verification mismatch');
                         }
                         const msgs = verified.message;
-                        unpersistedChars.set(cid, {
+                        unpersistedChars.set(walKey, {
                             charIndex: cIdx,
                             chaId: cid,
                             charName: String(charObj.name || walEntry.charName || ''),
@@ -4924,7 +4948,7 @@
                     } catch (err) {
                         console.warn('[RisuStand] WAL replay failed:', err && err.message ? err.message : err);
                         const msgs = payload.chatObj.message;
-                        unpersistedChars.set(cid, {
+                        unpersistedChars.set(walKey, {
                             charIndex: cIdx,
                             chaId: cid,
                             charName: String(charObj.name || walEntry.charName || ''),
@@ -6298,6 +6322,10 @@
 
         function applyLeavePresetDisplayCompat(str, ctx) {
             let out = String(str || '');
+            const normalizeHudBody = (s) => String(s || '').replace(
+                /(^|\r?\n)([ \t]*[•\-\*][ \t]*)(?:얽결|얼결)([ \t]*[:：])/g,
+                '$1$2억결$3'
+            );
             // Leave regex #2: convert text-only <statusdata> blocks into collapsible Leave HUD cards (unless state_tracker === '2')
             const rawTracker = ctx && ctx.globalVars
                 ? (ctx.globalVars.toggle_state_tracker !== undefined ? ctx.globalVars.toggle_state_tracker : ctx.globalVars.state_tracker)
@@ -6307,12 +6335,12 @@
             } else {
                 out = out.replace(
                     /<statusdata>\s*(?:📖\s*)?([^\r\n<]+)\r?\n((?:(?!<details\b|<\/statusdata>)[\s\S])+?)\s*<\/statusdata>\s*/gi,
-                    (_, title, body) => `<details class="leave-hud-card"><summary>📖 ${escapeHtml(String(title || '').trim())}</summary><div class="leave-hud-body">${escapeHtml(String(body || '').trim())}</div></details>`
+                    (_, title, body) => `<details class="leave-hud-card"><summary>📖 ${escapeHtml(String(title || '').trim())}</summary><div class="leave-hud-body">${escapeHtml(normalizeHudBody(body).trim())}</div></details>`
                 );
                 out = out.replace(
                     /<statusdata>((?:(?!<details\b|<\/statusdata>)[\s\S])*?)<\/statusdata>\s*/gi,
                     (_, body) => {
-                        const trimmed = String(body || '').trim();
+                        const trimmed = normalizeHudBody(body).trim();
                         return trimmed
                             ? `<details class="leave-hud-card"><summary>📖 Leave HUD</summary><div class="leave-hud-body">${escapeHtml(trimmed)}</div></details>`
                             : '';
@@ -9247,7 +9275,9 @@
                         await writeCharacterVerified(cIdx, charObj);
                         if (srcChat && srcChat.id) {
                             try { await clearChatWalForChar(cid, [String(srcChat.id)]); } catch (_) {}
+                            unpersistedChars.delete(makeChatWalKey(cid, String(srcChat.id)));
                         }
+                        unpersistedChars.delete(cid);
                         const swPrefix = `${cid}:${srcChatKey}:`;
                         let swDirty = false;
                         for (const k of Object.keys(swipeHistory)) {
@@ -10669,14 +10699,17 @@
             const unpersistedList = Array.from(unpersistedChars.values());
             const failedWalList = unpersistedList.filter((u) => u && u.walFailed);
             const protectedWalList = unpersistedList.filter((u) => u && !u.walFailed);
+            const formatUnpersistedLabel = (u) => escapeHtml(
+                (u.charName || u.chaId) + (u.chatName ? ` (${u.chatName})` : '')
+            );
             const persistenceBoxHtml = failedWalList.length
                 ? `<div style="margin:8px 0 6px; padding:10px 12px; border-radius:10px; border:1px solid rgba(245,158,11,0.45); background:rgba(245,158,11,0.12); color:#fbbf24; font-size:12px; line-height:1.5;">
-                        <b>⚠️ PC 디스크(database.bin) 미반영 봇 ${failedWalList.length}개:</b> ${failedWalList.map((u) => escapeHtml(u.charName || u.chaId)).join(', ')}<br>
+                        <b>⚠️ PC 디스크(database.bin) 미반영 봇/채팅 ${failedWalList.length}건:</b> ${failedWalList.map(formatUnpersistedLabel).join(', ')}<br>
                         <span style="color:var(--tx2);">RisuAI 저장소(WAL) 쓰기에 실패했습니다. 새로고침 전 PC 화면에서 해당 봇을 1회 열어주세요.</span>
                     </div>`
                 : (protectedWalList.length
                     ? `<div style="margin:8px 0 6px; padding:10px 12px; border-radius:10px; border:1px solid rgba(20,184,166,0.42); background:rgba(20,184,166,0.10); color:#5eead4; font-size:12px; line-height:1.5;">
-                        <b>🛡️ 자동 영구 동기화 보호 중 (${protectedWalList.length}개 봇):</b> ${protectedWalList.map((u) => escapeHtml(u.charName || u.chaId)).join(', ')}<br>
+                        <b>🛡️ 자동 영구 동기화 보호 중 (${protectedWalList.length}건):</b> ${protectedWalList.map(formatUnpersistedLabel).join(', ')}<br>
                         <span style="color:var(--tx2);">RisuAI 저장소에 안전하게 보관되어 재시작 시 자동 복구됩니다. PC에서 봇을 열면 database.bin에 자동 병합됩니다.</span>
                     </div>`
                     : '');

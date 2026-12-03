@@ -3617,72 +3617,54 @@ pub async fn post_chat_journal_restore(
             &headers,
         );
     };
-    let (char_index, chat_index) = ChatJournalStore::resolve_target_indices(&entry, &catalog);
-    if char_index < 0 || chat_index < 0 {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "대상 캐릭터/채팅방 인덱스를 확인할 수 없습니다." }),
-            &headers,
-        );
-    }
-
-    let current_chat = state
-        .rpc
-        .invoke(
-            pc_conn,
-            pc_seen,
-            "db.getChat",
-            vec![json!(char_index), json!(chat_index)],
-            Duration::from_secs(15),
-        )
-        .await
-        .ok();
-    let cur_len = current_chat
-        .as_ref()
-        .and_then(|c| c.get("message"))
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let j_len = entry
-        .chat_obj
-        .get("message")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
     let force = body.get("force").and_then(Value::as_bool) == Some(true);
-    if !force && cur_len >= j_len && j_len > 0 {
-        return json_response(
-            StatusCode::CONFLICT,
-            json!({ "error": format!("PC 채팅({cur_len}개)이 이미 백업({j_len}개) 이상입니다.") }),
-            &headers,
-        );
-    }
-
     let prev_ver = state.runtime.read().await.snapshot_version;
-    let rpc_res = match state
-        .rpc
-        .invoke(
-            pc_conn,
-            pc_seen,
-            "db.setChat",
-            vec![json!(char_index), json!(chat_index), entry.chat_obj.clone()],
-            Duration::from_secs(20),
-        )
-        .await
+    let outcome = match crate::routes::replay_or_restore_journal_entry(
+        &state, &entry, &catalog, false, force,
+    )
+    .await
     {
-        Ok(v) => v,
-        Err(e) => {
+        Ok(o) => o,
+        Err(crate::routes::JournalReplayError::Skipped("invalid_indices")) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "대상 캐릭터/채팅방 인덱스를 확인할 수 없습니다." }),
+                &headers,
+            );
+        }
+        Err(crate::routes::JournalReplayError::Conflict { cur_len, j_len }) => {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({ "error": format!("PC 채팅({cur_len}개)이 이미 백업({j_len}개) 이상입니다.") }),
+                &headers,
+            );
+        }
+        Err(crate::routes::JournalReplayError::Rpc(e)) => {
             return json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({ "error": e }),
                 &headers,
             );
         }
+        Err(crate::routes::JournalReplayError::Skipped(reason)) => {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({ "error": format!("복원 건너뜀: {reason}") }),
+                &headers,
+            );
+        }
     };
-    let persisted_to_disk = rpc_res
+    state.plugins.invalidate_read_cache().await;
+    let char_index = outcome.char_index;
+    let chat_index = outcome.chat_index;
+    let persisted_to_disk = outcome
+        .rpc_res
         .get("persistedToDisk")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     {
         let mut journal = state.chat_journal.write().await;
+        journal.set_entry_chat_index(&key, char_index, chat_index);
         journal.mark_persisted(&key, persisted_to_disk);
     }
     state.wait_for_snapshot_bump(prev_ver, 320).await;

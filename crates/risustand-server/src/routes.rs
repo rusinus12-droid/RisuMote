@@ -22,7 +22,7 @@ use base64::Engine as _;
 use futures_util::stream::Stream;
 use risustand_core::journal::is_strict_prefix_messages;
 use risustand_core::security::{
-    cors_headers, extract_cookie_value, extract_request_token, safe_token_equal,
+    cors_headers, extract_cookie_values, extract_request_token, safe_token_equal,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -53,7 +53,7 @@ use crate::state::{
     now_ms, parse_data_image_uri, AppState, CachedAsset, CachedCharAssetList, CharAssetItem,
     PC_ASSET_MAX_SINGLE_BYTES,
 };
-use crate::stores::ChatJournalStore;
+use crate::stores::{is_explicit_chat_uuid, ChatJournalStore, JournalEntry};
 use crate::web_ui::render_web_app;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -302,7 +302,11 @@ pub(crate) fn json_response_with_headers(
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
         ) {
-            out.insert(hn, hv);
+            if hn == header::SET_COOKIE {
+                out.append(hn, hv);
+            } else {
+                out.insert(hn, hv);
+            }
         }
     }
     (status, out, body).into_response()
@@ -373,8 +377,12 @@ pub(crate) fn require_asset_auth(
         header_str(req_headers, "authorization"),
     );
     let header_ok = safe_token_equal(&provided, &state.token);
-    let cookie_val = extract_cookie_value(header_str(req_headers, "cookie"), "rs_asset_sid");
-    let cookie_ok = safe_token_equal(&cookie_val, &state.asset_cookie_val);
+    let cookie_ok = req_headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|raw| extract_cookie_values(Some(raw), "rs_asset_sid"))
+        .any(|val| safe_token_equal(&val, &state.asset_cookie_val));
     if !header_ok && !cookie_ok {
         return Err(json_response(
             StatusCode::UNAUTHORIZED,
@@ -568,7 +576,7 @@ async fn get_state(
         "pluginFloatingUi": crate::plugin_routes::resolve_plugin_ui_assets(
             &state,
             state.plugins.get_floating_ui_state(false).await,
-            state.runtime.try_read().ok().and_then(|r| r.base_snapshot.clone()).as_ref(),
+            Some(&full_snap),
         )
         .await,
         "botThumbs": Value::Object(bot_thumbs),
@@ -587,14 +595,19 @@ async fn get_state(
     }
 
     let cookie = format!(
-        "rs_asset_sid={}; Path=/api/asset; HttpOnly; SameSite=Strict",
+        "rs_asset_sid={}; Path=/api; HttpOnly; SameSite=Strict",
         state.asset_cookie_val
     );
+    let expire_legacy_cookie =
+        "rs_asset_sid=; Path=/api/asset; Max-Age=0; HttpOnly; SameSite=Strict";
     json_response_with_headers(
         StatusCode::OK,
         payload,
         &headers,
-        &[("Set-Cookie", &cookie)],
+        &[
+            ("Set-Cookie", &cookie),
+            ("Set-Cookie", expire_legacy_cookie),
+        ],
     )
 }
 
@@ -816,6 +829,237 @@ async fn post_pc_poll(
     json_response(StatusCode::OK, resp_json, &headers)
 }
 
+pub struct JournalReplayOutcome {
+    pub rpc_res: Value,
+    pub char_index: isize,
+    pub chat_index: isize,
+    pub restored_count: usize,
+}
+
+pub enum JournalReplayError {
+    Skipped(&'static str),
+    Conflict { cur_len: usize, j_len: usize },
+    Rpc(String),
+}
+
+pub async fn replay_or_restore_journal_entry(
+    state: &Arc<AppState>,
+    entry: &JournalEntry,
+    catalog: &Value,
+    is_auto_replay: bool,
+    force: bool,
+) -> Result<JournalReplayOutcome, JournalReplayError> {
+    let (char_index, chat_index) = ChatJournalStore::resolve_target_indices(entry, catalog);
+    if char_index < 0 {
+        return Err(JournalReplayError::Skipped("invalid_indices"));
+    }
+    let j_msgs = entry
+        .chat_obj
+        .get("message")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_explicit_uuid = is_explicit_chat_uuid(&entry.chat_id);
+
+    let try_existing_slot = |target_chat_idx: isize| {
+        let state = state.clone();
+        let entry = entry.clone();
+        async move {
+            let (pc_conn, pc_seen) = {
+                let rt = state.runtime.read().await;
+                (rt.pc_connected, rt.pc_last_seen)
+            };
+            let current_chat = state
+                .rpc
+                .invoke(
+                    pc_conn,
+                    pc_seen,
+                    "db.getChat",
+                    vec![json!(char_index), json!(target_chat_idx)],
+                    Duration::from_secs(15),
+                )
+                .await
+                .map_err(JournalReplayError::Rpc)?;
+
+            let cur_id = current_chat
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if has_explicit_uuid && !cur_id.is_empty() && cur_id != entry.chat_id.trim() {
+                return Ok(None);
+            }
+
+            let pc_msgs = current_chat
+                .get("message")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let j_len = entry
+                .chat_obj
+                .get("message")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if is_auto_replay {
+                let j_slice = entry
+                    .chat_obj
+                    .get("message")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if !is_strict_prefix_messages(pc_msgs, j_slice) {
+                    return Err(JournalReplayError::Skipped("diverged"));
+                }
+            } else if !force && pc_msgs.len() >= j_len && j_len > 0 {
+                return Err(JournalReplayError::Conflict {
+                    cur_len: pc_msgs.len(),
+                    j_len,
+                });
+            }
+
+            let restored_count = j_len.saturating_sub(pc_msgs.len());
+            let (pc_conn2, pc_seen2) = {
+                let rt = state.runtime.read().await;
+                (rt.pc_connected, rt.pc_last_seen)
+            };
+            let rpc_res = state
+                .rpc
+                .invoke(
+                    pc_conn2,
+                    pc_seen2,
+                    "db.setChat",
+                    vec![
+                        json!(char_index),
+                        json!(target_chat_idx),
+                        entry.chat_obj.clone(),
+                    ],
+                    Duration::from_secs(20),
+                )
+                .await
+                .map_err(JournalReplayError::Rpc)?;
+            Ok(Some(JournalReplayOutcome {
+                rpc_res,
+                char_index,
+                chat_index: target_chat_idx,
+                restored_count,
+            }))
+        }
+    };
+
+    if chat_index >= 0 {
+        if let Some(outcome) = try_existing_slot(chat_index).await? {
+            return Ok(outcome);
+        }
+    }
+
+    // Chat/branch is absent on PC (or slot held a different UUID): re-insert via db.setCharacter
+    // so we never overwrite another chat room at chats[0].
+    let (pc_conn_char, pc_seen_char) = {
+        let rt = state.runtime.read().await;
+        (rt.pc_connected, rt.pc_last_seen)
+    };
+    let mut char_obj = state
+        .rpc
+        .invoke(
+            pc_conn_char,
+            pc_seen_char,
+            "db.getCharacter",
+            vec![json!(char_index)],
+            Duration::from_secs(15),
+        )
+        .await
+        .map_err(JournalReplayError::Rpc)?;
+    let Some(char_map) = char_obj.as_object_mut() else {
+        return Err(JournalReplayError::Rpc(
+            "PC 캐릭터 데이터를 불러오지 못했습니다.".to_string(),
+        ));
+    };
+    if !char_map.get("chats").is_some_and(Value::is_array) {
+        char_map.insert("chats".into(), Value::Array(Vec::new()));
+    }
+    let existing_idx = if has_explicit_uuid {
+        char_map
+            .get("chats")
+            .and_then(Value::as_array)
+            .and_then(|chats| {
+                chats.iter().position(|c| {
+                    c.get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|id| id == entry.chat_id.trim())
+                })
+            })
+    } else {
+        None
+    };
+    if let Some(found_idx) = existing_idx {
+        if let Some(outcome) = try_existing_slot(found_idx as isize).await? {
+            return Ok(outcome);
+        }
+    }
+
+    let mut branch_obj = entry.chat_obj.clone();
+    if let Some(bm) = branch_obj.as_object_mut() {
+        if has_explicit_uuid
+            && bm
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            bm.insert("id".into(), Value::String(entry.chat_id.clone()));
+        }
+        if bm
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && !entry.chat_name.trim().is_empty()
+        {
+            bm.insert("name".into(), Value::String(entry.chat_name.clone()));
+        }
+    }
+    let new_chat_idx = {
+        let chats = char_map
+            .get_mut("chats")
+            .and_then(Value::as_array_mut)
+            .expect("chats array ensured");
+        chats.push(branch_obj);
+        (chats.len() - 1) as isize
+    };
+    if char_map
+        .get("chatPage")
+        .and_then(Value::as_i64)
+        .is_none_or(|p| p < 0)
+    {
+        char_map.insert("chatPage".into(), json!(new_chat_idx));
+    }
+
+    let (pc_conn_set, pc_seen_set) = {
+        let rt = state.runtime.read().await;
+        (rt.pc_connected, rt.pc_last_seen)
+    };
+    let rpc_res = state
+        .rpc
+        .invoke(
+            pc_conn_set,
+            pc_seen_set,
+            "db.setCharacter",
+            vec![json!(char_index), char_obj],
+            Duration::from_secs(20),
+        )
+        .await
+        .map_err(JournalReplayError::Rpc)?;
+    Ok(JournalReplayOutcome {
+        rpc_res,
+        char_index,
+        chat_index: new_chat_idx,
+        restored_count: j_msgs.len(),
+    })
+}
+
 pub fn flush_pending_auto_replays(state: Arc<AppState>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -840,59 +1084,6 @@ pub fn flush_pending_auto_replays(state: Arc<AppState>) {
             let st = state.clone();
             let cat = catalog.clone();
             tokio::spawn(async move {
-                let (char_index, chat_index) =
-                    ChatJournalStore::resolve_target_indices(&entry, &cat);
-                if char_index < 0 || chat_index < 0 {
-                    st.chat_journal.write().await.finish_auto_replay_failure(
-                        &key,
-                        Some("invalid_indices"),
-                        false,
-                    );
-                    return;
-                }
-                let (pc_conn2, pc_seen2) = {
-                    let rt = st.runtime.read().await;
-                    (rt.pc_connected, rt.pc_last_seen)
-                };
-                let current_chat = match st
-                    .rpc
-                    .invoke(
-                        pc_conn2,
-                        pc_seen2,
-                        "db.getChat",
-                        vec![json!(char_index), json!(chat_index)],
-                        Duration::from_secs(15),
-                    )
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(_) => {
-                        st.chat_journal
-                            .write()
-                            .await
-                            .finish_auto_replay_failure(&key, None, true);
-                        return;
-                    }
-                };
-                let pc_msgs = current_chat
-                    .get("message")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let j_msgs = entry
-                    .chat_obj
-                    .get("message")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if !is_strict_prefix_messages(pc_msgs, j_msgs) {
-                    st.chat_journal.write().await.finish_auto_replay_failure(
-                        &key,
-                        Some("diverged"),
-                        false,
-                    );
-                    return;
-                }
                 let active_on_pc = {
                     let j = st.chat_journal.read().await;
                     !j.pc_char_id.is_empty() && j.pc_char_id == entry.cha_id
@@ -904,37 +1095,40 @@ pub fn flush_pending_auto_replays(state: Arc<AppState>) {
                         .finish_auto_replay_failure(&key, None, false);
                     return;
                 }
-                let restored_count = j_msgs.len().saturating_sub(pc_msgs.len());
-                let (pc_conn3, pc_seen3) = {
-                    let rt = st.runtime.read().await;
-                    (rt.pc_connected, rt.pc_last_seen)
-                };
-                match st
-                    .rpc
-                    .invoke(
-                        pc_conn3,
-                        pc_seen3,
-                        "db.setChat",
-                        vec![json!(char_index), json!(chat_index), entry.chat_obj.clone()],
-                        Duration::from_secs(20),
-                    )
-                    .await
-                {
-                    Ok(rpc_res) => {
+                match replay_or_restore_journal_entry(&st, &entry, &cat, true, false).await {
+                    Ok(outcome) => {
                         st.plugins.invalidate_read_cache().await;
-                        let persisted_to_disk = rpc_res
+                        let persisted_to_disk = outcome
+                            .rpc_res
                             .get("persistedToDisk")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        st.chat_journal.write().await.finish_auto_replay_success(
+                        let mut journal = st.chat_journal.write().await;
+                        journal.set_entry_chat_index(&key, outcome.char_index, outcome.chat_index);
+                        journal.finish_auto_replay_success(
                             &key,
                             persisted_to_disk,
-                            restored_count,
+                            outcome.restored_count,
                         );
+                        drop(journal);
                         st.runtime.write().await.snapshot_version += 1;
                         st.snapshot_notify.notify_waiters();
                     }
-                    Err(_) => {
+                    Err(JournalReplayError::Skipped(reason)) => {
+                        st.chat_journal.write().await.finish_auto_replay_failure(
+                            &key,
+                            Some(reason),
+                            false,
+                        );
+                    }
+                    Err(JournalReplayError::Conflict { .. }) => {
+                        st.chat_journal.write().await.finish_auto_replay_failure(
+                            &key,
+                            None,
+                            false,
+                        );
+                    }
+                    Err(JournalReplayError::Rpc(_)) => {
                         st.chat_journal
                             .write()
                             .await
@@ -1435,16 +1629,22 @@ async fn post_command(
                     None,
                     None,
                 );
+                let req_chat_id = payload
+                    .get("chatId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let drop_chat_id = req_chat_id.unwrap_or(&meta.chat_id);
                 state
                     .chat_journal
                     .write()
                     .await
-                    .drop_chat(&meta.cha_id, &meta.chat_id);
+                    .drop_chat(&meta.cha_id, drop_chat_id);
                 state
                     .ooc_store
                     .write()
                     .await
-                    .drop_chat(&meta.cha_id, &meta.chat_id);
+                    .drop_chat(&meta.cha_id, drop_chat_id);
             }
         }
         "select_target" => {

@@ -1309,6 +1309,11 @@ pub struct ArayaRecoverableChat {
     pub turns: Vec<ArayaRecoverableTurn>,
 }
 
+pub fn is_explicit_chat_uuid(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty() && trimmed.parse::<usize>().is_err()
+}
+
 struct ChatMetaResolved<'a> {
     ci: isize,
     chi: isize,
@@ -1689,6 +1694,23 @@ impl ChatJournalStore {
         }
     }
 
+    pub fn set_entry_chat_index(&mut self, key: &str, char_index: isize, chat_index: isize) {
+        if let Some(entry) = self.disk.entries.get_mut(key) {
+            let mut changed = false;
+            if char_index >= 0 && entry.char_index != char_index {
+                entry.char_index = char_index;
+                changed = true;
+            }
+            if chat_index >= 0 && entry.chat_index != chat_index {
+                entry.chat_index = chat_index;
+                changed = true;
+            }
+            if changed {
+                self.save();
+            }
+        }
+    }
+
     pub fn drop_chat(&mut self, cha_id: &str, chat_id: &str) -> bool {
         let key = make_chat_journal_key(cha_id, chat_id);
         let mut changed = false;
@@ -1854,16 +1876,20 @@ impl ChatJournalStore {
                 .collect();
         }
 
-        let unpersisted_set: BTreeSet<String> = self
-            .pc_unpersisted_chars
-            .iter()
-            .filter_map(|u| {
-                u.get("chaId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            })
-            .collect();
+        let mut unpersisted_chat_keys: BTreeSet<String> = BTreeSet::new();
+        let mut unpersisted_chars_no_chat: BTreeSet<String> = BTreeSet::new();
+        for u in &self.pc_unpersisted_chars {
+            let cid = u.get("chaId").and_then(Value::as_str).unwrap_or("").trim();
+            if cid.is_empty() {
+                continue;
+            }
+            let chid = u.get("chatId").and_then(Value::as_str).unwrap_or("").trim();
+            if !chid.is_empty() {
+                unpersisted_chat_keys.insert(make_chat_journal_key(cid, chid));
+            } else {
+                unpersisted_chars_no_chat.insert(cid.to_string());
+            }
+        }
 
         let reroll_ci = active_reroll
             .and_then(|ar| ar.get("charIndex"))
@@ -1905,6 +1931,7 @@ impl ChatJournalStore {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let has_explicit_uuid = is_explicit_chat_uuid(&entry.chat_id);
             let cat_chat = cat_chats
                 .iter()
                 .find(|ch| {
@@ -1921,22 +1948,27 @@ impl ChatJournalStore {
                     id_str == entry.chat_id
                 })
                 .or_else(|| {
-                    if entry.chat_index >= 0 {
-                        cat_chats.get(entry.chat_index as usize)
-                    } else {
-                        None
+                    if entry.chat_index < 0 {
+                        return None;
                     }
+                    let fallback = cat_chats.get(entry.chat_index as usize)?;
+                    if !has_explicit_uuid {
+                        return Some(fallback);
+                    }
+                    let fb_id = fallback.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                    if fb_id.is_empty() { Some(fallback) } else { None }
                 });
 
             let snap_matches = snapshot.is_some_and(|s| {
                 s.get("chatUuid").and_then(Value::as_str) == Some(entry.chat_id.as_str())
-                    || (s.get("charIndex").and_then(Value::as_i64)
-                        == Some(
-                            cat_char
-                                .and_then(|c| c.get("index"))
-                                .and_then(Value::as_i64)
-                                .unwrap_or(entry.char_index as i64),
-                        )
+                    || (!has_explicit_uuid
+                        && s.get("charIndex").and_then(Value::as_i64)
+                            == Some(
+                                cat_char
+                                    .and_then(|c| c.get("index"))
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(entry.char_index as i64),
+                            )
                         && s.get("chatIndex").and_then(Value::as_i64)
                             == Some(
                                 cat_chat
@@ -1961,6 +1993,60 @@ impl ChatJournalStore {
                     }
                 })
                 .unwrap_or(entry.char_index);
+
+            if cat_char.is_some() && cat_chat.is_none() && has_explicit_uuid && !snap_matches {
+                let dismissed = self.disk.dismissed_rollbacks.get(&key);
+                let is_dismissed = dismissed.is_some_and(|dis| {
+                    dis.get("journalUpdatedAt").and_then(Value::as_u64).unwrap_or(0)
+                        == entry.updated_at
+                        && dis.get("pcMsgCount").and_then(Value::as_u64).unwrap_or(0) == 0
+                });
+                if !entry.pc_persisted
+                    && !is_dismissed
+                    && entry.message_count > 0
+                    && entry.chat_obj.get("message").is_some_and(Value::is_array)
+                {
+                    let mut rb = json!({
+                        "key": entry.key,
+                        "chaId": entry.cha_id,
+                        "charIndex": matched_char_idx,
+                        "charName": entry.char_name,
+                        "chatIndex": -1,
+                        "chatId": entry.chat_id,
+                        "chatName": entry.chat_name,
+                        "pcMsgCount": 0,
+                        "pcTurnCount": 0,
+                        "journalMsgCount": entry.message_count,
+                        "journalTurnCount": entry.turn_count,
+                        "missingMessages": entry.message_count,
+                        "missingTurns": entry.turn_count,
+                        "updatedAt": entry.updated_at,
+                        "prefixVerified": true,
+                        "missingChat": true,
+                    });
+                    if let Some(obj) = rb.as_object_mut() {
+                        if self.auto_replay_in_flight.contains(&key) {
+                            obj.insert("autoReplaying".into(), Value::Bool(true));
+                        } else if let Some(prev) = self.rollbacks_by_key.get(&key) {
+                            let same_counts = prev.get("pcMsgCount") == obj.get("pcMsgCount")
+                                && prev.get("journalMsgCount") == obj.get("journalMsgCount");
+                            if same_counts {
+                                if let Some(skipped) = prev.get("autoReplaySkipped") {
+                                    obj.insert("autoReplaySkipped".into(), skipped.clone());
+                                }
+                                if let Some(failed) = prev.get("autoReplayFailed") {
+                                    obj.insert("autoReplayFailed".into(), failed.clone());
+                                }
+                            }
+                        }
+                    }
+                    self.rollbacks_by_key.insert(key, rb);
+                } else {
+                    self.rollbacks_by_key.remove(&key);
+                }
+                continue;
+            }
+
             let matched_chat_idx = cat_chat
                 .and_then(|c| c.get("index"))
                 .and_then(Value::as_i64)
@@ -1976,6 +2062,15 @@ impl ChatJournalStore {
                     }
                 })
                 .unwrap_or(entry.chat_index);
+
+            if cat_chat.is_some() && matched_chat_idx >= 0 && entry.chat_index != matched_chat_idx {
+                entry.chat_index = matched_chat_idx;
+                journal_changed = true;
+            }
+            if cat_char.is_some() && matched_char_idx >= 0 && entry.char_index != matched_char_idx {
+                entry.char_index = matched_char_idx;
+                journal_changed = true;
+            }
 
             let (pc_msg_count, pc_turn_count) = if let Some(mc) = cat_chat
                 .and_then(|c| c.get("msgCount"))
@@ -2010,8 +2105,10 @@ impl ChatJournalStore {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                     || (!self.pc_char_id.is_empty() && self.pc_char_id == entry.cha_id);
+                let is_unpersisted = unpersisted_chat_keys.contains(&key)
+                    || unpersisted_chars_no_chat.contains(&entry.cha_id);
                 if !entry.pc_persisted
-                    && !unpersisted_set.contains(&entry.cha_id)
+                    && !is_unpersisted
                     && (pc_opened || pc_msg_count > entry.message_count)
                 {
                     entry.pc_persisted = true;
@@ -2181,20 +2278,32 @@ impl ChatJournalStore {
     ) -> Value {
         let mut unpersisted_map: BTreeMap<String, Value> = BTreeMap::new();
         for u in &self.pc_unpersisted_chars {
-            if let Some(cid) = u
-                .get("chaId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                unpersisted_map.insert(cid.to_string(), u.clone());
+            let cid = u.get("chaId").and_then(Value::as_str).unwrap_or("").trim();
+            if cid.is_empty() {
+                continue;
             }
+            let chid = u.get("chatId").and_then(Value::as_str).unwrap_or("").trim();
+            let uk = if !chid.is_empty() {
+                make_chat_journal_key(cid, chid)
+            } else {
+                cid.to_string()
+            };
+            unpersisted_map.insert(uk, u.clone());
         }
         for entry in self.disk.entries.values() {
-            if entry.pc_persisted || unpersisted_map.contains_key(&entry.cha_id) {
+            if entry.pc_persisted {
+                continue;
+            }
+            let uk = if !entry.chat_id.trim().is_empty() {
+                make_chat_journal_key(&entry.cha_id, &entry.chat_id)
+            } else {
+                entry.cha_id.clone()
+            };
+            if unpersisted_map.contains_key(&uk) || unpersisted_map.contains_key(&entry.cha_id) {
                 continue;
             }
             unpersisted_map.insert(
-                entry.cha_id.clone(),
+                uk,
                 json!({
                     "charIndex": entry.char_index,
                     "chaId": entry.cha_id,
@@ -2512,6 +2621,7 @@ impl ChatJournalStore {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let has_explicit_uuid = is_explicit_chat_uuid(&entry.chat_id);
         let cat_chat = cat_chats
             .iter()
             .find(|ch| {
@@ -2528,17 +2638,25 @@ impl ChatJournalStore {
                 cid == entry.chat_id
             })
             .or_else(|| {
-                if entry.chat_index >= 0 {
-                    cat_chats.get(entry.chat_index as usize)
-                } else {
-                    None
+                if entry.chat_index < 0 {
+                    return None;
                 }
+                let fallback = cat_chats.get(entry.chat_index as usize)?;
+                if !has_explicit_uuid {
+                    return Some(fallback);
+                }
+                let fb_id = fallback.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                if fb_id.is_empty() { Some(fallback) } else { None }
             });
-        let chat_index = cat_chat
-            .and_then(|c| c.get("index"))
-            .and_then(Value::as_i64)
-            .map(|n| n as isize)
-            .unwrap_or(entry.chat_index);
+        let chat_index = if cat_char.is_some() && cat_chat.is_none() && has_explicit_uuid {
+            -1
+        } else {
+            cat_chat
+                .and_then(|c| c.get("index"))
+                .and_then(Value::as_i64)
+                .map(|n| n as isize)
+                .unwrap_or(entry.chat_index)
+        };
         (char_index, chat_index)
     }
 

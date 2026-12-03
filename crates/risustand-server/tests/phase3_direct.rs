@@ -1144,3 +1144,201 @@ async fn chat_journal_auto_replay_and_araya_abandoned_timeline_filter() {
     handle.abort();
     mock_h.abort();
 }
+
+#[tokio::test]
+async fn chat_journal_detects_and_restores_missing_branch_without_overwriting_chat0() {
+    let dir = temp_test_dir("rs_p3_missing_branch");
+    let _cleanup = DirCleanup(dir.clone());
+    let (mock_base, _ms, mock_h) = spawn_mock_openai().await;
+    let token = "tok-mb-1234";
+    let (base, state, handle) =
+        spawn_relay(&dir, token, false, make_cfg_for_mock(&mock_base)).await;
+    let client = Client::new();
+
+    let pc_char = Arc::new(Mutex::new(json!({
+        "chaId": "cha-hb",
+        "name": "한봄이",
+        "chatPage": 0,
+        "chats": [{
+            "id": "chat-root",
+            "name": "Chat 1",
+            "message": [
+                { "role": "user", "data": "Root U0", "chatId": "ru0" },
+                { "role": "char", "data": "Root A0", "chatId": "ra0" }
+            ]
+        }]
+    })));
+
+    let branch_chat_obj = json!({
+        "id": "chat-branch",
+        "name": "Chat 1 · 분기 #36 · 분기 #91",
+        "message": [
+            { "role": "user", "data": "Root U0", "chatId": "ru0" },
+            { "role": "char", "data": "Root A0", "chatId": "ra0" },
+            { "role": "user", "data": "Branch U1", "chatId": "bu1" },
+            { "role": "char", "data": "Branch A1", "chatId": "ba1" }
+        ]
+    });
+
+    // Seed unpersisted branch entry in chat_journal whose chatIndex was 0 (due to unshift)
+    // while PC catalog only holds chat-root at chats[0].
+    let branch_catalog = json!({
+        "characters": [{
+            "index": 0,
+            "chaId": "cha-hb",
+            "name": "한봄이",
+            "isPcActive": true,
+            "chats": [{ "index": 0, "id": "chat-branch", "name": "Chat 1 · 분기 #36 · 분기 #91", "msgCount": 4, "turnCount": 2 }]
+        }]
+    });
+    let seeded = {
+        let mut j = state.chat_journal.write().await;
+        j.record_commit(
+            0,
+            0,
+            &branch_catalog,
+            None,
+            None,
+            &branch_chat_obj,
+            "direct_chat",
+            Some(&json!({ "persistedToDisk": false })),
+        )
+        .expect("seed branch entry")
+    };
+    assert!(!seeded.pc_persisted);
+
+    // Spawn mock PC bridge RPC worker supporting db.getCharacter / db.setCharacter / db.getChat / db.setChat
+    let rpc_char = pc_char.clone();
+    let rpc_set_chat_calls = Arc::new(Mutex::new(0usize));
+    let rpc_set_chat_cnt = rpc_set_chat_calls.clone();
+    let rpc_base = base.clone();
+    let rpc_worker = tokio::spawn(async move {
+        let cli = Client::new();
+        loop {
+            let Ok(resp) = cli
+                .post(format!("{rpc_base}/api/pc/rpc-wait"))
+                .header("x-risustand-token", token)
+                .json(&json!({ "timeoutMs": 5000 }))
+                .send()
+                .await
+            else {
+                break;
+            };
+            let Ok(v) = resp.json::<Value>().await else {
+                break;
+            };
+            for call in v["calls"].as_array().cloned().unwrap_or_default() {
+                let id = call["id"].as_str().unwrap_or("").to_string();
+                let op = call["op"].as_str().unwrap_or("");
+                let result = match op {
+                    "db.getCharacter" => rpc_char.lock().unwrap().clone(),
+                    "db.setCharacter" => {
+                        *rpc_char.lock().unwrap() = call["args"][1].clone();
+                        json!({ "ok": true, "persistedToDisk": true })
+                    }
+                    "db.getChat" => {
+                        let chi = call["args"][1].as_u64().unwrap_or(0) as usize;
+                        rpc_char.lock().unwrap()["chats"][chi].clone()
+                    }
+                    "db.setChat" => {
+                        *rpc_set_chat_cnt.lock().unwrap() += 1;
+                        let chi = call["args"][1].as_u64().unwrap_or(0) as usize;
+                        let mut guard = rpc_char.lock().unwrap();
+                        if let Some(arr) = guard["chats"].as_array_mut() {
+                            if chi < arr.len() {
+                                arr[chi] = call["args"][2].clone();
+                            }
+                        }
+                        json!({ "ok": true, "persistedToDisk": true })
+                    }
+                    _ => Value::Null,
+                };
+                let _ = cli
+                    .post(format!("{rpc_base}/api/pc/rpc-result"))
+                    .header("x-risustand-token", token)
+                    .json(&json!({ "results": [{ "id": id, "ok": true, "value": result }] }))
+                    .send()
+                    .await;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Poll PC where 한봄이 is active (`pcActiveCharIndex: 0`), so auto-replay holds off
+    // while chat-root sits at chats[0] and chat-branch is missing from PC catalog.
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "pcCharIndex": 0,
+            "pcCharId": "cha-hb",
+            "catalog": {
+                "pcActiveCharIndex": 0,
+                "pcActiveChatIndex": 0,
+                "characters": [{
+                    "index": 0,
+                    "chaId": "cha-hb",
+                    "name": "한봄이",
+                    "isPcActive": true,
+                    "chats": [{ "index": 0, "id": "chat-root", "name": "Chat 1", "msgCount": 2, "turnCount": 1 }]
+                }]
+            },
+            "snapshot": {
+                "charName": "한봄이",
+                "charIndex": 0,
+                "chatIndex": 0,
+                "chatUuid": "chat-root",
+                "charContext": { "charId": "cha-hb", "name": "한봄이" },
+                "messages": [
+                    { "index": 0, "role": "user", "raw": "Root U0", "chatId": "ru0" },
+                    { "index": 1, "role": "char", "raw": "Root A0", "chatId": "ra0" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Status endpoint must report missingChat: true rather than confusing chat-branch with chat-root
+    let st: Value = client
+        .get(format!("{base}/api/chat-journal/status"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rbs = st["rollbacks"].as_array().unwrap();
+    assert_eq!(rbs.len(), 1, "expected 1 missing branch rollback, got: {st}");
+    assert_eq!(rbs[0]["key"], json!(seeded.key));
+    assert_eq!(rbs[0]["missingChat"], json!(true));
+    assert_eq!(rbs[0]["chatIndex"], json!(-1));
+
+    // Manual restore must re-insert chat-branch as chats[1] via db.setCharacter WITHOUT touching chat-root at chats[0]
+    let res: Value = client
+        .post(format!("{base}/api/chat-journal/restore"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "key": seeded.key }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["ok"], json!(true), "restore failed: {res}");
+    assert_eq!(res["chatIndex"], json!(1));
+    assert_eq!(*rpc_set_chat_calls.lock().unwrap(), 0, "must not overwrite chats[0]");
+
+    let final_char = pc_char.lock().unwrap().clone();
+    let chats = final_char["chats"].as_array().unwrap();
+    assert_eq!(chats.len(), 2);
+    assert_eq!(chats[0]["id"], json!("chat-root"));
+    assert_eq!(chats[0]["message"].as_array().unwrap().len(), 2);
+    assert_eq!(chats[1]["id"], json!("chat-branch"));
+    assert_eq!(chats[1]["message"].as_array().unwrap().len(), 4);
+
+    rpc_worker.abort();
+    handle.abort();
+    mock_h.abort();
+}
