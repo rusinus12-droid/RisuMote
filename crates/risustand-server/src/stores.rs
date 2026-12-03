@@ -12,8 +12,8 @@ use risustand_core::config::RelayConfig;
 use risustand_core::journal::{hash_chat_msg_digest, make_chat_journal_key};
 use risustand_core::risup::decode_risup_preset;
 use risustand_prompt::{
-    build_ooc_auto_title, extract_legacy_ooc_turns, ChatHistoryMessage, OocThreadEntry, PresetData,
-    LEAVE_PRESET_ID,
+    build_ooc_auto_title, extract_legacy_ooc_turns, is_leave_preset_id, ChatHistoryMessage,
+    OocThreadEntry, PresetData, LEAVE_PRESET_ID,
 };
 use risustand_router::messages::{compute_ua_turn_stats, parse_optional_number};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ pub const PRESETS_FILE: &str = ".risustand-presets.json";
 pub const OOC_STORE_FILE: &str = ".risustand-ooc-store.json";
 pub const CHAT_JOURNAL_FILE: &str = ".risustand-chat-journal.json";
 pub const PLUGIN_STORAGE_FILE: &str = ".risustand-plugin-storage.json";
-const JOURNAL_MAX_ENTRIES: usize = 40;
+const JOURNAL_MAX_ENTRIES: usize = 120;
 
 pub fn new_uuid_v4() -> String {
     let mut b = [0u8; 16];
@@ -130,7 +130,7 @@ impl PresetStore {
             .get("name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Leave — Wandering Librarian Engine r1.1")
+            .unwrap_or("Leave — Wandering Librarian Engine r1.2")
             .to_string();
         let toggle_syntax = parsed
             .get("customPromptTemplateToggle")
@@ -270,12 +270,21 @@ impl PresetStore {
             if !leave.preset.toggle_syntax.trim().is_empty() {
                 let next_name = format!("🍃 {}", leave.preset.name);
                 let should_enable = active_direct_id == "bundled:leave";
-                if let Some(entry) = cfg
-                    .preset_toggles
-                    .iter_mut()
-                    .find(|pt| pt.get("id").and_then(Value::as_str) == Some(LEAVE_PRESET_ID))
-                {
-                    if let Some(obj) = entry.as_object_mut() {
+                let existing_idx = cfg.preset_toggles.iter().position(|pt| {
+                    pt.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_leave_preset_id)
+                        || pt.get("parentPresetId").and_then(Value::as_str) == Some("bundled:leave")
+                });
+                if let Some(idx) = existing_idx {
+                    if let Some(obj) = cfg.preset_toggles[idx].as_object_mut() {
+                        if obj.get("id").and_then(Value::as_str) != Some(LEAVE_PRESET_ID) {
+                            obj.insert(
+                                "id".to_string(),
+                                Value::String(LEAVE_PRESET_ID.to_string()),
+                            );
+                            changed = true;
+                        }
                         if obj.get("parentPresetId").and_then(Value::as_str)
                             != Some("bundled:leave")
                         {
@@ -302,6 +311,25 @@ impl PresetStore {
                             obj.insert("enabled".to_string(), Value::Bool(should_enable));
                             changed = true;
                         }
+                    }
+                    let mut seen_idx = 0usize;
+                    let before_dedupe = cfg.preset_toggles.len();
+                    cfg.preset_toggles.retain(|pt| {
+                        let is_leave_entry = pt
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_leave_preset_id)
+                            || pt.get("parentPresetId").and_then(Value::as_str)
+                                == Some("bundled:leave");
+                        if !is_leave_entry {
+                            return true;
+                        }
+                        let keep = seen_idx == 0;
+                        seen_idx += 1;
+                        keep
+                    });
+                    if cfg.preset_toggles.len() != before_dedupe {
+                        changed = true;
                     }
                 } else {
                     cfg.preset_toggles.insert(
@@ -422,7 +450,11 @@ impl PresetStore {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty());
             if !has_parent {
-                if obj.get("id").and_then(Value::as_str) == Some(LEAVE_PRESET_ID) {
+                if obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_leave_preset_id)
+                {
                     obj.insert(
                         "parentPresetId".into(),
                         Value::String("bundled:leave".into()),
@@ -1309,9 +1341,66 @@ pub struct ArayaRecoverableChat {
     pub turns: Vec<ArayaRecoverableTurn>,
 }
 
+pub fn is_synthetic_index_chat_id(id: &str) -> bool {
+    id.trim().starts_with("rs-chat-")
+}
+
 pub fn is_explicit_chat_uuid(id: &str) -> bool {
     let trimmed = id.trim();
-    !trimmed.is_empty() && trimmed.parse::<usize>().is_err()
+    !trimmed.is_empty() && !is_synthetic_index_chat_id(trimmed) && trimmed.parse::<usize>().is_err()
+}
+
+fn find_catalog_chat_for_entry<'a>(
+    cat_chats: &'a [Value],
+    chat_id: &str,
+    chat_index: isize,
+    chat_name: &str,
+) -> Option<&'a Value> {
+    let has_explicit_uuid = is_explicit_chat_uuid(chat_id);
+    if let Some(exact) = cat_chats.iter().find(|ch| {
+        let id_str = ch
+            .get("id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| {
+                ch.get("index")
+                    .and_then(Value::as_i64)
+                    .map(|n| n.to_string())
+            })
+            .unwrap_or_default();
+        id_str == chat_id
+    }) {
+        return Some(exact);
+    }
+    if has_explicit_uuid {
+        return None;
+    }
+    if chat_index >= 0 {
+        if let Some(fallback) = cat_chats.get(chat_index as usize) {
+            let fb_id = fallback.get("id").and_then(Value::as_str).unwrap_or("");
+            if !is_explicit_chat_uuid(fb_id) {
+                return Some(fallback);
+            }
+        }
+    }
+    let trimmed_name = chat_name.trim();
+    if !trimmed_name.is_empty() {
+        if let Some(by_name) = cat_chats.iter().find(|ch| {
+            let cid = ch.get("id").and_then(Value::as_str).unwrap_or("");
+            let cname = ch.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            !is_explicit_chat_uuid(cid) && cname == trimmed_name
+        }) {
+            return Some(by_name);
+        }
+    }
+    let mut non_uuid_iter = cat_chats.iter().filter(|ch| {
+        let cid = ch.get("id").and_then(Value::as_str).unwrap_or("");
+        !is_explicit_chat_uuid(cid)
+    });
+    match (non_uuid_iter.next(), non_uuid_iter.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 struct ChatMetaResolved<'a> {
@@ -1811,6 +1900,10 @@ impl ChatJournalStore {
         entry.last_msg_chat_id = last_msg_chat_id;
         entry.tail = tail;
         entry.updated_at = now_ms();
+        if !(!self.pc_char_id.is_empty() && self.pc_char_id == entry.cha_id) {
+            entry.pc_persisted = false;
+            entry.pc_persisted_at = 0;
+        }
         self.rollbacks_by_key.remove(&key);
         self.save();
     }
@@ -1932,32 +2025,12 @@ impl ChatJournalStore {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let has_explicit_uuid = is_explicit_chat_uuid(&entry.chat_id);
-            let cat_chat = cat_chats
-                .iter()
-                .find(|ch| {
-                    let id_str = ch
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                        .or_else(|| {
-                            ch.get("index")
-                                .and_then(Value::as_i64)
-                                .map(|n| n.to_string())
-                        })
-                        .unwrap_or_default();
-                    id_str == entry.chat_id
-                })
-                .or_else(|| {
-                    if entry.chat_index < 0 {
-                        return None;
-                    }
-                    let fallback = cat_chats.get(entry.chat_index as usize)?;
-                    if !has_explicit_uuid {
-                        return Some(fallback);
-                    }
-                    let fb_id = fallback.get("id").and_then(Value::as_str).unwrap_or("").trim();
-                    if fb_id.is_empty() { Some(fallback) } else { None }
-                });
+            let cat_chat = find_catalog_chat_for_entry(
+                cat_chats,
+                &entry.chat_id,
+                entry.chat_index,
+                &entry.chat_name,
+            );
 
             let snap_matches = snapshot.is_some_and(|s| {
                 s.get("chatUuid").and_then(Value::as_str) == Some(entry.chat_id.as_str())
@@ -1997,15 +2070,41 @@ impl ChatJournalStore {
             if cat_char.is_some() && cat_chat.is_none() && has_explicit_uuid && !snap_matches {
                 let dismissed = self.disk.dismissed_rollbacks.get(&key);
                 let is_dismissed = dismissed.is_some_and(|dis| {
-                    dis.get("journalUpdatedAt").and_then(Value::as_u64).unwrap_or(0)
+                    dis.get("journalUpdatedAt")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
                         == entry.updated_at
                         && dis.get("pcMsgCount").and_then(Value::as_u64).unwrap_or(0) == 0
                 });
-                if !entry.pc_persisted
-                    && !is_dismissed
+                let is_pc_active_char = cat_char
+                    .and_then(|c| c.get("isPcActive"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || (!self.pc_char_id.is_empty() && self.pc_char_id == entry.cha_id);
+                let is_unpersisted = unpersisted_chat_keys.contains(&key)
+                    || unpersisted_chars_no_chat.contains(&entry.cha_id);
+                if entry.pc_persisted && !is_unpersisted && is_pc_active_char {
+                    self.disk.dismissed_rollbacks.insert(
+                        key.clone(),
+                        json!({
+                            "journalUpdatedAt": entry.updated_at,
+                            "pcMsgCount": 0,
+                            "dismissedAt": now_ms(),
+                        }),
+                    );
+                    journal_changed = true;
+                    self.rollbacks_by_key.remove(&key);
+                    continue;
+                }
+                if !is_dismissed
                     && entry.message_count > 0
                     && entry.chat_obj.get("message").is_some_and(Value::is_array)
                 {
+                    if entry.pc_persisted && !is_pc_active_char {
+                        entry.pc_persisted = false;
+                        entry.pc_persisted_at = 0;
+                        journal_changed = true;
+                    }
                     let mut rb = json!({
                         "key": entry.key,
                         "chaId": entry.cha_id,
@@ -2174,7 +2273,8 @@ impl ChatJournalStore {
             let Some(entry) = self.disk.entries.get(key) else {
                 continue;
             };
-            if entry.pc_persisted {
+            let is_missing_chat = rb.get("missingChat").and_then(Value::as_bool) == Some(true);
+            if is_missing_chat && entry.pc_persisted {
                 continue;
             }
             if !entry.chat_obj.get("message").is_some_and(Value::is_array) {
@@ -2205,7 +2305,7 @@ impl ChatJournalStore {
                 Some((prev_sig, c)) if prev_sig == &sig => *c,
                 _ => 0,
             };
-            if prev_count >= 2 {
+            if prev_count >= 3 {
                 continue;
             }
             self.auto_replay_attempts
@@ -2622,32 +2722,12 @@ impl ChatJournalStore {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let has_explicit_uuid = is_explicit_chat_uuid(&entry.chat_id);
-        let cat_chat = cat_chats
-            .iter()
-            .find(|ch| {
-                let cid = ch
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .or_else(|| {
-                        ch.get("index")
-                            .and_then(Value::as_i64)
-                            .map(|n| n.to_string())
-                    })
-                    .unwrap_or_default();
-                cid == entry.chat_id
-            })
-            .or_else(|| {
-                if entry.chat_index < 0 {
-                    return None;
-                }
-                let fallback = cat_chats.get(entry.chat_index as usize)?;
-                if !has_explicit_uuid {
-                    return Some(fallback);
-                }
-                let fb_id = fallback.get("id").and_then(Value::as_str).unwrap_or("").trim();
-                if fb_id.is_empty() { Some(fallback) } else { None }
-            });
+        let cat_chat = find_catalog_chat_for_entry(
+            cat_chats,
+            &entry.chat_id,
+            entry.chat_index,
+            &entry.chat_name,
+        );
         let chat_index = if cat_char.is_some() && cat_chat.is_none() && has_explicit_uuid {
             -1
         } else {
@@ -2705,6 +2785,48 @@ impl ChatJournalStore {
             );
         }
         self.save();
+    }
+
+    pub fn dismiss_araya_for_char(&mut self, cha_id: &str, char_name_hint: &str, catalog: &Value) {
+        let mut target_name = char_name_hint.trim().to_string();
+        if target_name.is_empty() && !cha_id.trim().is_empty() {
+            if let Some(chars) = catalog.get("characters").and_then(Value::as_array) {
+                if let Some(c) = chars
+                    .iter()
+                    .find(|c| c.get("chaId").and_then(Value::as_str) == Some(cha_id.trim()))
+                {
+                    if let Some(n) = c.get("name").and_then(Value::as_str) {
+                        target_name = n.trim().to_string();
+                    }
+                }
+            }
+        }
+        if target_name.is_empty() {
+            return;
+        }
+        let base = target_name.to_lowercase();
+        let items = self.get_cached_araya_recoverable();
+        let mut changed = false;
+        let now = now_ms();
+        for item in items {
+            let item_base = item.base_char_name.trim().to_lowercase();
+            let matched = !item_base.is_empty() && (item_base == base || base.contains(&item_base));
+            if !matched {
+                continue;
+            }
+            self.disk.dismissed_araya.insert(
+                item.araya_chat_key,
+                json!({
+                    "updatedAt": item.updated_at,
+                    "lastRecoverableTurnIdx": item.last_recoverable_turn_idx as isize,
+                    "dismissedAt": now,
+                }),
+            );
+            changed = true;
+        }
+        if changed {
+            self.save();
+        }
     }
 
     pub fn resolve_key_for_indices(
@@ -2964,6 +3086,7 @@ pub fn extract_araya_recoverable_chats(storage_path: &Path) -> Vec<ArayaRecovera
 
         let mut max_active_turn_idx = -1isize;
         let mut live_root_created_at = 0u64;
+        let mut live_max_created_at = 0u64;
         let mut dormant_count = 0usize;
         for r in &all_records {
             let rid = r.get("id").and_then(Value::as_str).unwrap_or("");
@@ -2975,6 +3098,9 @@ pub fn extract_araya_recoverable_chats(storage_path: &Path) -> Vec<ArayaRecovera
                 }
                 if c_at > 0 && (live_root_created_at == 0 || c_at < live_root_created_at) {
                     live_root_created_at = c_at;
+                }
+                if c_at > live_max_created_at {
+                    live_max_created_at = c_at;
                 }
             } else if !active_set.contains(rid) {
                 dormant_count += 1;
@@ -3015,7 +3141,9 @@ pub fn extract_araya_recoverable_chats(storage_path: &Path) -> Vec<ArayaRecovera
                 continue;
             }
             let created_at = r.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
-            if live_root_created_at > 0 && created_at > 0 && created_at < live_root_created_at {
+            if (live_root_created_at > 0 && created_at > 0 && created_at < live_root_created_at)
+                || (live_max_created_at > 0 && created_at > 0 && created_at < live_max_created_at)
+            {
                 continue;
             }
             let msg_chat_ids = r

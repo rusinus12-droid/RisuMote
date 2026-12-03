@@ -12,6 +12,7 @@
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
@@ -108,11 +109,20 @@ function verifyBinaryMagic(buf, platform, binName) {
     if (!Buffer.isBuffer(buf) || buf.length < 16) throw new Error(`binary_invalid_size:${binName}`);
     if (platform.startsWith('windows')) {
         if (buf.length < 64 || buf[0] !== 0x4d || buf[1] !== 0x5a) throw new Error(`binary_invalid_pe:${binName}`);
+        if (buf.length >= 4096) {
+            const peOff = buf.readUInt32LE(0x3c);
+            if (peOff + 6 > buf.length || buf.readUInt32LE(peOff) !== 0x00004550 || buf.readUInt16LE(peOff + 4) !== 0x8664) {
+                throw new Error(`binary_arch_mismatch:${binName}`);
+            }
+        }
         return;
     }
     if (platform.startsWith('linux')) {
         if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
             throw new Error(`binary_invalid_elf:${binName}`);
+        }
+        if (buf.length >= 4096 && buf.readUInt16LE(18) !== 0x003e) {
+            throw new Error(`binary_arch_mismatch:${binName}`);
         }
         return;
     }
@@ -120,6 +130,14 @@ function verifyBinaryMagic(buf, platform, binName) {
         const magic = buf.readUInt32LE(0);
         const valid = new Set([0xfeedfacf, 0xcffaedfe, 0xfeedface, 0xcefaedfe, 0xbebafeca, 0xcafebabe]);
         if (!valid.has(magic)) throw new Error(`binary_invalid_macho:${binName}`);
+        if (buf.length >= 4096 && (magic === 0xfeedfacf || magic === 0xcffaedfe)) {
+            const cputype = buf.readUInt32LE(4);
+            const expectedCpu = platform === 'macos-arm64' ? 0x0100000c : 0x01000007;
+            if (cputype !== expectedCpu) {
+                throw new Error(`binary_arch_mismatch:${binName}`);
+            }
+        }
+        return;
     }
 }
 
@@ -325,12 +343,12 @@ function resolveBinaryPath(root, platform, explicitBinary) {
 }
 
 function parseArgs(argv) {
-    const out = { check: false, version: null, outputDir: path.join(ROOT, 'dist'), platform: null, binary: null };
+    const out = { check: false, version: null, outputDir: path.join(ROOT, 'dist'), hasExplicitOutputDir: false, platform: undefined, binary: null };
     for (let i = 0; i < argv.length; i += 1) {
         const a = argv[i];
         if (a === '--check') out.check = true;
         else if (a === '--version') out.version = parseVersion(argv[++i]).text;
-        else if (a === '--output-dir') out.outputDir = path.resolve(argv[++i]);
+        else if (a === '--output-dir') { out.outputDir = path.resolve(argv[++i]); out.hasExplicitOutputDir = true; }
         else if (a === '--platform') out.platform = argv[++i];
         else if (a === '--binary') out.binary = argv[++i];
         else throw new Error(`unknown_argument:${a}`);
@@ -445,13 +463,27 @@ function build({
 }
 
 if (require.main === module) {
+    let tempCheckDir = null;
     try {
-        const r = build(parseArgs(process.argv.slice(2)));
-        console.log(`Built ${r.report.assetName} (${r.report.archiveBytes} bytes, sha256 ${r.report.archiveSha256})`);
-        console.log(`Report: ${r.reportPath}`);
+        const parsed = parseArgs(process.argv.slice(2));
+        if (parsed.check && !parsed.hasExplicitOutputDir) {
+            tempCheckDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risustand-check-'));
+            parsed.outputDir = tempCheckDir;
+        }
+        const r = build(parsed);
+        if (tempCheckDir) {
+            console.log(`Check OK: ${r.report.assetName} (${r.report.archiveBytes} bytes, sha256 ${r.report.archiveSha256})`);
+        } else {
+            console.log(`Built ${r.report.assetName} (${r.report.archiveBytes} bytes, sha256 ${r.report.archiveSha256})`);
+            console.log(`Report: ${r.reportPath}`);
+        }
     } catch (e) {
         console.error(`build_release failed: ${e.message}`);
         process.exit(1);
+    } finally {
+        if (tempCheckDir) {
+            try { fs.rmSync(tempCheckDir, { recursive: true, force: true }); } catch (_) {}
+        }
     }
 }
 

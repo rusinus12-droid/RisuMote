@@ -335,10 +335,15 @@ pub fn extract_first_image_from_zip(buf: &[u8]) -> Result<GeneratedImage, String
             let raw_bytes = match method {
                 0 => comp_slice.to_vec(),
                 8 => {
-                    let mut dec = DeflateDecoder::new(comp_slice);
+                    const MAX_ZIP_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+                    let mut dec =
+                        DeflateDecoder::new(comp_slice).take((MAX_ZIP_IMAGE_BYTES + 1) as u64);
                     let mut out = Vec::new();
                     dec.read_to_end(&mut out)
                         .map_err(|e| format!("ZIP 압축 해제 실패: {e}"))?;
+                    if out.len() > MAX_ZIP_IMAGE_BYTES {
+                        return Err("압축 해제된 이미지 크기가 64MB 제한을 초과했습니다.".into());
+                    }
                     out
                 }
                 other => {

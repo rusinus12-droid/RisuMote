@@ -40,7 +40,7 @@
 	<div style="margin-top:14px;padding:17px 20px;border-radius:18px;background:rgba(242,183,102,.06);border:1px solid rgba(242,183,102,.2);">
 		<div style="color:#f5c47e;font-weight:900;font-size:14.2px;">🍂 그래서 무엇이 달라지나요?</div>
 
-		<p style="margin:6px 0 0;color:#e0d2bc;font-size:13.8px;">봇도, 채팅 기록도, API 키도 <strong style="color:#fff;">PC 밖으로 나가지 않아요.</strong> 클라우드에 올리지도, 서버를 새로 빌리지도 않아요. PC에 열려 있는 봇(<strong style="color:#fff;">PC 활성</strong>)은 RisuAI 그대로 동작하고, 다른 봇을 열어 두거나 홈 화면일 때(<strong style="color:#fff;">원격 라우팅</strong>)도 등불(중계 서버)의 백엔드 어댑터가 RisuAI v3 플러그인 &middot; Lua 5.4(WASM) 모듈 &middot; 로어북 &middot; 프리셋 토글을 PC RisuAI의 <code style="background:rgba(0,0,0,.35);padding:1px 5px;border-radius:5px;color:#f5c47e;">pluginStorage</code> &middot; <code style="background:rgba(0,0,0,.35);padding:1px 5px;border-radius:5px;color:#f5c47e;">DB</code>에 직접 연결해 이어 줍니다.</p>
+		<p style="margin:6px 0 0;color:#e0d2bc;font-size:13.8px;">봇도, 채팅 기록도, API 키도 <strong style="color:#fff;">PC 밖으로 나가지 않아요.</strong> 클라우드에 올리지도, 서버를 새로 빌리지도 않아요. PC에 열려 있는 봇(<strong style="color:#fff;">PC 활성</strong>)은 RisuAI 그대로 동작하고, 다른 봇을 열어 두거나 홈 화면일 때(<strong style="color:#fff;">원격 라우팅</strong>)도 등불(중계 서버)의 백엔드 어댑터가 RisuAI v3 플러그인 &middot; 네이티브 Lua 5.4 모듈 &middot; 로어북 &middot; 프리셋 토글을 PC RisuAI의 <code style="background:rgba(0,0,0,.35);padding:1px 5px;border-radius:5px;color:#f5c47e;">pluginStorage</code> &middot; <code style="background:rgba(0,0,0,.35);padding:1px 5px;border-radius:5px;color:#f5c47e;">DB</code>에 직접 연결해 이어 줍니다.</p>
 	</div>
 	<div style="height:30px;">
 		<br>
@@ -66,12 +66,12 @@
 		<div style="padding:17px;border-radius:17px;background:rgba(255,255,255,.038);border:1px solid rgba(156,199,176,.16);">
 			<div style="color:#9cc7b0;font-weight:900;font-size:15.5px;">🔌 백엔드 플러그인 &middot; Lua 모듈</div>
 
-			<p style="margin:7px 0 0;color:#dccdb6;font-size:13.4px;">원격 라우팅에서도 RisuAI v3 플러그인(PC 동기화 및 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">.js</code> 추가)과 <strong>Lua 5.4(WASM) &middot; 정규식 모듈</strong>을 백엔드에서 실행해요. PC <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">pluginStorage</code> &middot; DB에 직접 연동되며 원격 GUI, 플로팅 컨트롤, 회상(Recall) 주입 뷰어도 쓸 수 있어요.</p>
+			<p style="margin:7px 0 0;color:#dccdb6;font-size:13.4px;">원격 라우팅에서도 RisuAI v3 플러그인(PC 동기화 및 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">.js</code> 추가)과 <strong>네이티브 Lua 5.4 &middot; 정규식 모듈</strong>을 백엔드에서 실행해요. PC <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">pluginStorage</code> &middot; DB에 직접 연동되며 원격 GUI, 플로팅 컨트롤, 회상(Recall) 주입 뷰어도 쓸 수 있어요.</p>
 		</div>
 		<div style="padding:17px;border-radius:17px;background:rgba(255,255,255,.038);border:1px solid rgba(242,183,102,.16);">
 			<div style="color:#f5c47e;font-weight:900;font-size:15.5px;">📚 로어북 &middot; 작가의 노트 &middot; 토글</div>
 
-			<p style="margin:7px 0 0;color:#dccdb6;font-size:13.4px;">캐릭터 &middot; 채팅 로어북(항목별 제외 &middot; 📌 고정)과 <strong>모듈 로어북</strong>(기본 비활성 &middot; 개별 선택)을 분리해 관리하고, 작가의 노트 &middot; 글로벌 노트 &middot; 채팅 변수 &middot; 모듈 ON/OFF &middot; 페르소나를 다뤄요. <strong>Leave r1.1</strong> 프리셋이 내장돼 원클릭 토글 동기화와 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">.risup</code>/<code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">.json</code> 업로드를 지원합니다.</p>
+			<p style="margin:7px 0 0;color:#dccdb6;font-size:13.4px;">캐릭터 &middot; 채팅 로어북(항목별 제외 &middot; 📌 고정)과 <strong>모듈 로어북</strong>(기본 비활성 &middot; 개별 선택)을 분리해 관리하고, 작가의 노트 &middot; 글로벌 노트 &middot; 채팅 변수 &middot; 모듈 ON/OFF &middot; 페르소나를 다뤄요. <strong>Leave r1.2</strong> 프리셋이 내장돼 원클릭 토글 동기화와 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">.risup</code>/<code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">.json</code> 업로드를 지원합니다.</p>
 		</div>
 		<div style="padding:17px;border-radius:17px;background:rgba(255,255,255,.038);border:1px solid rgba(242,183,102,.16);">
 			<div style="color:#f5c47e;font-weight:900;font-size:15.5px;">⚡ 모델 라우터 &middot; 2-Pass &middot; 번역</div>
@@ -113,13 +113,13 @@
 			<div style="color:#f5c47e;font-size:11.5px;font-weight:900;">STEP 01 &middot; 책갈피 끼우기</div>
 			<div style="margin-top:4px;color:#fff;font-size:17px;font-weight:900;">플러그인 설치</div>
 
-			<p style="margin:6px 0 0;color:#d2c3ab;font-size:13.3px;">릴리즈에서 <strong>RisuStand-x.y.z.zip</strong>을 받아 풀고, PC RisuAI &rarr; 설정 &rarr; 플러그인 &rarr; 플러그인 추가에서 <strong>risustand.js</strong>를 불러와요. 햄버거 메뉴(☰)에 <strong>📖 RisuStand 설정</strong>, <strong>📖 RisuStand 전용 뷰</strong>, <strong>📡 RisuStand 원격 접속</strong>이 생기면 완료!</p>
+			<p style="margin:6px 0 0;color:#d2c3ab;font-size:13.3px;">릴리즈에서 OS에 맞는 압축 파일(예: <strong>RisuStand-x.y.z-windows-x86_64.zip</strong>)을 받아 풀고, PC RisuAI &rarr; 설정 &rarr; 플러그인 &rarr; 플러그인 추가에서 <strong>risustand.js</strong>를 불러와요. 햄버거 메뉴(☰)에 <strong>📖 RisuStand 설정</strong>, <strong>📖 RisuStand 전용 뷰</strong>, <strong>📡 RisuStand 원격 접속</strong>이 생기면 완료!</p>
 		</div>
 		<div style="padding:15px;border-radius:16px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);">
 			<div style="color:#9cc7b0;font-size:11.5px;font-weight:900;">STEP 02 &middot; 등불 켜기</div>
 			<div style="margin-top:4px;color:#fff;font-size:17px;font-weight:900;">중계 서버 실행</div>
 
-			<p style="margin:6px 0 0;color:#d2c3ab;font-size:13.3px;"><a href="https://nodejs.org" target="_blank" rel="noopener noreferrer" style="color:#9cc7b0;font-weight:700;text-decoration:underline;">Node.js LTS</a>(v18 이상)를 설치하고, 폴더의 <strong>01-start-risustand-remote.bat</strong>(맥 &middot; 리눅스는 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">.sh</code>)을 실행해요. 창에 뜨는 <strong>Security Token</strong>이 당신만의 열쇠예요. (종료는 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">02-stop-risustand-remote</code>, 업데이트는 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">03-update-risustand</code>, 포트 변경은 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">04-change-risustand-port</code>, 토큰 재발급은 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">05-rotate-risustand-token</code>)</p>
+			<p style="margin:6px 0 0;color:#d2c3ab;font-size:13.3px;">별도 프로그램(Node.js 등) 설치 없이, 폴더의 <strong>01-start-risustand-remote.bat</strong>(맥 &middot; 리눅스는 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">.sh</code>)을 실행해요. 창에 뜨는 <strong>Security Token</strong>이 당신만의 열쇠예요. (종료는 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">02-stop-risustand-remote</code>, 업데이트는 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">03-update-risustand</code>, 포트 변경은 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">04-change-risustand-port</code>, 토큰 재발급은 <code style="background:rgba(0,0,0,.35);padding:1px 4px;border-radius:4px;">05-rotate-risustand-token</code>)</p>
 		</div>
 		<div style="padding:15px;border-radius:16px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);">
 			<div style="color:#f5c47e;font-size:11.5px;font-weight:900;">STEP 03 &middot; 책갈피와 등불 잇기</div>

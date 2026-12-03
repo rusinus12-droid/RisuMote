@@ -33,6 +33,9 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         'link', 'meta', 'param', 'source', 'track', 'wbr',
     ]);
     const RAW_TEXT_TAGS = new Set(['style', 'script', 'textarea']);
+    const SAFE_HTML_TAG_RE = /^[a-z][a-z0-9-]*$/;
+    const SAFE_HTML_ATTR_RE = /^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/;
+    const UNSAFE_HTML_URL_RE = /^(?:javascript|vbscript):|^data:text\/html/i;
     const RAW_MOCK_EL = Symbol('rawMockEl');
     const safeWrapperCache = new WeakMap();
     const unwrapEl = (v) => (v && typeof v === 'object' && v[RAW_MOCK_EL] ? v[RAW_MOCK_EL] : v);
@@ -2048,13 +2051,19 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         }
         get outerHTML() {
             if (this._outerHTMLOverride) return this._outerHTMLOverride;
-            const tag = this.tagName.toLowerCase();
+            const rawTag = String(this.tagName || 'div').toLowerCase();
+            const tag = SAFE_HTML_TAG_RE.test(rawTag) ? rawTag : 'div';
+            if (tag === 'script' || tag === 'iframe' || tag === 'object' || tag === 'embed') return '';
             const attrPairs = [];
             if (this._id && !this.attributes.has('id')) attrPairs.push(`id="${escapeHtmlAttr(this._id)}"`);
             if (this._className && !this.attributes.has('class')) attrPairs.push(`class="${escapeHtmlAttr(this._className)}"`);
             for (const [k, v] of this.attributes.entries()) {
+                const attrName = String(k || '').trim();
+                const lower = attrName.toLowerCase();
+                if (!attrName || !SAFE_HTML_ATTR_RE.test(attrName) || lower.startsWith('on') || lower === 'srcdoc' || lower === 'formaction') continue;
+                if ((lower === 'href' || lower === 'src' || lower === 'xlink:href' || lower === 'action') && UNSAFE_HTML_URL_RE.test(String(v || '').replace(/[\u0000-\u0020]+/g, ''))) continue;
                 const escaped = escapeHtmlAttr(v);
-                attrPairs.push(v === '' ? `${k}=""` : `${k}="${escaped}"`);
+                attrPairs.push(v === '' ? `${attrName}=""` : `${attrName}="${escaped}"`);
             }
             const open = attrPairs.length ? `<${tag} ${attrPairs.join(' ')}>` : `<${tag}>`;
             if (VOID_HTML_TAGS.has(tag)) return open;
@@ -3759,19 +3768,22 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             return isRawTextParent ? String(node.textContent || '') : escapeHtmlText(node.textContent || '');
         }
         if (node.nodeType !== 1) return '';
-        const tag = String(node.tagName || 'div').toLowerCase();
-        if (tag === 'script' || tag === 'style') return '';
+        const rawTag = String(node.tagName || 'div').toLowerCase();
+        const tag = SAFE_HTML_TAG_RE.test(rawTag) ? rawTag : 'div';
+        if (tag === 'script' || tag === 'style' || tag === 'iframe' || tag === 'object' || tag === 'embed' || tag === 'applet') return '';
         const attrPairs = [`data-rs-vm-nid="${node._rsNodeId}"`];
         if (node.id && !node.attributes.has('id')) attrPairs.push(`id="${escapeHtmlAttr(node.id)}"`);
         if (node.className && !node.attributes.has('class')) attrPairs.push(`class="${escapeHtmlAttr(node.className)}"`);
         for (const [k, v] of node.attributes.entries()) {
-            const lower = String(k || '').toLowerCase();
-            if (!lower || /^on[a-z]+$/.test(lower) || lower === 'data-rs-vm-nid') continue;
+            const attrName = String(k || '').trim();
+            const lower = attrName.toLowerCase();
+            if (!attrName || !SAFE_HTML_ATTR_RE.test(attrName) || lower.startsWith('on') || lower === 'srcdoc' || lower === 'formaction' || lower === 'data-rs-vm-nid') continue;
+            if ((lower === 'href' || lower === 'src' || lower === 'xlink:href' || lower === 'action') && UNSAFE_HTML_URL_RE.test(String(v || '').replace(/[\u0000-\u0020]+/g, ''))) continue;
             if (tag === 'input' && (lower === 'value' || lower === 'checked')) continue;
             if (tag === 'option' && lower === 'selected') continue;
             if (lower === 'disabled') continue;
             const escaped = escapeHtmlAttr(v);
-            attrPairs.push(v === '' ? `${k}=""` : `${k}="${escaped}"`);
+            attrPairs.push(v === '' ? `${attrName}=""` : `${attrName}="${escaped}"`);
         }
         if (node.disabled) {
             attrPairs.push('disabled=""');

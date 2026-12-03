@@ -1740,7 +1740,51 @@ async fn run_direct_ooc_turn(
     res
 }
 
-async fn start_direct_run(state: &AppState, kind: &str) -> (String, watch::Receiver<bool>) {
+struct DirectRunCleanupGuard {
+    state: Arc<AppState>,
+    run_id: String,
+    kind: String,
+    reroll_indices: Option<(isize, isize)>,
+    disarmed: bool,
+}
+
+impl DirectRunCleanupGuard {
+    fn disarm(mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for DirectRunCleanupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let run_id = self.run_id.clone();
+        let kind = self.kind.clone();
+        let reroll_indices = self.reroll_indices;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                finish_direct_run(
+                    &state,
+                    &run_id,
+                    &kind,
+                    Err(DirectTurnError::Msg(
+                        "요청이 중단되었거나 예기치 않게 종료되었습니다.".into(),
+                    )),
+                    reroll_indices,
+                )
+                .await;
+            });
+        }
+    }
+}
+
+async fn try_start_direct_run(
+    state: &Arc<AppState>,
+    kind: &str,
+    reroll_indices: Option<(isize, isize)>,
+) -> Option<(String, watch::Receiver<bool>, DirectRunCleanupGuard)> {
     let run_id = new_uuid_v4();
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let handle = DirectRunHandle {
@@ -1752,13 +1796,21 @@ async fn start_direct_run(state: &AppState, kind: &str) -> (String, watch::Recei
     };
     {
         let mut dr = state.direct_run.write().await;
-        *dr = Some(handle);
-    }
-    {
         let mut rt = state.runtime.write().await;
+        if rt.direct_generating || dr.is_some() {
+            return None;
+        }
+        *dr = Some(handle);
         rt.direct_generating = true;
     }
-    (run_id, cancel_rx)
+    let guard = DirectRunCleanupGuard {
+        state: Arc::clone(state),
+        run_id: run_id.clone(),
+        kind: kind.to_string(),
+        reroll_indices,
+        disarmed: false,
+    };
+    Some((run_id, cancel_rx, guard))
 }
 
 async fn finish_direct_run(
@@ -2576,8 +2628,14 @@ pub async fn post_ooc_ask(
         "1".to_string()
     };
 
-    let (run_id, cancel_rx) = start_direct_run(&state, "ooc").await;
-    match run_direct_ooc_turn(
+    let Some((run_id, cancel_rx, guard)) = try_start_direct_run(&state, "ooc", None).await else {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "이미 응답을 생성 중입니다." }),
+            &headers,
+        );
+    };
+    let turn_res = run_direct_ooc_turn(
         Arc::clone(&state),
         DirectOocTurnArgs {
             run_id,
@@ -2590,8 +2648,9 @@ pub async fn post_ooc_ask(
             snap_val: snap,
         },
     )
-    .await
-    {
+    .await;
+    guard.disarm();
+    match turn_res {
         Ok(payload) => json_response(StatusCode::OK, payload, &headers),
         Err(DirectTurnError::Cancelled) => json_response(
             StatusCode::OK,
@@ -3236,7 +3295,14 @@ pub async fn post_chat_send(
         } else {
             "1".to_string()
         };
-        let (run_id, cancel_rx) = start_direct_run(&state, "ooc").await;
+        let Some((run_id, cancel_rx, guard)) = try_start_direct_run(&state, "ooc", None).await
+        else {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({ "error": "이미 응답을 생성 중입니다." }),
+                &headers,
+            );
+        };
         let state_bg = Arc::clone(&state);
         let q_clone = text.clone();
         tokio::spawn(async move {
@@ -3254,6 +3320,7 @@ pub async fn post_chat_send(
                 },
             )
             .await;
+            guard.disarm();
         });
         return json_response(
             StatusCode::OK,
@@ -3267,7 +3334,13 @@ pub async fn post_chat_send(
         );
     }
 
-    let (run_id, cancel_rx) = start_direct_run(&state, "chat").await;
+    let Some((run_id, cancel_rx, guard)) = try_start_direct_run(&state, "chat", None).await else {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "이미 응답을 생성 중입니다." }),
+            &headers,
+        );
+    };
     let state_bg = Arc::clone(&state);
     let text_bg = text.clone();
     tokio::spawn(async move {
@@ -3275,6 +3348,7 @@ pub async fn post_chat_send(
             state_bg, run_id, cancel_rx, char_index, chat_index, text_bg, snap_val,
         )
         .await;
+        guard.disarm();
     });
 
     json_response(
@@ -3504,13 +3578,22 @@ pub async fn post_chat_reroll(
         state.runtime.write().await.last_direct_error = None;
     }
 
-    let (run_id, cancel_rx) = start_direct_run(&state, "reroll").await;
+    let Some((run_id, cancel_rx, guard)) =
+        try_start_direct_run(&state, "reroll", Some((char_index, chat_index))).await
+    else {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "이미 응답을 생성 중입니다." }),
+            &headers,
+        );
+    };
     let state_bg = Arc::clone(&state);
     tokio::spawn(async move {
         run_direct_remote_reroll(
             state_bg, run_id, cancel_rx, char_index, chat_index, msg_index, snap_val,
         )
         .await;
+        guard.disarm();
     });
     json_response(
         StatusCode::OK,

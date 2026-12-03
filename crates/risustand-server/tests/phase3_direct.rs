@@ -176,6 +176,41 @@ async fn presets_leave_custom_upload_switch_and_delete() {
 
     h1.abort();
 
+    // Verify legacy preset-leave-r1.1 toggle entry migrates cleanly to preset-leave-r1.2 without duplicates
+    let legacy_cfg = RelayConfig {
+        preset_toggles: vec![json!({
+            "id": "preset-leave-r1.1",
+            "name": "Old Leave r1.1",
+            "enabled": true,
+            "syntax": "old_syntax",
+            "parentPresetId": "bundled:leave"
+        })],
+        ..RelayConfig::default()
+    };
+    let (base_mig, _sm, hm) = spawn_relay(&repo_root, token, true, legacy_cfg).await;
+    let mig_cfg: Value = client
+        .get(format!("{base_mig}/api/router/config"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let leave_entries: Vec<&Value> = mig_cfg["presetToggles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|pt| pt["parentPresetId"] == "bundled:leave")
+        .collect();
+    assert_eq!(leave_entries.len(), 1);
+    assert_eq!(leave_entries[0]["id"], "preset-leave-r1.2");
+    assert_eq!(
+        leave_entries[0]["name"],
+        "🍃 Leave — Wandering Librarian Engine r1.2"
+    );
+    hm.abort();
+
     // Test custom preset upload (.risup + JSON), switch, and delete in isolated temp dir
     let dir = temp_test_dir("risustand_p3_presets");
     let _guard = DirCleanup(dir.clone());
@@ -1310,7 +1345,11 @@ async fn chat_journal_detects_and_restores_missing_branch_without_overwriting_ch
         .await
         .unwrap();
     let rbs = st["rollbacks"].as_array().unwrap();
-    assert_eq!(rbs.len(), 1, "expected 1 missing branch rollback, got: {st}");
+    assert_eq!(
+        rbs.len(),
+        1,
+        "expected 1 missing branch rollback, got: {st}"
+    );
     assert_eq!(rbs[0]["key"], json!(seeded.key));
     assert_eq!(rbs[0]["missingChat"], json!(true));
     assert_eq!(rbs[0]["chatIndex"], json!(-1));
@@ -1328,7 +1367,11 @@ async fn chat_journal_detects_and_restores_missing_branch_without_overwriting_ch
         .unwrap();
     assert_eq!(res["ok"], json!(true), "restore failed: {res}");
     assert_eq!(res["chatIndex"], json!(1));
-    assert_eq!(*rpc_set_chat_calls.lock().unwrap(), 0, "must not overwrite chats[0]");
+    assert_eq!(
+        *rpc_set_chat_calls.lock().unwrap(),
+        0,
+        "must not overwrite chats[0]"
+    );
 
     let final_char = pc_char.lock().unwrap().clone();
     let chats = final_char["chats"].as_array().unwrap();
@@ -1339,6 +1382,468 @@ async fn chat_journal_detects_and_restores_missing_branch_without_overwriting_ch
     assert_eq!(chats[1]["message"].as_array().unwrap().len(), 4);
 
     rpc_worker.abort();
+    handle.abort();
+    mock_h.abort();
+}
+
+#[tokio::test]
+async fn chat_journal_araya_post_rollback_filter_and_truncate_dismiss() {
+    let dir = temp_test_dir("rs_p3_araya_rollback");
+    let _cleanup = DirCleanup(dir.clone());
+
+    // 1) Continued timeline after rollback: live_t0 (ts=1000), live_t1_new (ts=5000)
+    //    vs dormant_t2 (ts=3000) -> dormant_t2 is older than live_max_created_at (5000) -> 0 false positives.
+    let storage_path = dir.join(".risustand-plugin-storage.json");
+    let continued_fixture = json!({
+        "version": 1,
+        "fallbackPluginStore": {
+            "araya:v1:chats": serde_json::to_string(&json!({
+                "ck_hb": { "label": "한봄이 #3", "updatedAt": 5500 }
+            })).unwrap(),
+            "araya:v1:c:ck_hb:manifest": serde_json::to_string(&json!({
+                "chatKey": "ck_hb",
+                "updatedAt": 5500,
+                "activeChain": ["live_t0", "live_t1_new"],
+                "inheritedIds": [],
+                "chunkIds": [0]
+            })).unwrap(),
+            "araya:v1:c:ck_hb:chunk:0": serde_json::to_string(&json!({
+                "chunkId": 0,
+                "records": [
+                    { "id": "live_t0", "turnIdx": 0, "createdAt": 1000, "rawU": "u0", "rawA": "a0", "msgChatIds": ["u0", "a0"] },
+                    { "id": "dormant_t2", "turnIdx": 2, "createdAt": 3000, "rawU": "old_u2", "rawA": "old_a2", "msgChatIds": ["ou2", "oa2"] },
+                    { "id": "live_t1_new", "turnIdx": 1, "createdAt": 5000, "rawU": "new_u1", "rawA": "new_a1", "msgChatIds": ["nu1", "na1"] }
+                ]
+            })).unwrap()
+        }
+    });
+    std::fs::write(
+        &storage_path,
+        serde_json::to_vec(&continued_fixture).unwrap(),
+    )
+    .unwrap();
+    let res = risustand_server::stores::extract_araya_recoverable_chats(&storage_path);
+    assert!(
+        res.is_empty(),
+        "dormant turn older than live_max_created_at must be filtered out: {res:?}"
+    );
+
+    // 2) Dormant turn newer than live_max_created_at (freshly truncated, before continuing)
+    //    must be dismissed immediately by POST /api/command truncate_chat.
+    let fresh_truncate_fixture = json!({
+        "version": 1,
+        "fallbackPluginStore": {
+            "araya:v1:chats": serde_json::to_string(&json!({
+                "ck_hb": { "label": "한봄이 #3", "updatedAt": 6000 }
+            })).unwrap(),
+            "araya:v1:c:ck_hb:manifest": serde_json::to_string(&json!({
+                "chatKey": "ck_hb",
+                "updatedAt": 6000,
+                "activeChain": ["live_t0"],
+                "inheritedIds": [],
+                "chunkIds": [0]
+            })).unwrap(),
+            "araya:v1:c:ck_hb:chunk:0": serde_json::to_string(&json!({
+                "chunkId": 0,
+                "records": [
+                    { "id": "live_t0", "turnIdx": 0, "createdAt": 1000, "rawU": "u0", "rawA": "a0", "msgChatIds": ["u0", "a0"] },
+                    { "id": "dormant_t1", "turnIdx": 1, "createdAt": 4000, "rawU": "ou1", "rawA": "oa1", "msgChatIds": ["ou1", "oa1"] }
+                ]
+            })).unwrap()
+        }
+    });
+    std::fs::write(
+        &storage_path,
+        serde_json::to_vec(&fresh_truncate_fixture).unwrap(),
+    )
+    .unwrap();
+
+    let (mock_base, _ms, mock_h) = spawn_mock_openai().await;
+    let token = "tok-araya-trunc";
+    let (base, _state, handle) =
+        spawn_relay(&dir, token, false, make_cfg_for_mock(&mock_base)).await;
+    let client = Client::new();
+
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "catalog": {
+                "pcActiveCharIndex": -1,
+                "characters": [{
+                    "index": 0,
+                    "chaId": "cha-hb",
+                    "name": "한봄이",
+                    "chats": [{ "index": 0, "id": "chat-hb", "name": "Chat 1", "msgCount": 2, "turnCount": 1 }]
+                }]
+            },
+            "snapshot": {
+                "charName": "한봄이",
+                "charIndex": 0,
+                "chatIndex": 0,
+                "chatUuid": "chat-hb",
+                "charContext": { "charId": "cha-hb", "name": "한봄이" },
+                "messages": [
+                    { "index": 0, "role": "user", "raw": "u0", "chatId": "u0" },
+                    { "index": 1, "role": "char", "raw": "a0", "chatId": "a0" },
+                    { "index": 2, "role": "user", "raw": "u1", "chatId": "u1" },
+                    { "index": 3, "role": "char", "raw": "a1", "chatId": "a1" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let st_before: Value = client
+        .get(format!("{base}/api/chat-journal/status"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_before["arayaRecoverable"].as_array().unwrap().len(), 1);
+
+    let trunc_resp = client
+        .post(format!("{base}/api/command"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "type": "truncate_chat",
+            "payload": { "charIndex": 0, "chatIndex": 0, "msgIndex": 1, "msgChatId": "a0" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(trunc_resp.status().is_success());
+
+    let st_after: Value = client
+        .get(format!("{base}/api/chat-journal/status"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        st_after["arayaRecoverable"].as_array().unwrap().is_empty(),
+        "truncate_chat must dismiss ARAYA recoverable turns for the character: {st_after}"
+    );
+
+    handle.abort();
+    mock_h.abort();
+}
+
+#[tokio::test]
+async fn chat_journal_boot_rpc_race_and_sequential_multi_branch_autoreplay() {
+    let dir = temp_test_dir("rs_p3_seq_replay");
+    let _cleanup = DirCleanup(dir.clone());
+    let (mock_base, _ms, mock_h) = spawn_mock_openai().await;
+    let token = "tok-seq-1234";
+    let (base, state, handle) =
+        spawn_relay(&dir, token, false, make_cfg_for_mock(&mock_base)).await;
+    let client = Client::new();
+
+    // Seed two unpersisted missing branches on the same character (cha-seq)
+    let seed_cat = json!({
+        "characters": [{
+            "index": 0,
+            "chaId": "cha-seq",
+            "name": "MultiBot",
+            "chats": [
+                { "index": 0, "id": "b1", "name": "Branch 1", "msgCount": 2, "turnCount": 1 },
+                { "index": 1, "id": "b2", "name": "Branch 2", "msgCount": 2, "turnCount": 1 }
+            ]
+        }]
+    });
+    let b1 = json!({
+        "id": "b1",
+        "name": "Branch 1",
+        "message": [
+            { "role": "user", "data": "B1 U", "chatId": "b1u" },
+            { "role": "char", "data": "B1 A", "chatId": "b1a" }
+        ]
+    });
+    let b2 = json!({
+        "id": "b2",
+        "name": "Branch 2",
+        "message": [
+            { "role": "user", "data": "B2 U", "chatId": "b2u" },
+            { "role": "char", "data": "B2 A", "chatId": "b2a" }
+        ]
+    });
+    {
+        let mut j = state.chat_journal.write().await;
+        j.record_commit(
+            0,
+            0,
+            &seed_cat,
+            None,
+            None,
+            &b1,
+            "branch_chat",
+            Some(&json!({ "persistedToDisk": false })),
+        );
+        j.record_commit(
+            0,
+            1,
+            &seed_cat,
+            None,
+            None,
+            &b2,
+            "branch_chat",
+            Some(&json!({ "persistedToDisk": false })),
+        );
+    }
+
+    // 1) Poll FIRST before rpc-wait has connected (simulating PC boot race).
+    //    PC only has root chat at chats[0].
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "pcCharIndex": -1,
+            "pcCharId": "",
+            "catalog": {
+                "pcActiveCharIndex": -1,
+                "characters": [{
+                    "index": 0,
+                    "chaId": "cha-seq",
+                    "name": "MultiBot",
+                    "isPcActive": false,
+                    "chats": [{ "index": 0, "id": "root", "name": "Chat 1", "msgCount": 2, "turnCount": 1 }]
+                }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 2) Now start RPC worker (first POST /api/pc/rpc-wait).
+    //    post_pc_rpc_wait must trigger flush_pending_auto_replays and restore b1 & b2 sequentially.
+    let pc_char = Arc::new(Mutex::new(json!({
+        "chaId": "cha-seq",
+        "name": "MultiBot",
+        "chatPage": 0,
+        "chats": [{
+            "id": "root",
+            "name": "Chat 1",
+            "message": [
+                { "role": "user", "data": "R U", "chatId": "ru" },
+                { "role": "char", "data": "R A", "chatId": "ra" }
+            ]
+        }]
+    })));
+    let rpc_char = pc_char.clone();
+    let rpc_base = base.clone();
+    let rpc_worker = tokio::spawn(async move {
+        let cli = Client::new();
+        loop {
+            let Ok(resp) = cli
+                .post(format!("{rpc_base}/api/pc/rpc-wait"))
+                .header("x-risustand-token", token)
+                .json(&json!({ "timeoutMs": 5000 }))
+                .send()
+                .await
+            else {
+                break;
+            };
+            let Ok(v) = resp.json::<Value>().await else {
+                break;
+            };
+            for call in v["calls"].as_array().cloned().unwrap_or_default() {
+                let id = call["id"].as_str().unwrap_or("").to_string();
+                let op = call["op"].as_str().unwrap_or("");
+                let result = match op {
+                    "db.getCharacter" => rpc_char.lock().unwrap().clone(),
+                    "db.setCharacter" => {
+                        *rpc_char.lock().unwrap() = call["args"][1].clone();
+                        json!({ "ok": true, "persistedToDisk": true })
+                    }
+                    "db.getChat" => {
+                        let chi = call["args"][1].as_u64().unwrap_or(0) as usize;
+                        rpc_char.lock().unwrap()["chats"][chi].clone()
+                    }
+                    _ => Value::Null,
+                };
+                let _ = cli
+                    .post(format!("{rpc_base}/api/pc/rpc-result"))
+                    .header("x-risustand-token", token)
+                    .json(&json!({ "results": [{ "id": id, "ok": true, "value": result }] }))
+                    .send()
+                    .await;
+            }
+        }
+    });
+
+    let mut both_restored = false;
+    for _ in 0..80 {
+        let len = pc_char.lock().unwrap()["chats"].as_array().unwrap().len();
+        if len == 3 {
+            both_restored = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        both_restored,
+        "expected both missing branches to be sequentially restored without clobbering"
+    );
+    let final_chats = pc_char.lock().unwrap()["chats"].as_array().unwrap().clone();
+    let ids: Vec<&str> = final_chats
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert!(ids.contains(&"root"));
+    assert!(ids.contains(&"b1"));
+    assert!(ids.contains(&"b2"));
+
+    rpc_worker.abort();
+    handle.abort();
+    mock_h.abort();
+}
+
+#[tokio::test]
+async fn chat_journal_synthetic_id_matching_journal_commits_and_eviction() {
+    let dir = temp_test_dir("rs_p3_synth_evict");
+    let _cleanup = DirCleanup(dir.clone());
+    let (mock_base, _ms, mock_h) = spawn_mock_openai().await;
+    let token = "tok-synth-1234";
+    let (base, state, handle) =
+        spawn_relay(&dir, token, false, make_cfg_for_mock(&mock_base)).await;
+    let client = Client::new();
+
+    assert!(!risustand_server::stores::is_explicit_chat_uuid(
+        "rs-chat-cha1-0"
+    ));
+    assert!(!risustand_server::stores::is_explicit_chat_uuid("0"));
+    assert!(risustand_server::stores::is_explicit_chat_uuid(
+        "004cb17c-34a5-4ecf-a237-efec25fe97cb"
+    ));
+
+    // Seed journal entry with synthetic rs-chat-* id and verify reconciliation matches catalog id="0" without missingChat
+    let legacy_cat = json!({
+        "characters": [{
+            "index": 0,
+            "chaId": "cha-legacy",
+            "name": "LegacyBot",
+            "chats": [{ "index": 0, "id": "0", "name": "Chat 1", "msgCount": 2, "turnCount": 1 }]
+        }]
+    });
+    {
+        let mut j = state.chat_journal.write().await;
+        j.record_commit(
+            0,
+            0,
+            &legacy_cat,
+            None,
+            None,
+            &json!({
+                "id": "rs-chat-cha_legacy-0",
+                "name": "Chat 1",
+                "message": [
+                    { "role": "user", "data": "hi", "chatId": "m0" },
+                    { "role": "char", "data": "hello", "chatId": "m1" }
+                ]
+            }),
+            "direct_chat",
+            Some(&json!({ "persistedToDisk": false })),
+        );
+        j.reconcile_with_pc(&legacy_cat, None, Some(-1), Some(""), None, None);
+        assert!(
+            j.rollbacks_by_key.is_empty(),
+            "synthetic rs-chat-* must match legacy index chat without missingChat: {:?}",
+            j.rollbacks_by_key
+        );
+    }
+
+    // Verify journalCommits in POST /api/pc/poll persists branch_chat into ChatJournalStore
+    let poll_resp = client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "pcCharIndex": -1,
+            "pcCharId": "",
+            "catalog": {
+                "pcActiveCharIndex": -1,
+                "characters": [{
+                    "index": 0,
+                    "chaId": "cha-legacy",
+                    "name": "LegacyBot",
+                    "chats": [
+                        { "index": 0, "id": "branch-uuid-1", "name": "Chat 1 · 분기 #2", "msgCount": 2, "turnCount": 1 },
+                        { "index": 1, "id": "0", "name": "Chat 1", "msgCount": 2, "turnCount": 1 }
+                    ]
+                }]
+            },
+            "journalCommits": [{
+                "charIndex": 0,
+                "chatIndex": 0,
+                "chaId": "cha-legacy",
+                "charName": "LegacyBot",
+                "persistedToDisk": false,
+                "source": "branch_chat",
+                "chatObj": {
+                    "id": "branch-uuid-1",
+                    "name": "Chat 1 · 분기 #2",
+                    "message": [
+                        { "role": "user", "data": "hi", "chatId": "m0" },
+                        { "role": "char", "data": "hello", "chatId": "m1" }
+                    ]
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(poll_resp.status().is_success());
+    {
+        let j = state.chat_journal.read().await;
+        let entry = j
+            .get_entry("cha-legacy::branch-uuid-1")
+            .expect("branch_chat journalCommit must be persisted");
+        assert_eq!(entry.source, "branch_chat");
+        assert!(!entry.pc_persisted);
+    }
+
+    // Verify eviction prefers keeping pc_persisted == false entries when exceeding 120 entries
+    {
+        let mut j = state.chat_journal.write().await;
+        for i in 0..130 {
+            let cid = format!("cha-evict-{i}");
+            let chid = format!("chat-evict-{i}");
+            let persisted = i >= 10; // first 10 are unpersisted
+            let cat = json!({
+                "characters": [{
+                    "index": 0,
+                    "chaId": cid,
+                    "name": "EvictBot",
+                    "chats": [{ "index": 0, "id": chid, "name": "Chat 1", "msgCount": 1, "turnCount": 0 }]
+                }]
+            });
+            j.record_commit(
+                0,
+                0,
+                &cat,
+                None,
+                None,
+                &json!({ "id": chid, "name": "Chat 1", "message": [{ "role": "user", "data": "x" }] }),
+                "test_evict",
+                Some(&json!({ "persistedToDisk": persisted })),
+            );
+        }
+        for i in 0..10 {
+            let key = format!("cha-evict-{i}::chat-evict-{i}");
+            assert!(
+                j.get_entry(&key).is_some(),
+                "unpersisted entry {key} must not be evicted before persisted entries"
+            );
+        }
+    }
+
     handle.abort();
     mock_h.abort();
 }

@@ -56,14 +56,38 @@ use crate::state::{
 use crate::stores::{is_explicit_chat_uuid, ChatJournalStore, JournalEntry};
 use crate::web_ui::render_web_app;
 
+async fn pre_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    peer: PeerIp,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    if let Err(resp) = require_auth(&state, req.headers(), peer) {
+        return resp;
+    }
+    next.run(req).await
+}
+
+async fn pre_proxy_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    peer: PeerIp,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    if let Err(resp) = crate::router_routes::require_proxy_auth(&state, req.headers(), &peer) {
+        return resp;
+    }
+    next.run(req).await
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/", get(get_index))
-        .route("/index.html", get(get_index))
-        .route("/favicon.ico", get(get_favicon))
-        .route("/api/asset/bot-thumb/{cha_id}", get(get_bot_thumb))
-        .route("/api/asset/char-asset/{c_idx}/{a_idx}", get(get_char_asset))
-        .route("/api/asset/{asset_id}", get(get_cached_asset))
+    let authed_api = Router::new()
         .route(
             "/api/pc/poll",
             post(post_pc_poll).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
@@ -95,11 +119,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/command",
             post(post_command).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
-        )
-        .route("/v1/models", get(get_v1_models))
-        .route(
-            "/v1/chat/completions",
-            post(post_v1_chat_completions).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
         .route(
             "/api/router/config",
@@ -214,14 +233,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(crate::plugin_routes::post_plugins_live_gui_poll),
         )
         .route(
-            "/api/plugins/vm-blob/{id}",
-            get(crate::plugin_routes::get_plugins_vm_blob),
-        )
-        .route(
-            "/api/plugins/vm-download/{id}",
-            get(crate::plugin_routes::get_plugins_vm_download),
-        )
-        .route(
             "/api/plugins/live-gui-files",
             post(crate::plugin_routes::post_plugins_live_gui_files)
                 .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
@@ -258,6 +269,39 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/plugins/{name}",
             axum::routing::delete(crate::plugin_routes::delete_plugin),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            pre_auth_middleware,
+        ));
+
+    let authed_proxy = Router::new()
+        .route("/v1/models", get(get_v1_models))
+        .route(
+            "/v1/chat/completions",
+            post(post_v1_chat_completions).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            pre_proxy_auth_middleware,
+        ));
+
+    Router::new()
+        .route("/", get(get_index))
+        .route("/index.html", get(get_index))
+        .route("/favicon.ico", get(get_favicon))
+        .route("/api/asset/bot-thumb/{cha_id}", get(get_bot_thumb))
+        .route("/api/asset/char-asset/{c_idx}/{a_idx}", get(get_char_asset))
+        .route("/api/asset/{asset_id}", get(get_cached_asset))
+        .route(
+            "/api/plugins/vm-blob/{id}",
+            get(crate::plugin_routes::get_plugins_vm_blob),
+        )
+        .route(
+            "/api/plugins/vm-download/{id}",
+            get(crate::plugin_routes::get_plugins_vm_download),
+        )
+        .merge(authed_api)
+        .merge(authed_proxy)
         .fallback(handle_fallback)
         .layer(middleware::from_fn(options_cors_middleware))
         .with_state(state)
@@ -699,10 +743,17 @@ async fn post_pc_poll(
         bumped_snapshot = true;
     }
 
+    let journal_commits: Vec<Value> = body
+        .get("journalCommits")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
     let reconcile_cat = if body.get("catalog").is_some_and(|v| !v.is_null())
         || bumped_snapshot
         || body.get("unpersistedChars").is_some_and(Value::is_array)
         || body.get("pcCharIndex").is_some_and(Value::is_number)
+        || !journal_commits.is_empty()
     {
         Some((
             rt.catalog.clone(),
@@ -791,18 +842,25 @@ async fn post_pc_poll(
         state.plugins.invalidate_read_cache().await;
         let st_bg = state.clone();
         let mut jh = tokio::spawn(async move { rebuild_displayed_snapshot(&st_bg, seq).await });
-        let timed_out = tokio::select! {
-            _res = &mut jh => false,
-            _ = tokio::time::sleep(Duration::from_millis(4500)) => true,
+        let timed_out_res = tokio::select! {
+            res = &mut jh => Some(res),
+            _ = tokio::time::sleep(Duration::from_millis(4500)) => None,
         };
-        if timed_out {
-            let st_notify = state.clone();
-            tokio::spawn(async move {
-                if let Ok(true) = jh.await {
-                    st_notify.runtime.write().await.snapshot_version += 1;
-                    st_notify.snapshot_notify.notify_waiters();
-                }
-            });
+        match timed_out_res {
+            Some(Ok(true)) => {
+                state.runtime.write().await.snapshot_version += 1;
+                state.snapshot_notify.notify_waiters();
+            }
+            Some(_) => {}
+            None => {
+                let st_notify = state.clone();
+                tokio::spawn(async move {
+                    if let Ok(true) = jh.await {
+                        st_notify.runtime.write().await.snapshot_version += 1;
+                        st_notify.snapshot_notify.notify_waiters();
+                    }
+                });
+            }
         }
     }
     if let Some((rec_cat, rec_snap, rec_reroll)) = reconcile_cat {
@@ -812,14 +870,60 @@ async fn post_pc_poll(
             .map(|n| n as isize);
         let pc_cid = body.get("pcCharId").and_then(Value::as_str);
         let unpersisted = body.get("unpersistedChars");
-        state.chat_journal.write().await.reconcile_with_pc(
-            &rec_cat,
-            Some(&rec_snap),
-            pc_ci,
-            pc_cid,
-            unpersisted,
-            rec_reroll.as_ref(),
-        );
+        {
+            let mut journal = state.chat_journal.write().await;
+            for jc in &journal_commits {
+                let Some(chat_obj) = jc
+                    .get("chatObj")
+                    .filter(|v| v.is_object() && v.get("message").is_some_and(Value::is_array))
+                else {
+                    continue;
+                };
+                let ci = json_val_to_i64(jc.get("charIndex")).unwrap_or(-1) as isize;
+                let chi = json_val_to_i64(jc.get("chatIndex")).unwrap_or(-1) as isize;
+                let cha_id = jc.get("chaId").and_then(Value::as_str).unwrap_or("").trim();
+                let char_name = jc
+                    .get("charName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let source = jc
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pc_journal_commit");
+                let persisted = jc
+                    .get("persistedToDisk")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let char_hint = json!({
+                    "chaId": cha_id,
+                    "name": char_name,
+                });
+                let rpc_hint = json!({
+                    "chaId": cha_id,
+                    "charName": char_name,
+                    "persistedToDisk": persisted,
+                });
+                journal.record_commit(
+                    ci,
+                    chi,
+                    &rec_cat,
+                    Some(&rec_snap),
+                    Some(&char_hint),
+                    chat_obj,
+                    source,
+                    Some(&rpc_hint),
+                );
+            }
+            journal.reconcile_with_pc(
+                &rec_cat,
+                Some(&rec_snap),
+                pc_ci,
+                pc_cid,
+                unpersisted,
+                rec_reroll.as_ref(),
+            );
+        }
         flush_pending_auto_replays(state.clone());
     }
     if bumped_snapshot {
@@ -886,7 +990,10 @@ pub async fn replay_or_restore_journal_entry(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if has_explicit_uuid && !cur_id.is_empty() && cur_id != entry.chat_id.trim() {
+            if has_explicit_uuid && cur_id != entry.chat_id.trim() {
+                return Ok(None);
+            }
+            if !has_explicit_uuid && is_explicit_chat_uuid(cur_id) {
                 return Ok(None);
             }
 
@@ -1062,14 +1169,14 @@ pub async fn replay_or_restore_journal_entry(
 
 pub fn flush_pending_auto_replays(state: Arc<AppState>) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let (pc_conn, pc_seen, is_gen, catalog) = {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let _guard = state.auto_replay_lock.lock().await;
+        let (pc_conn, pc_seen, is_gen) = {
             let rt = state.runtime.read().await;
             (
                 rt.pc_connected,
                 rt.pc_last_seen,
                 rt.generating || rt.direct_generating,
-                rt.catalog.clone(),
             )
         };
         if !state.rpc.is_connected(pc_conn, pc_seen) || is_gen {
@@ -1081,61 +1188,63 @@ pub fn flush_pending_auto_replays(state: Arc<AppState>) {
             .await
             .collect_auto_replay_candidates(is_gen);
         for (key, entry, _) in candidates {
-            let st = state.clone();
-            let cat = catalog.clone();
-            tokio::spawn(async move {
-                let active_on_pc = {
-                    let j = st.chat_journal.read().await;
-                    !j.pc_char_id.is_empty() && j.pc_char_id == entry.cha_id
-                };
-                if active_on_pc {
-                    st.chat_journal
+            let (cur_is_gen, cat) = {
+                let rt = state.runtime.read().await;
+                (rt.generating || rt.direct_generating, rt.catalog.clone())
+            };
+            let active_on_pc = {
+                let j = state.chat_journal.read().await;
+                !j.pc_char_id.is_empty() && j.pc_char_id == entry.cha_id
+            };
+            if cur_is_gen || active_on_pc {
+                state
+                    .chat_journal
+                    .write()
+                    .await
+                    .finish_auto_replay_failure(&key, None, false);
+                continue;
+            }
+            match replay_or_restore_journal_entry(&state, &entry, &cat, true, false).await {
+                Ok(outcome) => {
+                    state.plugins.invalidate_read_cache().await;
+                    let persisted_to_disk = outcome
+                        .rpc_res
+                        .get("persistedToDisk")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut journal = state.chat_journal.write().await;
+                    journal.set_entry_chat_index(&key, outcome.char_index, outcome.chat_index);
+                    journal.finish_auto_replay_success(
+                        &key,
+                        persisted_to_disk,
+                        outcome.restored_count,
+                    );
+                    drop(journal);
+                    state.runtime.write().await.snapshot_version += 1;
+                    state.snapshot_notify.notify_waiters();
+                }
+                Err(JournalReplayError::Skipped(reason)) => {
+                    state.chat_journal.write().await.finish_auto_replay_failure(
+                        &key,
+                        Some(reason),
+                        false,
+                    );
+                }
+                Err(JournalReplayError::Conflict { .. }) => {
+                    state
+                        .chat_journal
                         .write()
                         .await
                         .finish_auto_replay_failure(&key, None, false);
-                    return;
                 }
-                match replay_or_restore_journal_entry(&st, &entry, &cat, true, false).await {
-                    Ok(outcome) => {
-                        st.plugins.invalidate_read_cache().await;
-                        let persisted_to_disk = outcome
-                            .rpc_res
-                            .get("persistedToDisk")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let mut journal = st.chat_journal.write().await;
-                        journal.set_entry_chat_index(&key, outcome.char_index, outcome.chat_index);
-                        journal.finish_auto_replay_success(
-                            &key,
-                            persisted_to_disk,
-                            outcome.restored_count,
-                        );
-                        drop(journal);
-                        st.runtime.write().await.snapshot_version += 1;
-                        st.snapshot_notify.notify_waiters();
-                    }
-                    Err(JournalReplayError::Skipped(reason)) => {
-                        st.chat_journal.write().await.finish_auto_replay_failure(
-                            &key,
-                            Some(reason),
-                            false,
-                        );
-                    }
-                    Err(JournalReplayError::Conflict { .. }) => {
-                        st.chat_journal.write().await.finish_auto_replay_failure(
-                            &key,
-                            None,
-                            false,
-                        );
-                    }
-                    Err(JournalReplayError::Rpc(_)) => {
-                        st.chat_journal
-                            .write()
-                            .await
-                            .finish_auto_replay_failure(&key, None, true);
-                    }
+                Err(JournalReplayError::Rpc(_)) => {
+                    state
+                        .chat_journal
+                        .write()
+                        .await
+                        .finish_auto_replay_failure(&key, None, true);
                 }
-            });
+            }
         }
     });
 }
@@ -1170,6 +1279,10 @@ async fn post_pc_rpc_wait(
         rt.pc_last_seen = now_ms();
     }
     let first_sync = state.rpc.mark_client_active();
+    let has_pending_rollbacks = !state.chat_journal.read().await.rollbacks_by_key.is_empty();
+    if first_sync || has_pending_rollbacks {
+        flush_pending_auto_replays(state.clone());
+    }
     {
         let st = state.clone();
         tokio::spawn(async move {
@@ -1589,6 +1702,21 @@ async fn post_command(
                 &cat_copy,
                 Some(&snap_copy),
             );
+            if let (Some(ci), Some(chi)) = (p_ci.filter(|&n| n >= 0), p_chi.filter(|&n| n >= 0)) {
+                let meta = state.ooc_store.read().await.resolve_room_meta(
+                    ci as isize,
+                    chi as isize,
+                    &cat_copy,
+                    Some(&snap_copy),
+                    None,
+                    None,
+                );
+                state.chat_journal.write().await.dismiss_araya_for_char(
+                    &meta.cha_id,
+                    &meta.char_name,
+                    &cat_copy,
+                );
+            }
         }
         "delete_message" | "edit_message" => {
             let (cat_copy, snap_copy) = {
@@ -1606,6 +1734,26 @@ async fn post_command(
                 &cat_copy,
                 Some(&snap_copy),
             );
+            if cmd_type == "delete_message" {
+                if let (Some(ci), Some(chi)) = (
+                    json_val_to_i64(payload.get("charIndex")).filter(|&n| n >= 0),
+                    json_val_to_i64(payload.get("chatIndex")).filter(|&n| n >= 0),
+                ) {
+                    let meta = state.ooc_store.read().await.resolve_room_meta(
+                        ci as isize,
+                        chi as isize,
+                        &cat_copy,
+                        Some(&snap_copy),
+                        None,
+                        None,
+                    );
+                    state.chat_journal.write().await.dismiss_araya_for_char(
+                        &meta.cha_id,
+                        &meta.char_name,
+                        &cat_copy,
+                    );
+                }
+            }
         }
         "delete_chat" => {
             if let (Some(c_idx), Some(ch_idx)) = (
@@ -1792,6 +1940,10 @@ fn binary_image_response(buf: Vec<u8>, mime: &str, cache_control: &str) -> Respo
     out.insert(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
+    );
+    out.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
     );
     (StatusCode::OK, out, Body::from(buf)).into_response()
 }

@@ -81,6 +81,11 @@ pub fn clean_text_for_tts(raw_text: &str, raw_html: &str) -> String {
     let re_style = Regex::with_flags(r"<style\b[^>]*>[\s\S]*?</style>", "i").expect("re");
     let re_script = Regex::with_flags(r"<script\b[^>]*>[\s\S]*?</script>", "i").expect("re");
     let re_details = Regex::with_flags(r"<details\b[^>]*>[\s\S]*?</details>", "i").expect("re");
+    let re_non_spoken_blocks = Regex::with_flags(
+        r"<(?:thinking|thoughts?|think|statusdata|ooc)\b[^>]*>[\s\S]*?</(?:thinking|thoughts?|think|statusdata|ooc)>",
+        "i",
+    )
+    .expect("re");
     let re_inlay = Regex::with_flags(
         r"\{\{(?:inlay|img|asset|raw|image|audio|video)::[^{}]*\}\}",
         "i",
@@ -94,6 +99,7 @@ pub fn clean_text_for_tts(raw_text: &str, raw_html: &str) -> String {
     src = regex_replace_all(&re_style, &src, |_, _| " ".into());
     src = regex_replace_all(&re_script, &src, |_, _| " ".into());
     src = regex_replace_all(&re_details, &src, |_, _| " ".into());
+    src = regex_replace_all(&re_non_spoken_blocks, &src, |_, _| " ".into());
     src = regex_replace_all(&re_inlay, &src, |_, _| " ".into());
     src = regex_replace_all(&re_md_img, &src, |_, _| " ".into());
     src = regex_replace_all(&re_md_link, &src, |m, s| {
@@ -2282,5 +2288,11 @@ mod tests {
             format_fish_tagged_text("[calm] Already tagged", &["happy".into()], "brackets"),
             "[calm] Already tagged"
         );
+    }
+
+    #[test]
+    fn clean_text_for_tts_strips_thinking_status_and_ooc_blocks() {
+        let raw = "<thinking>내부 생각입니다</thinking>\n<statusdata>HP: 100</statusdata>\n<ooc>OOC 메모</ooc>\n안녕!";
+        assert_eq!(clean_text_for_tts(raw, ""), "안녕!");
     }
 }

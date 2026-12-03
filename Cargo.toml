@@ -43,3 +43,7 @@ url = "2.5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rquickjs = { version = "0.15", features = ["array-buffer"] }
 sha1 = "0.10"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

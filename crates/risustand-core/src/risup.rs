@@ -130,18 +130,27 @@ fn json_to_mp(val: &JsonValue) -> MpValue {
 }
 
 pub fn decode_risup_preset(buf: &[u8]) -> Result<JsonValue, RisupError> {
+    const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
     if buf.is_empty() {
         return Err(RisupError::Empty);
     }
     let decoded: Vec<u8> = buf.iter().map(|&b| RISUP_DECODE_MAP[b as usize]).collect();
 
     let mut unzipped = Vec::new();
-    let gz_res = GzDecoder::new(&decoded[..]).read_to_end(&mut unzipped);
-    if gz_res.is_err() || unzipped.is_empty() {
+    let gz_res = GzDecoder::new(&decoded[..])
+        .take((MAX_DECOMPRESSED_BYTES + 1) as u64)
+        .read_to_end(&mut unzipped);
+    if gz_res.is_err() || unzipped.is_empty() || unzipped.len() > MAX_DECOMPRESSED_BYTES {
         unzipped.clear();
         DeflateDecoder::new(&decoded[..])
+            .take((MAX_DECOMPRESSED_BYTES + 1) as u64)
             .read_to_end(&mut unzipped)
             .map_err(|e| RisupError::Decompress(e.to_string()))?;
+    }
+    if unzipped.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(RisupError::Decompress(
+            "decompressed preset exceeds 64 MiB limit".to_string(),
+        ));
     }
 
     let mut cursor = Cursor::new(&unzipped[..]);

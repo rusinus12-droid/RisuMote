@@ -52,6 +52,34 @@ pub fn strip_data_uri_base64(val: &str) -> String {
     out
 }
 
+pub fn redact_url_secrets(raw: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::with_flags(
+            r"([?&](?:api_?)?(?:key|token|access_token|refresh_token)=)([^&\s\x22\x27]+)",
+            "i",
+        )
+        .expect("valid url secret regex")
+    });
+    let mut out = String::with_capacity(raw.len());
+    let mut last = 0usize;
+    for m in re.find_iter(raw) {
+        out.push_str(&raw[last..m.start()]);
+        if let Some(prefix_range) = m.group(1) {
+            if let Some(prefix) = raw.get(prefix_range) {
+                out.push_str(prefix);
+                out.push_str("[REDACTED]");
+                last = m.end();
+                continue;
+            }
+        }
+        out.push_str("[REDACTED]");
+        last = m.end();
+    }
+    out.push_str(&raw[last..]);
+    out
+}
+
 pub fn sanitize_log_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in headers {
@@ -61,6 +89,7 @@ pub fn sanitize_log_headers(headers: &BTreeMap<String, String>) -> BTreeMap<Stri
             "authorization"
                 | "proxy-authorization"
                 | "x-api-key"
+                | "api-key"
                 | "x-goog-api-key"
                 | "x-risustand-token"
                 | "cookie"
@@ -308,7 +337,7 @@ impl RequestLogStore {
                 input.provider_type
             },
             model: input.model,
-            endpoint: input.endpoint,
+            endpoint: redact_url_secrets(&input.endpoint),
             stream: input.stream,
             status: input.status,
             ok: input.ok,
@@ -322,7 +351,7 @@ impl RequestLogStore {
             request_json: input.request_json,
             response_text: input.response_text,
             response_json: input.response_json,
-            error: input.error,
+            error: redact_url_secrets(&input.error),
             cache_guard: None,
         };
 

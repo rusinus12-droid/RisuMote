@@ -2254,7 +2254,7 @@
       </h3>
       <div class="leave-preset-bar" id="leavePresetBar">
         <div class="leave-preset-info">
-          <b>🍃 Leave · 방랑 사서의 서가 r1.1</b>
+          <b>🍃 Leave · 방랑 사서의 서가 r1.2</b>
           <span>내장 AI 프리셋 토글 · RisuAI 임포트 RISUP · 가이드</span>
         </div>
         <div class="leave-preset-btns">
@@ -2268,7 +2268,7 @@
           원격 프롬으로 등록된 프리셋의 자체 토글은 선택 시 <b>자동 등록·연동</b>됩니다. 수동으로 추가할 때는 아래에 커스텀 토글 텍스트를 붙여넣고 필요 시 부모 원격 프롬을 지정하세요.
         </div>
         <select class="f-inp" id="ptParentPreset" style="margin-bottom:6px;"></select>
-        <input class="f-inp" id="ptName" placeholder="프리셋 이름 (예: Leave · 방랑 사서의 서가 r1.1)" style="margin-bottom:6px;" />
+        <input class="f-inp" id="ptName" placeholder="프리셋 이름 (예: Leave · 방랑 사서의 서가 r1.2)" style="margin-bottom:6px;" />
         <textarea class="f-inp" id="ptSyntax" rows="5" placeholder="RisuAI 프리셋의 커스텀 토글 텍스트를 그대로 붙여넣기..."></textarea>
         <div class="btn-row">
           <button class="btn" onclick="savePresetToggle()">저장</button>
@@ -2399,6 +2399,10 @@
       </div>
       <div id="chatPersistBody" style="display:flex; flex-direction:column; gap:8px;">
         <div style="color:var(--sub); font-size:12.5px;">PC 디스크 미반영 내역이나 롤백 감지가 없습니다.</div>
+      </div>
+      <div style="margin-top:10px; border-top:1px solid var(--line); padding-top:10px;">
+        <button type="button" class="btn sec sm" id="toggleJournalEntriesBtn">📋 백업 저널 목록</button>
+        <div id="journalEntriesBox" style="display:none; margin-top:8px; flex-direction:column; gap:6px;"></div>
       </div>
     </div>
     <div class="card" id="updateCard">
@@ -3568,7 +3572,9 @@
       .replace(/javascript\s*:/gi, 'blocked:')
       .replace(/vbscript\s*:/gi, 'blocked:')
       .replace(/-moz-binding\s*:/gi, 'blocked:')
-      .replace(/@import\s+(?!(?:url\(\s*)?["']?https:\/\/)[^;]*;?/gi, '/* @import */ ');
+      .replace(/@import\s+(?!(?:url\(\s*)?["']?https:\/\/)[^;]*;?/gi, '/* @import */ ')
+      .replace(/<\s*\/\s*style[^>]*>?/gi, '/* blocked */')
+      .replace(/<\/style/gi, '/* blocked */');
   }
 
   function splitCssSelectors(selText) {
@@ -4750,7 +4756,10 @@
     isStatePolling = true;
     try {
       const st = await api('/api/state?cv=' + knownCatalogVer + '&sv=' + knownSnapshotVer);
-      if (typeof st.catalogVersion === 'number') knownCatalogVer = st.catalogVersion;
+      if (typeof st.snapshotVersion === 'number' && st.snapshotVersion < knownSnapshotVer) {
+        return;
+      }
+      if (typeof st.catalogVersion === 'number' && st.catalogVersion >= knownCatalogVer) knownCatalogVer = st.catalogVersion;
       if (typeof st.snapshotVersion === 'number') knownSnapshotVer = st.snapshotVersion;
       if (!('catalog' in st) && lastState && lastState.catalog) st.catalog = lastState.catalog;
       if (!('snapshot' in st) && lastState && lastState.snapshot) st.snapshot = lastState.snapshot;
@@ -4983,18 +4992,73 @@
 
   let lastChatPersistenceSig = '';
   let unpersistedBannerSnoozeSig = '';
+  let journalEntriesExpanded = false;
 
-  async function restoreChatFromJournal(key) {
+  async function loadJournalEntriesList() {
+    const box = document.getElementById('journalEntriesBox');
+    if (!box) return;
+    box.innerHTML = '<div style="color:var(--sub); font-size:12px;">백업 저널 목록을 불러오는 중...</div>';
+    try {
+      const data = await api('/api/chat-journal/status');
+      const list = Array.isArray(data && data.journalEntries) ? data.journalEntries : [];
+      if (!list.length) {
+        box.innerHTML = '<div style="color:var(--sub); font-size:12px;">저장된 백업 저널이 없습니다.</div>';
+        return;
+      }
+      box.innerHTML = list.map((e) => {
+        const statusTxt = e.pcPersisted ? 'PC 반영됨' : '보호 중';
+        const dt = e.updatedAt ? new Date(Number(e.updatedAt)).toLocaleString() : '';
+        return (
+          '<div class="rs-sync-item">' +
+            '<div style="min-width:0; flex:1 1 200px;">' +
+              '<b>' + esc(e.charName || e.chaId) + '</b> · ' + esc(e.chatName || e.chatId) +
+              '<br><span style="color:var(--sub); font-size:11.5px;">메시지 ' + Number(e.messageCount || 0) + '개 (' + Number(e.turnCount || 0) + '턴) · ' + esc(statusTxt) + ' · ' + esc(e.source || '') + (dt ? ' · ' + esc(dt) : '') + '</span>' +
+            '</div>' +
+            '<div style="display:flex; gap:6px;">' +
+              '<button type="button" class="btn sec sm" data-cp-restore="' + esc(e.key) + '">복원</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }).join('');
+      wireChatPersistenceButtons(box);
+    } catch (e) {
+      box.innerHTML = '<div style="color:var(--danger); font-size:12px;">목록 불러오기 실패: ' + esc(e && e.message ? e.message : '오류') + '</div>';
+    }
+  }
+
+  (function wireJournalEntriesToggle() {
+    const btn = document.getElementById('toggleJournalEntriesBtn');
+    const box = document.getElementById('journalEntriesBox');
+    if (!btn || !box) return;
+    btn.onclick = () => {
+      journalEntriesExpanded = !journalEntriesExpanded;
+      box.style.display = journalEntriesExpanded ? 'flex' : 'none';
+      btn.textContent = journalEntriesExpanded ? '📋 백업 저널 닫기' : '📋 백업 저널 목록';
+      if (journalEntriesExpanded) {
+        void loadJournalEntriesList();
+      }
+    };
+  })();
+
+  async function restoreChatFromJournal(key, force = false) {
     try {
       const res = await api('/api/chat-journal/restore', {
         method: 'POST',
-        body: JSON.stringify({ key: String(key || '') }),
+        body: JSON.stringify({ key: String(key || ''), force: Boolean(force) }),
       });
       toast('백업 저널 복구 완료 (' + res.messageCount + '개 메시지)' + (res.needsPcOpen ? ' — PC에서 해당 봇을 1회 열어 저장해 주세요' : ''));
       lastChatPersistenceSig = '';
       await pollState();
+      if (journalEntriesExpanded) await loadJournalEntriesList();
     } catch (e) {
-      toast('복구 실패: ' + (e && e.message ? e.message : '오류'));
+      const msg = (e && e.message) ? String(e.message) : '오류';
+      if (!force && (msg.includes('이상입니다') || msg.includes('CONFLICT'))) {
+        if (confirm(msg + '\n\n그래도 백업 저널 내용으로 강제 덮어쓰시겠습니까?')) {
+          return restoreChatFromJournal(key, true);
+        }
+        return;
+      }
+      toast('복구 실패: ' + msg);
     }
   }
 
@@ -5016,13 +5080,46 @@
       const payload = { arayaChatKey: String(arayaChatKey || '') };
       if (Number(charIndex) >= 0) payload.charIndex = Number(charIndex);
       if (Number(chatIndex) >= 0) payload.chatIndex = Number(chatIndex);
+      const preview = await api('/api/chat-journal/recover-araya', {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, dryRun: true }),
+      });
+      if (!preview || !Number(preview.appendTurnsCount)) {
+        try {
+          await api('/api/chat-journal/dismiss', {
+            method: 'POST',
+            body: JSON.stringify({ arayaChatKey: String(arayaChatKey || '') }),
+          });
+        } catch (_) {}
+        toast('추가로 복구할 누락 턴이 없습니다.');
+        lastChatPersistenceSig = '';
+        await pollState();
+        return;
+      }
+      const items = Array.isArray(preview.preview) ? preview.preview : [];
+      const first = items[0];
+      const last = items[items.length - 1];
+      const previewLines = [];
+      if (first) {
+        previewLines.push('• 첫 턴 #' + (Number(first.turnIdx || 0) + 1) + ': ' + String(first.userPreview || first.charPreview || '').slice(0, 50));
+      }
+      if (last && items.length > 1) {
+        previewLines.push('• 마지막 턴 #' + (Number(last.turnIdx || 0) + 1) + ': ' + String(last.userPreview || last.charPreview || '').slice(0, 50));
+      }
+      const ok = confirm(
+        (preview.charName || '봇') + ' · ' + (preview.chatName || '채팅방') + '\n' +
+        'ARAYA에서 누락된 ' + preview.appendTurnsCount + '턴을 현재 채팅 끝에 복구할까요?\n\n' +
+        previewLines.join('\n')
+      );
+      if (!ok) return;
       const res = await api('/api/chat-journal/recover-araya', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, dryRun: false }),
       });
       toast('ARAYA 유실 ' + res.appendedTurns + '턴 복구 완료' + (res.needsPcOpen ? ' — PC에서 해당 봇을 1회 열어 저장해 주세요' : ''));
       lastChatPersistenceSig = '';
       await pollState();
+      if (journalEntriesExpanded) await loadJournalEntriesList();
     } catch (e) {
       toast('ARAYA 복구 실패: ' + (e && e.message ? e.message : '오류'));
     }
@@ -7822,20 +7919,21 @@
 
   function getTtsThoughtConvolver(ctx) {
     if (!ctx) return null;
-    if (ttsPlayerState.convolver) return ttsPlayerState.convolver;
     const rate = ctx.sampleRate || 44100;
-    const len = Math.floor(rate * 0.85);
-    const ir = ctx.createBuffer(2, len, rate);
-    for (let ch = 0; ch < 2; ch += 1) {
-      const data = ir.getChannelData(ch);
-      for (let i = 0; i < len; i += 1) {
-        const decay = Math.pow(1 - i / len, 2.8);
-        data[i] = (Math.random() * 2 - 1) * decay * 0.42;
+    if (!ttsPlayerState.convolverIr || ttsPlayerState.convolverIr.sampleRate !== rate) {
+      const len = Math.floor(rate * 0.85);
+      const ir = ctx.createBuffer(2, len, rate);
+      for (let ch = 0; ch < 2; ch += 1) {
+        const data = ir.getChannelData(ch);
+        for (let i = 0; i < len; i += 1) {
+          const decay = Math.pow(1 - i / len, 2.8);
+          data[i] = (Math.random() * 2 - 1) * decay * 0.42;
+        }
       }
+      ttsPlayerState.convolverIr = ir;
     }
     const conv = ctx.createConvolver();
-    conv.buffer = ir;
-    ttsPlayerState.convolver = conv;
+    conv.buffer = ttsPlayerState.convolverIr;
     return conv;
   }
 
@@ -8003,6 +8101,8 @@
           ttsPlayerState.activeSource = src;
           ttsPlayerState.segResolve = resolve;
           src.onended = () => {
+            try { src.disconnect(); } catch (_) {}
+            try { outGain.disconnect(); } catch (_) {}
             if (ttsPlayerState.activeSource === src) ttsPlayerState.activeSource = null;
             if (ttsPlayerState.segResolve === resolve) ttsPlayerState.segResolve = null;
             resolve('ended');
@@ -9634,18 +9734,18 @@
       if (!Array.isArray(routerCfg.presetToggles)) routerCfg.presetToggles = [];
       const activeDp = (routerCfg && typeof routerCfg.directPresetId === 'string') ? routerCfg.directPresetId : 'bundled:leave';
       const entry = {
-        id: data.id || 'preset-leave-r1.1',
+        id: data.id || 'preset-leave-r1.2',
         parentPresetId: 'bundled:leave',
-        name: '🍃 ' + (data.name || 'Leave · 방랑 사서의 서가 r1.1'),
+        name: '🍃 ' + (data.name || 'Leave · 방랑 사서의 서가 r1.2'),
         enabled: activeDp === 'bundled:leave',
         syntax: data.toggleSyntax,
       };
-      const idx = routerCfg.presetToggles.findIndex((x) => x && x.id === entry.id);
+      const idx = routerCfg.presetToggles.findIndex((x) => x && (x.id === entry.id || x.id === 'preset-leave-r1.1' || x.parentPresetId === 'bundled:leave'));
       if (idx >= 0) routerCfg.presetToggles[idx] = entry;
       else routerCfg.presetToggles.unshift(entry);
       routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify(routerCfg) });
       renderCustomToggles(true);
-      toast('🍃 Leave r1.1 프리셋 토글이 동기화되었습니다');
+      toast('🍃 Leave r1.2 프리셋 토글이 동기화되었습니다');
     } catch (e) {
       toast('Leave 토글 등록 오류: ' + (e && e.message ? e.message : '실패'));
     }
@@ -9731,7 +9831,8 @@
     const presetBlocks = ((routerCfg && routerCfg.presetToggles) || [])
       .filter((p) => {
         if (!p || p.enabled === false) return false;
-        const parentId = p.parentPresetId || (p.id === 'preset-leave-r1.1' ? 'bundled:leave' : (knownCustomToggleIds.has(p.id) ? ('custom:' + p.id.slice(3)) : ''));
+        const isBundledLeaveEntry = p.id === 'preset-leave-r1.2' || p.id === 'preset-leave-r1.1';
+        const parentId = p.parentPresetId || (isBundledLeaveEntry ? 'bundled:leave' : (knownCustomToggleIds.has(p.id) ? ('custom:' + p.id.slice(3)) : ''));
         if (parentId && parentId !== curDirectId) return false;
         if (parentId && modKeySet.size > 0) {
           const pKeys = extractToggleKeys(parseToggleSyntax(p.syntax));
@@ -9747,7 +9848,7 @@
         source: p.name,
         syntax: p.syntax,
         isPreset: true,
-        isAutoManaged: Boolean(p.id === 'preset-leave-r1.1' || knownCustomToggleIds.has(p.id)),
+        isAutoManaged: Boolean(p.id === 'preset-leave-r1.2' || p.id === 'preset-leave-r1.1' || knownCustomToggleIds.has(p.id)),
         parentPresetId: p.parentPresetId || '',
       }));
     const blocks = [...presetBlocks, ...modBlocks];
@@ -11293,7 +11394,7 @@
     const activeInfo = getCurrentSnapBotInfo();
     const t = (routerCfg && routerCfg.tts) || {};
     const botMap = (t.botCharacters && typeof t.botCharacters === 'object') ? t.botCharacters : {};
-    const catChars = (lastState && lastState.catalog && Array.isArray(lastState.catalog.chars)) ? lastState.catalog.chars : [];
+    const catChars = (lastState && lastState.catalog) ? (Array.isArray(lastState.catalog.characters) ? lastState.catalog.characters : (Array.isArray(lastState.catalog.chars) ? lastState.catalog.chars : [])) : [];
 
     let targetKey = selectedTtsCastBotKey || activeInfo.botKey || '__global__';
     let targetName = '';
@@ -11320,7 +11421,7 @@
     if (!sel) return;
     const t = (routerCfg && routerCfg.tts) || {};
     const botMap = (t.botCharacters && typeof t.botCharacters === 'object') ? t.botCharacters : {};
-    const catChars = (lastState && lastState.catalog && Array.isArray(lastState.catalog.chars)) ? lastState.catalog.chars : [];
+    const catChars = (lastState && lastState.catalog) ? (Array.isArray(lastState.catalog.characters) ? lastState.catalog.characters : (Array.isArray(lastState.catalog.chars) ? lastState.catalog.chars : [])) : [];
     const target = resolveActiveCastTarget();
     const opts = [];
     const added = new Set();
@@ -12230,7 +12331,7 @@
     const link = document.getElementById('updNotesLink');
     const notes = document.getElementById('updNotes');
     let text = '', cls = '';
-    if (!u.available) { badge.textContent = '사용 불가'; badge.className = 'badge'; text = '이 서버에는 업데이터(risustand-updater.cjs)가 없습니다. 릴리즈 ZIP을 한 번 직접 설치해 주세요.'; }
+    if (!u.available) { badge.textContent = '사용 불가'; badge.className = 'badge'; text = '이 실행 환경에서는 자동 업데이트를 사용할 수 없습니다. 릴리즈 ZIP을 직접 받아 덮어써 주세요.'; }
     else if (busy) { badge.textContent = '진행 중'; badge.className = 'badge'; text = '<span class="upd-spin"></span>' + esc(u.message || u.phase) + (u.target ? ' (v' + esc(u.target) + ')' : ''); }
     else if (u.phase === 'error') { badge.textContent = '실패'; badge.className = 'badge'; cls = 'err'; text = esc(u.message) + '<br><small>' + esc(u.error || '') + '</small>'; }
     else if (latest && latest.updateAvailable) { badge.textContent = '새 버전'; badge.className = 'badge pc'; cls = 'ok'; text = 'v' + esc(latest.version) + ' 업데이트를 설치할 수 있습니다.' + (latest.hasAsset ? '' : '<br><small>이 릴리즈에는 검증 가능한 업데이트 ZIP이 없어 자동 설치할 수 없습니다.</small>'); }
@@ -14360,7 +14461,7 @@
       return;
     }
     if (d.__rsGuiRpcBatch === 1 && Array.isArray(d.calls)) {
-      const targetPlugin = d.pluginName || pluginGuiState.pluginName;
+      const targetPlugin = pluginGuiState.pluginName;
       if (!targetPlugin) return;
       try {
         const res = await api('/api/plugins/gui-rpc-batch', {
@@ -14389,7 +14490,7 @@
       return;
     }
     if (d.__rsGuiRpc === 1 && d.reqId) {
-      const targetPlugin = d.pluginName || pluginGuiState.pluginName;
+      const targetPlugin = pluginGuiState.pluginName;
       if (!targetPlugin) return;
       try {
         const res = await api('/api/plugins/gui-rpc', {

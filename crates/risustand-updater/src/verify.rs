@@ -367,10 +367,14 @@ pub fn verify_release_archive(
             "minimumSourceVersion이 올바르지 않습니다.",
         ));
     }
-    let contract = m_obj
-        .get("updaterContract")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let contract_val = m_obj.get("updaterContract").and_then(Value::as_u64);
+    if is_v2 && contract_val.is_none() {
+        return Err(UpdateError::new(
+            "manifest_invalid",
+            "update-manifest.json의 updaterContract 형식이 올바르지 않습니다.",
+        ));
+    }
+    let contract = contract_val.unwrap_or(0);
     if contract > UPDATER_CONTRACT {
         return Err(UpdateError::new(
             "updater_contract_newer",

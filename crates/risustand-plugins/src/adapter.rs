@@ -140,7 +140,7 @@ struct ActionScope {
 
 impl ActionScope {
     fn begin(tracker: &Arc<StdMutex<AdapterRuntimeTracker>>) -> Self {
-        let mut tr = tracker.lock().unwrap();
+        let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
         tr.next_id += 1;
         let id = tr.next_id;
         tr.actions.push((id, ActionTracker::default()));
@@ -152,7 +152,7 @@ impl ActionScope {
     }
 
     fn snapshot(&self) -> ActionTracker {
-        let tr = self.tracker.lock().unwrap();
+        let tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
         tr.actions
             .iter()
             .find(|(id, _)| *id == self.id)
@@ -2615,6 +2615,11 @@ impl PluginAdapter {
         if !out.is_object() {
             out = json!({});
         }
+        let cfg_map = if includes_plugins {
+            self.host.get_backend_plugins_config().await
+        } else {
+            Map::new()
+        };
         {
             let reg = self.registry.read().await;
             if reg.turn_cache.active && reg.turn_cache.char_index >= 0 {
@@ -2640,7 +2645,6 @@ impl PluginAdapter {
                 }
             }
             if includes_plugins {
-                let cfg_map = self.host.get_backend_plugins_config().await;
                 let mut merged = out
                     .get("plugins")
                     .and_then(Value::as_array)
@@ -2694,90 +2698,6 @@ impl PluginAdapter {
                         {
                             reg.turn_cache.chat_obj = Some(ch.clone());
                         }
-                    }
-                }
-            }
-            if let Some(plgs) = patch.get("plugins").and_then(Value::as_array) {
-                let mut touched_custom = false;
-                for raw_plg in plgs {
-                    let Some(p_name) = raw_plg.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if p_name == "risustand" {
-                        continue;
-                    }
-                    let Some(next_script) = raw_plg.get("script").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let next_header = parse_plugin_header(next_script, p_name);
-                    if let Some(custom) = reg.custom_plugins.iter_mut().find(|p| p.name == p_name) {
-                        custom.display_name = raw_plg
-                            .get("displayName")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&next_header.display_name)
-                            .to_string();
-                        custom.version = raw_plg
-                            .get("versionOfPlugin")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&next_header.version)
-                            .to_string();
-                        custom.script = next_script.into();
-                        custom.header = Some(next_header.clone());
-                        custom.updated_at = now_ms();
-                        touched_custom = true;
-                    }
-                    let is_custom = reg.custom_plugins.iter().any(|p| p.name == p_name);
-                    let had_pc = reg.pc_plugins.contains_key(p_name);
-                    if had_pc || !is_custom {
-                        let prev = reg.pc_plugins.get(p_name).cloned();
-                        let header_display = (!next_header.display_name.is_empty())
-                            .then_some(next_header.display_name.as_str());
-                        let display_name = raw_plg
-                            .get("displayName")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .or(header_display)
-                            .or_else(|| prev.as_ref().map(|x| x.display_name.as_str()))
-                            .unwrap_or(p_name)
-                            .to_string();
-                        let version = raw_plg
-                            .get("versionOfPlugin")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| prev.as_ref().map(|x| x.version.as_str()))
-                            .unwrap_or(&next_header.version)
-                            .to_string();
-                        let real_arg = raw_plg
-                            .get("realArg")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .or_else(|| prev.as_ref().map(|x| x.pc_real_arg.clone()))
-                            .unwrap_or_default();
-                        if !had_pc {
-                            reg.pc_order.push(p_name.to_string());
-                        }
-                        reg.pc_plugins.insert(
-                            p_name.to_string(),
-                            PcPluginEntry {
-                                name: p_name.to_string(),
-                                display_name,
-                                version,
-                                script: next_script.into(),
-                                header: next_header,
-                                pc_real_arg: real_arg,
-                                pc_enabled: raw_plg.get("enabled").and_then(Value::as_bool)
-                                    != Some(false),
-                                updated_at: now_ms(),
-                            },
-                        );
-                    }
-                }
-                if touched_custom {
-                    let list = reg.custom_plugins.clone();
-                    if let Ok(st) = self.storage.lock() {
-                        st.save_custom_plugins(&list);
                     }
                 }
             }
@@ -3721,7 +3641,7 @@ impl PluginAdapter {
             .await;
 
         let frame_id = {
-            let mut tr = self.tracker.lock().unwrap();
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
             tr.next_id += 1;
             let id = tr.next_id;
             tr.hook_frames.push((
@@ -3742,7 +3662,7 @@ impl PluginAdapter {
         let res = f().await;
 
         let (fetch_count, llm_count, logs) = {
-            let mut tr = self.tracker.lock().unwrap();
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
             match tr.hook_frames.iter().position(|(id, _)| *id == frame_id) {
                 Some(pos) => {
                     let (_, f) = tr.hook_frames.remove(pos);
@@ -4835,7 +4755,7 @@ impl PluginAdapter {
             }
         }
 
-        let st = self.storage.lock().unwrap();
+        let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         let ext_footers_cid = st.externalize_vm_text_map(&Value::Object(footers_by_chat_id));
         let ext_footers_idx = st.externalize_vm_text_map(&Value::Object(footers_by_index));
         let ext_bodies = st.externalize_vm_text_map(&Value::Object(body_html_by_chat_id));
@@ -5038,7 +4958,7 @@ impl PluginAdapter {
                             .map(String::as_str)
                             .unwrap_or("");
                         if !html.is_empty() && html != prev_h {
-                            let st = self.storage.lock().unwrap();
+                            let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                             let styles: Vec<Value> = snap
                                 .get("styles")
                                 .and_then(Value::as_array)
@@ -5288,7 +5208,7 @@ impl PluginAdapter {
             return None;
         }
         let html = snap.get("html").and_then(Value::as_str)?;
-        let st = self.storage.lock().unwrap();
+        let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         let styles: Vec<Value> = snap
             .get("styles")
             .and_then(Value::as_array)
@@ -5425,7 +5345,7 @@ impl PluginAdapter {
                         })
                         .unwrap_or_default();
                     let styles: Vec<Value> = {
-                        let st = self.storage.lock().unwrap();
+                        let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                         w.get("styles")
                             .and_then(Value::as_array)
                             .map(|a| {
@@ -5480,7 +5400,7 @@ impl PluginAdapter {
                     }));
                 }
                 if !snap.blocks.is_empty() {
-                    let st = self.storage.lock().unwrap();
+                    let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                     let joined = snap.blocks.join("\n");
                     root_widgets.push(json!({
                         "pluginName": entry.name,
@@ -5542,7 +5462,7 @@ impl PluginAdapter {
         &self,
         snap: &Value,
     ) -> (Vec<Value>, String, Value, String, String, bool) {
-        let st = self.storage.lock().unwrap();
+        let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         let styles: Vec<Value> = snap
             .get("styles")
             .and_then(Value::as_array)
@@ -5635,7 +5555,7 @@ impl PluginAdapter {
             (entry, ui_items)
         };
         let (web_local, web_session) = {
-            let st = self.storage.lock().unwrap();
+            let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
             let wl: Map<String, Value> = st
                 .web_local_store
                 .iter()
@@ -6211,7 +6131,7 @@ impl PluginAdapter {
             };
             let key = args.get(1).map(value_to_plain_str).unwrap_or_default();
             if op == "getAll" {
-                let mut st = self.storage.lock().unwrap();
+                let mut st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                 let mut all: Map<String, Value> = if scope == "session" {
                     st.web_session_store
                         .iter()
@@ -6238,7 +6158,7 @@ impl PluginAdapter {
                 return Ok(Value::Object(all));
             }
             if (op == "setItem" || op == "removeItem") && is_gui_instance_lock_key(&key) {
-                let mut st = self.storage.lock().unwrap();
+                let mut st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                 st.write_gui_overlay(
                     plugin_name,
                     gui_instance_id,
@@ -6251,7 +6171,7 @@ impl PluginAdapter {
             }
             let val = args.get(2).map(value_to_plain_str).unwrap_or_default();
             {
-                let mut st = self.storage.lock().unwrap();
+                let mut st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                 match op {
                     "setItem" => {
                         if scope == "session" {
@@ -6307,7 +6227,7 @@ impl PluginAdapter {
                         }
                         return Ok(self.store_get(kind, &arg0, plugin_name).await);
                     }
-                    let mut st = self.storage.lock().unwrap();
+                    let mut st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                     st.write_gui_overlay(
                         plugin_name,
                         gui_instance_id,
@@ -6536,7 +6456,7 @@ impl PluginAdapter {
             "ipc.poll" => {
                 let after_seq = json_to_u64(args.first()).unwrap_or(0);
                 let init_cursor = args.get(1).and_then(value_to_lenient_bool).unwrap_or(false);
-                let st = self.storage.lock().unwrap();
+                let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                 Ok(st.poll_gui_ipc(plugin_name, after_seq, init_cursor))
             }
             _ => Err(format!("Unsupported GUI RPC method: {method}")),
@@ -6592,7 +6512,7 @@ impl PluginAdapter {
             ]);
             {
                 let reg = self.registry.read().await;
-                let mut st = self.storage.lock().unwrap();
+                let mut st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                 for c in &slice {
                     let m = c.get("method").and_then(Value::as_str).unwrap_or("");
                     let Some(kind) = m.strip_suffix(".getItem") else {
@@ -6640,7 +6560,7 @@ impl PluginAdapter {
                     .await
                 {
                     if let Some(obj) = map_val.as_object() {
-                        let mut st = self.storage.lock().unwrap();
+                        let mut st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                         let mut reg = self.registry.try_write().ok();
                         for (k, v) in obj {
                             st.put_read_cache(format!("store:{kind}:{k}"), v.clone());
@@ -6744,7 +6664,7 @@ impl PluginAdapter {
         let target_chat_uuid = chat_uuid.trim();
         if !target.is_empty() {
             let disp = self.get_plugin_display_name(target).await;
-            let st = self.storage.lock().unwrap();
+            let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
             let rec = st
                 .runtime_ledger
                 .get(target)
@@ -6830,7 +6750,7 @@ impl PluginAdapter {
         };
 
         let mut names_map: HashMap<String, String> = known_names.into_iter().collect();
-        let st = self.storage.lock().unwrap();
+        let st = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         for k in st.runtime_ledger.keys() {
             names_map.entry(k.clone()).or_insert_with(|| k.clone());
         }
@@ -6945,6 +6865,7 @@ impl PluginAdapter {
 /// Undoes `Content-Encoding` the way `fetch` does in a browser or Node.
 fn decode_http_body(headers: &mut Map<String, Value>, body: Vec<u8>) -> Vec<u8> {
     use std::io::Read;
+    const MAX_DECOMPRESSED_HTTP_BYTES: usize = 32 * 1024 * 1024;
     let encoding = headers
         .get("content-encoding")
         .and_then(Value::as_str)
@@ -6953,18 +6874,26 @@ fn decode_http_body(headers: &mut Map<String, Value>, body: Vec<u8>) -> Vec<u8> 
         .to_ascii_lowercase();
     let mut out = Vec::new();
     let decoded = match encoding.as_str() {
-        "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(&body[..])
-            .read_to_end(&mut out)
-            .is_ok(),
-        "deflate" => {
-            flate2::read::ZlibDecoder::new(&body[..])
+        "gzip" | "x-gzip" => {
+            flate2::read::MultiGzDecoder::new(&body[..])
+                .take((MAX_DECOMPRESSED_HTTP_BYTES + 1) as u64)
                 .read_to_end(&mut out)
                 .is_ok()
+                && out.len() <= MAX_DECOMPRESSED_HTTP_BYTES
+        }
+        "deflate" => {
+            (flate2::read::ZlibDecoder::new(&body[..])
+                .take((MAX_DECOMPRESSED_HTTP_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+                .is_ok()
+                && out.len() <= MAX_DECOMPRESSED_HTTP_BYTES)
                 || {
                     out.clear();
                     flate2::read::DeflateDecoder::new(&body[..])
+                        .take((MAX_DECOMPRESSED_HTTP_BYTES + 1) as u64)
                         .read_to_end(&mut out)
                         .is_ok()
+                        && out.len() <= MAX_DECOMPRESSED_HTTP_BYTES
                 }
         }
         _ => false,

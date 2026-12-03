@@ -537,12 +537,12 @@ pub fn map_usage_to_openai(usage: Option<&Value>) -> OpenAiUsage {
             if t > 0 {
                 t
             } else {
-                prompt + completion
+                prompt + completion + reasoning
             }
         };
         return OpenAiUsage {
             prompt_tokens: prompt,
-            completion_tokens: completion,
+            completion_tokens: completion + reasoning,
             total_tokens: total,
             cached_tokens: cached,
             cache_creation_tokens: 0,

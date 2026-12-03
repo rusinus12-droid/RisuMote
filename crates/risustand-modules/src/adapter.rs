@@ -297,9 +297,11 @@ impl ModuleAdapter {
             }
         }
 
-        if wait_for_display_pass {
-            let _guard = self.display_pass_lock.lock().await;
-        }
+        let _display_guard = if wait_for_display_pass {
+            Some(self.display_pass_lock.lock().await)
+        } else {
+            None
+        };
 
         let persona_name = char_obj
             .as_ref()

@@ -280,11 +280,15 @@ impl ModuleHost for ServerModuleHost {
                     if !state.rpc.is_connected(pc_conn, pc_seen) {
                         let entry =
                             build_fallback_inlay_entry(&img.data_uri, &img.mime, &fname, now_ms());
-                        state
-                            .fallback_inlays
-                            .write()
-                            .await
-                            .insert(id_str.clone(), entry);
+                        let mut map = state.fallback_inlays.write().await;
+                        while map.len() >= 32 {
+                            if let Some(k) = map.keys().next().cloned() {
+                                map.remove(&k);
+                            } else {
+                                break;
+                            }
+                        }
+                        map.insert(id_str.clone(), entry);
                     }
                     id_str
                 }
@@ -296,11 +300,15 @@ impl ModuleHost for ServerModuleHost {
                     let id_str = new_uuid_v4();
                     let entry =
                         build_fallback_inlay_entry(&img.data_uri, &img.mime, &fname, now_ms());
-                    state
-                        .fallback_inlays
-                        .write()
-                        .await
-                        .insert(id_str.clone(), entry);
+                    let mut map = state.fallback_inlays.write().await;
+                    while map.len() >= 32 {
+                        if let Some(k) = map.keys().next().cloned() {
+                            map.remove(&k);
+                        } else {
+                            break;
+                        }
+                    }
+                    map.insert(id_str.clone(), entry);
                     id_str
                 }
             };
@@ -1085,6 +1093,7 @@ pub async fn post_triggers_run(
                     let b_chi = base.get("chatIndex").and_then(Value::as_i64);
                     if b_ci == Some(char_index as i64) && b_chi == Some(chat_index as i64) {
                         sync_snap_vars_from_chat_obj(base, updated_chat);
+                        rt.base_snapshot_seq += 1;
                     }
                 }
             }
@@ -1380,6 +1389,7 @@ pub async fn post_modules_interaction(
                 }
             }
             if let Some(base_clone) = rt.base_snapshot.clone() {
+                rt.base_snapshot_seq += 1;
                 rt.snapshot = base_clone;
             }
         }

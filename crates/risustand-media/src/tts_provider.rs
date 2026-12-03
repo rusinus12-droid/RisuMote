@@ -325,14 +325,11 @@ impl TtsProvider {
                 }),
             );
             obj.insert("input".into(), Value::String(text));
-            obj.insert(
-                "voice".into(),
-                Value::String(if resolved.voice_id.is_empty() {
-                    "alloy".to_string()
-                } else {
-                    resolved.voice_id.clone()
-                }),
-            );
+            if !resolved.voice_id.is_empty() {
+                obj.insert("voice".into(), Value::String(resolved.voice_id.clone()));
+            } else if provider != "openai_compat_local" {
+                obj.insert("voice".into(), Value::String("alloy".to_string()));
+            }
             obj.insert(
                 "response_format".into(),
                 Value::String(if format.is_empty() {
@@ -1255,14 +1252,23 @@ pub fn hydrate_saved_script_segments(
                             .unwrap_or("")
                             .to_string()
                     });
-                json!({
+                let mut obj = json!({
                     "kind": seg.get("kind").cloned().unwrap_or_else(|| json!("narration")),
                     "speaker": seg.get("speaker").cloned().unwrap_or_else(|| json!("")),
                     "gender": seg.get("gender").cloned().unwrap_or_else(|| json!("neutral")),
                     "tone": tone,
                     "instruction": seg.get("instruction").cloned().unwrap_or_else(|| json!("")),
                     "text": seg.get("text").cloned().unwrap_or_else(|| json!("")),
-                })
+                });
+                if seg.get("manualOverride").and_then(Value::as_bool) == Some(true) {
+                    if let Some(m) = obj.as_object_mut() {
+                        m.insert("manualOverride".into(), Value::Bool(true));
+                        if let Some(v) = seg.get("voiceId") {
+                            m.insert("voiceId".into(), v.clone());
+                        }
+                    }
+                }
+                obj
             };
             if let Some(spd) = seg.get("speed").filter(|v| val_f64(Some(v)).is_some()) {
                 if let Some(m) = input_seg.as_object_mut() {

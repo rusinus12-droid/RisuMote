@@ -47,6 +47,32 @@ fn is_localhost_origin_url(origin: &str) -> bool {
     )
 }
 
+pub fn is_loopback_host_header(host: Option<&str>) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let host_only = if raw.starts_with('[') {
+        raw.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else if raw.matches(':').count() == 1 {
+        raw.split(':').next().unwrap_or("")
+    } else {
+        raw
+    };
+    matches!(
+        host_only.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+/// Returns `(scheme, host_lower, effective_port)` for comparing whether two URLs share an origin.
+pub fn http_origin_tuple(raw: &str) -> Option<(String, String, u16)> {
+    let u = Url::parse(raw.trim()).ok()?;
+    let scheme = u.scheme().to_ascii_lowercase();
+    let host = u.host_str()?.to_ascii_lowercase();
+    let port = u.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
 /// Parity with `isTrustedOrigin(origin, hostHeader)` in `risustand-relay-server.js`.
 pub fn is_trusted_origin(origin: Option<&str>, host_header: Option<&str>) -> bool {
     let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {

@@ -180,6 +180,27 @@ pub async fn post_update_apply(
 
     let st_bg = state.clone();
     tokio::spawn(async move {
+        struct UpdatePanicReset(Arc<AppState>, bool);
+        impl Drop for UpdatePanicReset {
+            fn drop(&mut self) {
+                if self.1 {
+                    let st = self.0.clone();
+                    if let Ok(h) = tokio::runtime::Handle::try_current() {
+                        h.spawn(async move {
+                            let mut u = st.update_state.write().await;
+                            if u.is_busy() && u.phase != "restarting" {
+                                u.phase = "error".to_string();
+                                u.error =
+                                    Some("업데이트 작업이 예기치 않게 중단되었습니다.".to_string());
+                                u.message =
+                                    "업데이트 실패 — 기존 버전이 그대로 유지됩니다.".to_string();
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        let mut guard = UpdatePanicReset(st_bg.clone(), true);
         let root_dir = st_bg.root_dir.clone();
         let cur_ver = st_bg.relay_version.clone();
         let plat = current_platform().to_string();
@@ -211,6 +232,7 @@ pub async fn post_update_apply(
 
         match res {
             Ok(out) => {
+                guard.1 = false;
                 if !out.updated {
                     let mut u = st_bg.update_state.write().await;
                     u.info = Some(out.info);
@@ -236,6 +258,7 @@ pub async fn post_update_apply(
                 let _ = st_bg.request_restart(true);
             }
             Err(err) => {
+                guard.1 = false;
                 let mut u = st_bg.update_state.write().await;
                 u.phase = "error".to_string();
                 u.error = Some(err.message.clone());

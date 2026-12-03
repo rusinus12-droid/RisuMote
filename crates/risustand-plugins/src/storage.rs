@@ -947,7 +947,7 @@ impl PluginStorageState {
                 return None;
             }
             (rec.bytes.clone(), rec.mime.clone())
-        } else if h.len() > 5 && h[..5].eq_ignore_ascii_case("data:") {
+        } else if h.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
             let comma = h.find(',')?;
             let header = &h[5..comma];
             let payload = &h[comma + 1..];

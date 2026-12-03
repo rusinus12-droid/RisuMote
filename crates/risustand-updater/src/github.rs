@@ -202,6 +202,22 @@ pub async fn check_latest(opts: &CheckOptions) -> Result<ReleaseCheckInfo, Updat
     })
 }
 
+fn is_trusted_github_asset_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "github.com"
+        || host == "api.github.com"
+        || host.ends_with(".githubusercontent.com")
+        || host.ends_with(".github.com")
+}
+
 pub async fn download_asset(
     asset: &ReleaseAsset,
     allow_local_http: bool,
@@ -212,13 +228,12 @@ pub async fn download_asset(
             "릴리즈에 공식 업데이트 ZIP이 없습니다.",
         ));
     }
-    let lower_url = asset.url.trim().to_ascii_lowercase();
-    let https_ok = lower_url.starts_with("https://");
+    let https_ok = is_trusted_github_asset_url(&asset.url);
     let local_http_ok = allow_local_http && is_loopback_http_url(&asset.url);
     if !https_ok && !local_http_ok {
         return Err(UpdateError::new(
             "release_asset_url_invalid",
-            "HTTPS 공식 릴리즈 URL만 허용됩니다.",
+            "HTTPS 공식 GitHub 릴리즈 URL만 허용됩니다.",
         ));
     }
     let expected_sha = asset.sha256.as_deref().ok_or_else(|| {
@@ -234,9 +249,20 @@ pub async fn download_asset(
         ));
     }
 
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else if !local_http_ok && attempt.url().scheme() != "https" {
+            attempt.error("HTTPS downgrade blocked")
+        } else {
+            attempt.follow()
+        }
+    });
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .user_agent("RisuStand-Updater")
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| UpdateError::new("network_error", e.to_string()))?;
 

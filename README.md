@@ -33,7 +33,7 @@ RisuAI 원본 소스는 한 줄도 고치지 않습니다. 공식 **Plugin API v
 | `03-update-risustand.bat` / `.sh` | 서버를 끈 상태에서 PC에서 직접 업데이트하는 런처 (`risustand update --apply`) |
 | `04-change-risustand-port.bat` / `.sh` | 중계 서버 포트를 변경 · 초기화하는 툴 (`risustand admin port`) |
 | `05-rotate-risustand-token.bat` / `.sh` | 기존 보안 토큰을 폐기 · 재발급 · 직접 변경하는 툴 (`risustand admin token`) |
-| `prompt/Leave_RisuAI_Preset.risup` / `.html` | 내장 **Leave r1.1** 프리셋 및 HTML 가이드 |
+| `prompt/Leave_RisuAI_Preset.risup` / `.html` | 내장 **Leave r1.2** 프리셋 및 HTML 가이드 |
 
 ---
 

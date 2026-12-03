@@ -1763,14 +1763,14 @@
             doc.querySelectorAll('table, [class*="hud"], [class*="HUD"], [class*="status"], [class*="card"]').forEach((el) => el.remove());
         }
 
-        // Remove scripts, inline event handlers, and unsafe URL schemes for safety
-        doc.querySelectorAll('script').forEach((el) => el.remove());
+        // Remove scripts, active embeds, inline event handlers, and unsafe URL schemes for safety
+        doc.querySelectorAll('script, iframe, object, embed, applet, meta, base').forEach((el) => el.remove());
         doc.querySelectorAll('*').forEach((el) => {
             for (const attr of Array.from(el.attributes)) {
-                const name = attr.name.toLowerCase();
-                if (name.startsWith('on')) {
+                const name = attr.name.trim().toLowerCase();
+                if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') {
                     el.removeAttribute(attr.name);
-                } else if (name === 'href' || name === 'src' || name === 'xlink:href') {
+                } else if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'action') {
                     const val = String(attr.value || '').replace(/[\u0000-\u0020]+/g, '').toLowerCase();
                     if (val.startsWith('javascript:') || val.startsWith('vbscript:') || val.startsWith('data:text/html')) {
                         el.removeAttribute(attr.name);
@@ -4338,11 +4338,40 @@
         const PC_PERSIST_SETTLE_MS = 12000;
         const CHAT_WAL_INDEX_KEY = 'risustand_chat_wal_index_v1';
         const CHAT_WAL_ITEM_PREFIX = 'risustand_chat_wal_v1:';
+        const CHAT_WAL_RELOAD_MARKER_KEY = 'risustand_chat_wal_reload_at_v1';
+        const pendingJournalCommits = new Map();
         let chatWalIndex = Object.create(null);
         let chatWalLoaded = false;
         let chatWalWriteChain = Promise.resolve();
         let walSettleWatcherTimer = null;
         let swipeHistory = Object.create(null);
+
+        function queuePendingJournalCommit({ charIndex, chatIndex, chaId, charName, persistedToDisk = false, source = 'pc_command', chatObj }) {
+            if (!chatObj || typeof chatObj !== 'object' || !Array.isArray(chatObj.message)) return;
+            const ci = Number(charIndex);
+            const chi = Number(chatIndex);
+            const cid = String(chaId || (ci >= 0 ? (charIdByIndex.get(ci) || ci) : '')).trim();
+            const chid = String(chatObj.id || (chi >= 0 ? chi : '')).trim();
+            if (!cid || !chid) return;
+            const key = makeChatWalKey(cid, chid);
+            const now = Date.now();
+            pendingJournalCommits.set(key, {
+                key,
+                charIndex: ci,
+                chatIndex: chi,
+                chaId: cid,
+                charName: String(charName || ''),
+                persistedToDisk: Boolean(persistedToDisk),
+                source: String(source || 'pc_command'),
+                updatedAt: now,
+                chatObj: JSON.parse(JSON.stringify(chatObj)),
+            });
+            while (pendingJournalCommits.size > 8) {
+                const oldestKey = pendingJournalCommits.keys().next().value;
+                if (oldestKey === undefined) break;
+                pendingJournalCommits.delete(oldestKey);
+            }
+        }
 
         function makeChatWalKey(chaId, chatId) {
             return `${String(chaId || '').trim()}::${String(chatId || '').trim()}`;
@@ -4613,47 +4642,31 @@
             const pcActive = pcCharIdx >= 0 && pcCharIdx === ci;
             const chatIdStr = String((chatObj && chatObj.id) || chi);
             const activeWalKey = makeChatWalKey(chaId, chatIdStr);
-            if (!pcActive) {
-                const walRes = chatObj
-                    ? await persistChatToWal({ cIdx: ci, chIdx: chi, chaId, charName, chatObj, prevChatBeforeWrite, isNewChat })
-                    : { walProtected: false, walFailed: false };
-                unpersistedChars.set(activeWalKey, {
-                    charIndex: ci,
-                    chaId,
-                    charName,
-                    chatIndex: chi,
-                    chatId: String((chatObj && chatObj.id) || ''),
-                    chatName: String((chatObj && chatObj.name) || ''),
-                    messageCount: msgs.length,
-                    turnCount,
-                    walProtected: Boolean(walRes.walProtected),
-                    walFailed: Boolean(walRes.walFailed),
-                    autoReplayedAt: 0,
-                    updatedAt: Date.now(),
-                });
-                return {
-                    pcActive: false,
-                    persistedToDisk: false,
-                    walProtected: Boolean(walRes.walProtected),
-                    walFailed: Boolean(walRes.walFailed),
-                    chaId,
-                    charName,
-                    messageCount: msgs.length,
-                    turnCount,
-                };
-            }
-            if (pcActivePersistTrack.chaId !== chaId) {
+            const walRes = chatObj
+                ? await persistChatToWal({ cIdx: ci, chIdx: chi, chaId, charName, chatObj, prevChatBeforeWrite, isNewChat })
+                : { walProtected: false, walFailed: false };
+            unpersistedChars.set(activeWalKey, {
+                charIndex: ci,
+                chaId,
+                charName,
+                chatIndex: chi,
+                chatId: String((chatObj && chatObj.id) || ''),
+                chatName: String((chatObj && chatObj.name) || ''),
+                messageCount: msgs.length,
+                turnCount,
+                walProtected: Boolean(walRes.walProtected),
+                walFailed: Boolean(walRes.walFailed),
+                autoReplayedAt: 0,
+                updatedAt: Date.now(),
+            });
+            if (pcActive) {
                 pcActivePersistTrack = { chaId, since: Date.now() };
             }
-            await loadChatWalIndex();
-            if (chatWalIndex[activeWalKey] && chatObj) {
-                await persistChatToWal({ cIdx: ci, chIdx: chi, chaId, charName, chatObj, prevChatBeforeWrite, isNewChat });
-            }
             return {
-                pcActive: true,
-                persistedToDisk: true,
-                walProtected: false,
-                walFailed: false,
+                pcActive,
+                persistedToDisk: false,
+                walProtected: Boolean(walRes.walProtected),
+                walFailed: Boolean(walRes.walFailed),
                 chaId,
                 charName,
                 messageCount: msgs.length,
@@ -4694,20 +4707,16 @@
                 throw new Error('유효하지 않은 채팅 저장 대상입니다.');
             }
             let prevChatBeforeWrite = null;
-            let prePcCharIdx = -1;
-            try { prePcCharIdx = await risuai.getCurrentCharacterIndex(); } catch (_) {}
-            if (!(prePcCharIdx >= 0 && prePcCharIdx === ci)) {
-                await loadChatWalIndex();
-                const hintChaId = (charObjHint && charObjHint.chaId) ? String(charObjHint.chaId) : (charIdByIndex.get(ci) || '');
-                const hintWalKey = hintChaId ? makeChatWalKey(hintChaId, (chatObj && chatObj.id) || chi) : '';
-                if (!hintWalKey || !chatWalIndex[hintWalKey]) {
-                    try {
-                        const rawPrev = await risuai.getChatFromIndex(ci, chi);
-                        if (rawPrev && typeof rawPrev === 'object') {
-                            prevChatBeforeWrite = JSON.parse(JSON.stringify(rawPrev));
-                        }
-                    } catch (_) {}
-                }
+            await loadChatWalIndex();
+            const hintChaId = (charObjHint && charObjHint.chaId) ? String(charObjHint.chaId) : (charIdByIndex.get(ci) || '');
+            const hintWalKey = hintChaId ? makeChatWalKey(hintChaId, (chatObj && chatObj.id) || chi) : '';
+            if (!hintWalKey || !chatWalIndex[hintWalKey]) {
+                try {
+                    const rawPrev = await risuai.getChatFromIndex(ci, chi);
+                    if (rawPrev && typeof rawPrev === 'object') {
+                        prevChatBeforeWrite = JSON.parse(JSON.stringify(rawPrev));
+                    }
+                } catch (_) {}
             }
             await risuai.setChatToIndex(ci, chi, chatObj);
             const verified = await risuai.getChatFromIndex(ci, chi);
@@ -4736,56 +4745,38 @@
             if (!Number.isInteger(ci) || ci < 0 || !charObj || typeof charObj !== 'object') {
                 throw new Error('유효하지 않은 캐릭터 저장 대상입니다.');
             }
-            let prePcCharIdx = -1;
-            try { prePcCharIdx = await risuai.getCurrentCharacterIndex(); } catch (_) {}
-            const isPcActive = prePcCharIdx >= 0 && prePcCharIdx === ci;
             const nextChats = Array.isArray(charObj.chats) ? charObj.chats : [];
-            const nextChIdx = typeof charObj.chatPage === 'number' && charObj.chatPage >= 0 && charObj.chatPage < nextChats.length
-                ? charObj.chatPage
-                : 0;
-            const nextActiveChat = nextChats[nextChIdx] || null;
-            let prevChatBeforeWrite = null;
-            let isNewChat = false;
-            if (!isPcActive) {
-                try {
-                    const prevChar = await risuai.getCharacterFromIndex(ci);
-                    if (prevChar && typeof prevChar === 'object') {
-                        const cid = String(prevChar.chaId || charObj.chaId || ci);
-                        const prevChats = Array.isArray(prevChar.chats) ? prevChar.chats : [];
-                        const nextIdSet = new Set(nextChats.map((c) => String((c && c.id) || '')).filter(Boolean));
-                        const deletedIds = [];
-                        for (const pc of prevChats) {
-                            const pid = pc && pc.id ? String(pc.id) : '';
-                            if (pid && !nextIdSet.has(pid)) deletedIds.push(pid);
-                        }
-                        if (deletedIds.length) {
-                            await clearChatWalForChar(cid, deletedIds);
-                            for (const did of deletedIds) {
-                                unpersistedChars.delete(makeChatWalKey(cid, did));
-                            }
-                        }
-                        await loadChatWalIndex();
-                        let walReindexed = false;
-                        for (const we of Object.values(chatWalIndex)) {
-                            if (!we || String(we.chaId || '') !== cid) continue;
-                            const newIdx = nextChats.findIndex((nc) => nc && String(nc.id || '') === String(we.chatId || ''));
-                            if (newIdx >= 0 && we.chatIndex !== newIdx) {
-                                we.chatIndex = newIdx;
-                                walReindexed = true;
-                            }
-                        }
-                        if (walReindexed) await saveChatWalIndexLocked();
-                        if (nextActiveChat && nextActiveChat.id) {
-                            const prevMatch = prevChats.find((pc) => pc && String(pc.id || '') === String(nextActiveChat.id));
-                            if (prevMatch) {
-                                prevChatBeforeWrite = JSON.parse(JSON.stringify(prevMatch));
-                            } else {
-                                isNewChat = true;
-                            }
+            let prevChats = [];
+            try {
+                const prevChar = await risuai.getCharacterFromIndex(ci);
+                if (prevChar && typeof prevChar === 'object') {
+                    const cid = String(prevChar.chaId || charObj.chaId || ci);
+                    prevChats = Array.isArray(prevChar.chats) ? prevChar.chats : [];
+                    const nextIdSet = new Set(nextChats.map((c) => String((c && c.id) || '')).filter(Boolean));
+                    const deletedIds = [];
+                    for (const pc of prevChats) {
+                        const pid = pc && pc.id ? String(pc.id) : '';
+                        if (pid && !nextIdSet.has(pid)) deletedIds.push(pid);
+                    }
+                    if (deletedIds.length) {
+                        await clearChatWalForChar(cid, deletedIds);
+                        for (const did of deletedIds) {
+                            unpersistedChars.delete(makeChatWalKey(cid, did));
                         }
                     }
-                } catch (_) {}
-            }
+                    await loadChatWalIndex();
+                    let walReindexed = false;
+                    for (const we of Object.values(chatWalIndex)) {
+                        if (!we || String(we.chaId || '') !== cid) continue;
+                        const newIdx = nextChats.findIndex((nc) => nc && String(nc.id || '') === String(we.chatId || ''));
+                        if (newIdx >= 0 && we.chatIndex !== newIdx) {
+                            we.chatIndex = newIdx;
+                            walReindexed = true;
+                        }
+                    }
+                    if (walReindexed) await saveChatWalIndexLocked();
+                }
+            } catch (_) {}
             await risuai.setCharacterToIndex(ci, charObj);
             const verified = await risuai.getCharacterFromIndex(ci);
             if (!verified || typeof verified !== 'object') {
@@ -4795,7 +4786,49 @@
             const chIdx = typeof verified.chatPage === 'number' && verified.chatPage >= 0 && verified.chatPage < chats.length
                 ? verified.chatPage
                 : 0;
-            const persistInfo = await trackCharPersistence(ci, chIdx, chats[chIdx] || null, verified, { prevChatBeforeWrite, isNewChat });
+            const changedTargets = [];
+            for (let vIdx = 0; vIdx < chats.length; vIdx += 1) {
+                const vc = chats[vIdx];
+                if (!vc || typeof vc !== 'object') continue;
+                const vcId = String(vc.id || '').trim();
+                const prevMatch = vcId
+                    ? prevChats.find((pc) => pc && String(pc.id || '').trim() === vcId)
+                    : (prevChats[vIdx] && !String(prevChats[vIdx].id || '').trim() ? prevChats[vIdx] : null);
+                const isNew = !prevMatch;
+                const changed = isNew || !walFingerprintsEqual(computeChatWalFingerprint(vc), computeChatWalFingerprint(prevMatch));
+                if (changed) {
+                    changedTargets.push({
+                        idx: vIdx,
+                        chat: vc,
+                        prevChatBeforeWrite: prevMatch ? JSON.parse(JSON.stringify(prevMatch)) : null,
+                        isNewChat: isNew,
+                    });
+                }
+            }
+            if (!changedTargets.length && chats[chIdx]) {
+                changedTargets.push({
+                    idx: chIdx,
+                    chat: chats[chIdx],
+                    prevChatBeforeWrite: null,
+                    isNewChat: false,
+                });
+            }
+            let persistInfo = null;
+            for (const target of changedTargets) {
+                const info = await trackCharPersistence(ci, target.idx, target.chat, verified, {
+                    prevChatBeforeWrite: target.prevChatBeforeWrite,
+                    isNewChat: target.isNewChat,
+                });
+                if (persistInfo === null || target.idx === chIdx) {
+                    persistInfo = info;
+                }
+            }
+            if (!persistInfo) {
+                persistInfo = await trackCharPersistence(ci, chIdx, chats[chIdx] || null, verified, {
+                    prevChatBeforeWrite: null,
+                    isNewChat: false,
+                });
+            }
             cachedSnapDb = null;
             lastSnapSig = '';
             lastCatalogSig = '';
@@ -4805,6 +4838,17 @@
 
         async function reconcileChatWalOnBoot() {
             if (!hasWalStorageBackend()) return;
+            let isHotReload = false;
+            try {
+                const rawReload = await risuai.pluginStorage.getItem(CHAT_WAL_RELOAD_MARKER_KEY);
+                if (rawReload) {
+                    await removePluginStorageKey(CHAT_WAL_RELOAD_MARKER_KEY);
+                    const reloadAt = Number(rawReload);
+                    if (Number.isFinite(reloadAt) && reloadAt > 0 && (Date.now() - reloadAt) < 30000) {
+                        isHotReload = true;
+                    }
+                }
+            } catch (_) {}
             await loadChatWalIndex();
             const entries = Object.values(chatWalIndex);
             if (!entries.length) return;
@@ -4907,6 +4951,28 @@
                 if (!pcChat || !Array.isArray(pcChat.message)) continue;
 
                 if (isChatAtOrAheadOfWal(pcChat, payload.chatObj, payload.tailFingerprint)) {
+                    if (
+                        isHotReload &&
+                        pcChat.message.length === payload.chatObj.message.length &&
+                        walFingerprintsEqual(computeChatWalFingerprint(pcChat), payload.tailFingerprint)
+                    ) {
+                        const msgs = pcChat.message;
+                        unpersistedChars.set(walKey, {
+                            charIndex: cIdx,
+                            chaId: cid,
+                            charName: String(charObj.name || walEntry.charName || ''),
+                            chatIndex: chIdx,
+                            chatId: String(pcChat.id || walEntry.chatId || ''),
+                            chatName: String(pcChat.name || walEntry.chatName || ''),
+                            messageCount: msgs.length,
+                            turnCount: computeUATurnStats(msgs).completedTurns,
+                            walProtected: true,
+                            walFailed: false,
+                            autoReplayedAt: 0,
+                            updatedAt: Date.now(),
+                        });
+                        continue;
+                    }
                     await removeEntryLocked(walKey);
                     continue;
                 }
@@ -5634,14 +5700,14 @@
                     continue;
                 }
 
-                const parts = splitTopLevel(rawInner, '::');
+                let parts = splitTopLevel(rawInner, '::');
                 let cmd = (parts[0] || '').trim().toLowerCase();
-                let effectiveParts = parts;
                 if (parts.length === 1 && cmd.includes(':')) {
                     const colonIdx = rawInner.indexOf(':');
                     cmd = rawInner.slice(0, colonIdx).trim().toLowerCase();
-                    effectiveParts = [cmd, rawInner.slice(colonIdx + 1)];
+                    parts = [cmd, rawInner.slice(colonIdx + 1)];
                 }
+                const effectiveParts = parts;
 
                 if (cmd === 'user') {
                     out += ctx.userName || 'User';
@@ -6348,10 +6414,10 @@
                 );
             }
             // Leave regex #3: render <ooc> blocks as styled cards
-            out = out.replace(/<ooc>([\s\S]*?)<\/ooc>\s*/gi, '<div class="leave-ooc-card"><div class="leave-ooc-badge">🍃 OOC</div><div>$1</div></div>');
+            out = out.replace(/<ooc>([\s\S]*?)<\/ooc>\s*/gi, (_, inner) => `<div class="leave-ooc-card"><div class="leave-ooc-badge">🍃 OOC</div><div style="white-space:pre-line;">${escapeHtml(inner)}</div></div>`);
             // Leave regex #1: show collapsible thought block when toggle_thought_display === '1'
             if (ctx && ctx.globalVars && String(ctx.globalVars.toggle_thought_display || '') === '1') {
-                out = out.replace(/<(thinking|thoughts?|think)\b[^>]*>([\s\S]*?)<\/\1>\s*/gi, '<details class="leave-thought-box"><summary>💭 생각의 사슬</summary><div class="leave-thought-body">$2</div></details>');
+                out = out.replace(/<(thinking|thoughts?|think)\b[^>]*>([\s\S]*?)<\/\1>\s*/gi, (_, __, inner) => `<details class="leave-thought-box"><summary>💭 생각의 사슬</summary><div class="leave-thought-body">${escapeHtml(inner)}</div></details>`);
             }
             return out;
         }
@@ -6920,15 +6986,17 @@
     
             const enabledSet = new Set(Array.isArray(db.enabledModules) ? db.enabledModules : []);
             const modulesRaw = Array.isArray(db.modules) ? db.modules : [];
-            const modules = modulesRaw.map((m) => ({
-                id: m.id,
-                name: m.name || m.id,
-                namespace: String(m.namespace || ''),
-                assetCount: Array.isArray(m.assets) ? m.assets.length : 0,
-                description: String(m.description || '').slice(0, 140),
-                enabled: enabledSet.has(m.id),
-                hasToggles: Boolean(m.customModuleToggle && String(m.customModuleToggle).trim()),
-            }));
+            const modules = modulesRaw
+                .filter((m) => m && typeof m === 'object')
+                .map((m) => ({
+                    id: m.id,
+                    name: m.name || m.id,
+                    namespace: String(m.namespace || ''),
+                    assetCount: Array.isArray(m.assets) ? m.assets.length : 0,
+                    description: String(m.description || '').slice(0, 140),
+                    enabled: enabledSet.has(m.id),
+                    hasToggles: Boolean(m.customModuleToggle && String(m.customModuleToggle).trim()),
+                }));
     
             const personasRaw = Array.isArray(db.personas) ? db.personas : [];
             const personas = personasRaw.map((p, idx) => ({
@@ -8704,6 +8772,7 @@
                             const start = luaToNum(luaFirstVal(await evalExprRaw(st.start, scope)));
                             const limit = luaToNum(luaFirstVal(await evalExprRaw(st.limit, scope)));
                             const step = luaToNum(luaFirstVal(await evalExprRaw(st.step, scope)));
+                            if (step === 0 || !Number.isFinite(step)) throw new Error('for step is zero');
                             for (let v = start; step >= 0 ? v <= limit : v >= limit; v += step) {
                                 const loopScope = makeScope(scope);
                                 loopScope.vars[st.varName] = v;
@@ -9218,7 +9287,16 @@
                     id: makeUuid(),
                 });
                 charObj.chatPage = 0;
-                await writeCharacterVerified(cIdx, charObj);
+                const persistInfo = await writeCharacterVerified(cIdx, charObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: 0,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'create_chat',
+                    chatObj: charObj.chats[0],
+                });
                 viewCharIndex = cIdx;
                 viewChatIndex = 0;
                 lastSnapSig = '';
@@ -9302,7 +9380,16 @@
                         branch.name = String(p.name || '').trim() || `${baseName} · 분기 #${mIdx + 1}`;
                         charObj.chats.unshift(branch);
                         charObj.chatPage = 0;
-                        await writeCharacterVerified(cIdx, charObj);
+                        const persistInfo = await writeCharacterVerified(cIdx, charObj);
+                        queuePendingJournalCommit({
+                            charIndex: cIdx,
+                            chatIndex: 0,
+                            chaId: persistInfo.chaId,
+                            charName: persistInfo.charName,
+                            persistedToDisk: persistInfo.persistedToDisk,
+                            source: 'branch_chat',
+                            chatObj: branch,
+                        });
                         // Carry reroll/swipe history over for the copied messages.
                         const fromPrefix = `${cid}:${srcChatKey}:`;
                         const toPrefix = `${cid}:${branch.id}:`;
@@ -9339,11 +9426,30 @@
                     void (async () => {
                         try {
                             const charObj = await risuai.getCharacterFromIndex(pcCharIdx);
+                            const effChatIdx = (typeof targetChat === 'number' && targetChat >= 0)
+                                ? targetChat
+                                : ((charObj && typeof charObj.chatPage === 'number' && charObj.chatPage >= 0) ? charObj.chatPage : 0);
                             if (charObj && typeof targetChat === 'number' && targetChat >= 0 && charObj.chatPage !== targetChat) {
                                 charObj.chatPage = targetChat;
                                 await risuai.setCharacterToIndex(pcCharIdx, charObj);
                             }
                             await risuai.sendChat(msgText);
+                            try {
+                                const afterChar = await risuai.getCharacterFromIndex(pcCharIdx);
+                                const afterChat = await risuai.getChatFromIndex(pcCharIdx, effChatIdx);
+                                if (afterChat && Array.isArray(afterChat.message)) {
+                                    const persistInfo = await trackCharPersistence(pcCharIdx, effChatIdx, afterChat, afterChar);
+                                    queuePendingJournalCommit({
+                                        charIndex: pcCharIdx,
+                                        chatIndex: effChatIdx,
+                                        chaId: persistInfo.chaId,
+                                        charName: persistInfo.charName,
+                                        persistedToDisk: persistInfo.persistedToDisk,
+                                        source: 'pc_native_send',
+                                        chatObj: afterChat,
+                                    });
+                                }
+                            } catch (_) {}
                         } catch (err) {
                             const errMsg = `전송 오류: ${err && err.message ? err.message : '실패'}`;
                             lastStatus = `⚠️ ${errMsg}`;
@@ -9381,7 +9487,16 @@
                         time: Date.now(),
                     });
                 }
-                await writeChatVerified(cIdx, chIdx, chatObj);
+                const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: chIdx,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'append_messages',
+                    chatObj,
+                });
                 if (list.some((m) => m.role !== 'user')) {
                     try {
                         const ev = await runBotTrigger(cIdx, chIdx, 'onOutput', [], {
@@ -9439,7 +9554,16 @@
                 const chatObj = await risuai.getChatFromIndex(cIdx, chIdx);
                 if (!chatObj || !Array.isArray(chatObj.message) || !chatObj.message[mIdx]) return;
                 chatObj.message[mIdx].data = String(p.text || '');
-                await writeChatVerified(cIdx, chIdx, chatObj);
+                const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: chIdx,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'edit_message',
+                    chatObj,
+                });
                 return;
             }
 
@@ -9450,7 +9574,16 @@
                 const chatObj = await risuai.getChatFromIndex(cIdx, chIdx);
                 if (!chatObj) return;
                 chatObj.note = String(p.note ?? '');
-                await writeChatVerified(cIdx, chIdx, chatObj);
+                const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: chIdx,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'set_author_note',
+                    chatObj,
+                });
                 return;
             }
 
@@ -9474,7 +9607,16 @@
                 if (!chatObj || !Array.isArray(chatObj.message) || !chatObj.message[mIdx]) return;
                 const prevLen = chatObj.message.length;
                 chatObj.message.splice(mIdx, 1);
-                await writeChatVerified(cIdx, chIdx, chatObj, charObj);
+                const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj, charObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: chIdx,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'delete_message',
+                    chatObj,
+                });
                 const prefix = `${(charObj && charObj.chaId) || cIdx}:${(chatObj && chatObj.id) || chIdx}:`;
                 delete swipeHistory[`${prefix}${mIdx}`];
                 for (let k = mIdx + 1; k < prevLen; k++) {
@@ -9526,7 +9668,16 @@
                     const prevLen = chatObj.message.length;
                     if (mIdx >= prevLen - 1) return;
                     chatObj.message.splice(mIdx + 1);
-                    await writeChatVerified(cIdx, chIdx, chatObj, charObj);
+                    const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj, charObj);
+                    queuePendingJournalCommit({
+                        charIndex: cIdx,
+                        chatIndex: chIdx,
+                        chaId: persistInfo.chaId,
+                        charName: persistInfo.charName,
+                        persistedToDisk: persistInfo.persistedToDisk,
+                        source: 'truncate_chat',
+                        chatObj,
+                    });
                     const prefix = `${(charObj && charObj.chaId) || cIdx}:${(chatObj && chatObj.id) || chIdx}:`;
                     let swDirty = false;
                     for (let k = mIdx + 1; k < prevLen; k++) {
@@ -9557,7 +9708,16 @@
                 const nextIdx = (entry.index + delta + entry.swipes.length) % entry.swipes.length;
                 entry.index = nextIdx;
                 chatObj.message[mIdx].data = String(entry.swipes[nextIdx] || '');
-                await writeChatVerified(cIdx, chIdx, chatObj, charObj);
+                const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj, charObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: chIdx,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'swipe_message',
+                    chatObj,
+                });
                 await saveSwipeHistory();
                 return;
             }
@@ -9576,7 +9736,16 @@
                 const key = makeSwipeKey(charObj, cIdx, chatObj, chIdx, mIdx);
                 recordSwipeVersion(key, prevData, newData);
                 chatObj.message[mIdx].data = newData;
-                await writeChatVerified(cIdx, chIdx, chatObj, charObj);
+                const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj, charObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: chIdx,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'replace_message_with_swipe',
+                    chatObj,
+                });
                 await saveSwipeHistory();
                 return;
             }
@@ -9616,6 +9785,21 @@
                             await risuai.setChatToIndex(cIdx, chIdx, afterChat);
                         }
                         await saveSwipeHistory();
+                        try {
+                            const finalChat = await risuai.getChatFromIndex(cIdx, chIdx);
+                            if (finalChat && Array.isArray(finalChat.message)) {
+                                const persistInfo = await trackCharPersistence(cIdx, chIdx, finalChat, charObj);
+                                queuePendingJournalCommit({
+                                    charIndex: cIdx,
+                                    chatIndex: chIdx,
+                                    chaId: persistInfo.chaId,
+                                    charName: persistInfo.charName,
+                                    persistedToDisk: persistInfo.persistedToDisk,
+                                    source: 'pc_native_reroll',
+                                    chatObj: finalChat,
+                                });
+                            }
+                        } catch (_) {}
                     } catch (err) {
                         try {
                             const fallbackChat = await risuai.getChatFromIndex(cIdx, chIdx);
@@ -9652,7 +9836,16 @@
                     if (p.enabled) set.add(modId);
                     else set.delete(modId);
                     chatObj.modules = Array.from(set);
-                    await writeChatVerified(cIdx, chIdx, chatObj);
+                    const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: chIdx,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'toggle_module',
+                    chatObj,
+                });
                 } else {
                     const db = await risuai.getDatabase(['enabledModules']);
                     if (!db) return;
@@ -9733,7 +9926,16 @@
                         }
                     } catch (_) {}
                 }
-                await writeChatVerified(cIdx, chIdx, chatObj);
+                const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: chIdx,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'set_local_toggle_mode',
+                    chatObj,
+                });
                 return;
             }
 
@@ -9767,7 +9969,16 @@
                 } else {
                     chatObj.scriptstate['$' + cleanKey] = String(p.value);
                 }
-                await writeChatVerified(cIdx, chIdx, chatObj);
+                const persistInfo = await writeChatVerified(cIdx, chIdx, chatObj);
+                queuePendingJournalCommit({
+                    charIndex: cIdx,
+                    chatIndex: chIdx,
+                    chaId: persistInfo.chaId,
+                    charName: persistInfo.charName,
+                    persistedToDisk: persistInfo.persistedToDisk,
+                    source: 'set_chat_var',
+                    chatObj,
+                });
                 return;
             }
 
@@ -9970,23 +10181,31 @@
             return cachedLocalPluginStore;
         }
 
+        const isProtectedBridgeStorageKey = (rawKey) => {
+            const k = String(rawKey ?? '');
+            return k === STORAGE_KEY || k.startsWith('risustand_') || k.startsWith('__rs_bridge_');
+        };
+
         async function executeHostRpcCall(op, args) {
             const a = Array.isArray(args) ? args : [];
             const kindOp = String(op || '');
 
-            // 1) Shared RisuAI pluginStorage singleton
+            // 1) Shared RisuAI pluginStorage singleton (protect RisuStand bridge config, token, and WAL keys)
             if (kindOp === 'pluginStorage.getItem') {
-                return risuai.pluginStorage && risuai.pluginStorage.getItem ? await risuai.pluginStorage.getItem(String(a[0] ?? '')) : null;
+                const key = String(a[0] ?? '');
+                if (isProtectedBridgeStorageKey(key)) return null;
+                const val = risuai.pluginStorage && risuai.pluginStorage.getItem ? await risuai.pluginStorage.getItem(key) : null;
+                return val === undefined ? null : val;
             }
             if (kindOp === 'pluginStorage.getMany') {
                 const out = {};
-                const ks = Array.isArray(a[0]) ? [...new Set(a[0].map((k) => String(k ?? '')))] : [];
+                const ks = Array.isArray(a[0]) ? [...new Set(a[0].map((k) => String(k ?? '')).filter((k) => !isProtectedBridgeStorageKey(k)))] : [];
                 if (risuai.pluginStorage && risuai.pluginStorage.getItem) {
                     const CHUNK = 16;
                     for (let i = 0; i < ks.length; i += CHUNK) {
                         const slice = ks.slice(i, i + CHUNK);
                         const vals = await Promise.all(slice.map((k) => risuai.pluginStorage.getItem(k).catch(() => null)));
-                        for (let j = 0; j < slice.length; j++) out[slice[j]] = vals[j];
+                        for (let j = 0; j < slice.length; j++) out[slice[j]] = vals[j] === undefined ? null : vals[j];
                     }
                 }
                 return out;
@@ -9995,7 +10214,9 @@
                 if (!risuai.pluginStorage || typeof risuai.pluginStorage.setItem !== 'function') {
                     throw new Error('risuai.pluginStorage unavailable');
                 }
-                await risuai.pluginStorage.setItem(String(a[0] ?? ''), a[1]);
+                const key = String(a[0] ?? '');
+                if (isProtectedBridgeStorageKey(key)) throw new Error('Protected pluginStorage key');
+                await risuai.pluginStorage.setItem(key, a[1]);
                 return true;
             }
             if (kindOp === 'pluginStorage.setMany') {
@@ -10004,7 +10225,11 @@
                 }
                 const pairs = Array.isArray(a[0]) ? a[0] : [];
                 for (const pair of pairs) {
-                    if (Array.isArray(pair)) await risuai.pluginStorage.setItem(String(pair[0] ?? ''), pair[1]);
+                    if (Array.isArray(pair)) {
+                        const key = String(pair[0] ?? '');
+                        if (isProtectedBridgeStorageKey(key)) continue;
+                        await risuai.pluginStorage.setItem(key, pair[1]);
+                    }
                 }
                 return true;
             }
@@ -10012,27 +10237,30 @@
                 if (!risuai.pluginStorage || typeof risuai.pluginStorage.removeItem !== 'function') {
                     throw new Error('risuai.pluginStorage unavailable');
                 }
-                await risuai.pluginStorage.removeItem(String(a[0] ?? ''));
+                const key = String(a[0] ?? '');
+                if (isProtectedBridgeStorageKey(key)) return true;
+                await risuai.pluginStorage.removeItem(key);
                 return true;
             }
             if (kindOp === 'pluginStorage.clear') {
-                if (!risuai.pluginStorage || typeof risuai.pluginStorage.clear !== 'function') {
+                if (!risuai.pluginStorage || typeof risuai.pluginStorage.removeItem !== 'function') {
                     throw new Error('risuai.pluginStorage unavailable');
                 }
-                await risuai.pluginStorage.clear();
+                const ks = (await readStoreKeys(risuai.pluginStorage)).filter((k) => !isProtectedBridgeStorageKey(k));
+                for (const k of ks) {
+                    await risuai.pluginStorage.removeItem(k);
+                }
                 return true;
             }
             if (kindOp === 'pluginStorage.keys') {
-                return await readStoreKeys(risuai.pluginStorage);
+                return (await readStoreKeys(risuai.pluginStorage)).filter((k) => !isProtectedBridgeStorageKey(k));
             }
             if (kindOp === 'pluginStorage.key') {
-                const ps = risuai.pluginStorage;
-                if (ps && typeof ps.key === 'function') return await ps.key(Number(a[0] || 0));
-                const ks = await readStoreKeys(ps);
+                const ks = (await readStoreKeys(risuai.pluginStorage)).filter((k) => !isProtectedBridgeStorageKey(k));
                 return ks[Number(a[0] || 0)] ?? null;
             }
             if (kindOp === 'pluginStorage.length') {
-                return await readStoreLength(risuai.pluginStorage);
+                return (await readStoreKeys(risuai.pluginStorage)).filter((k) => !isProtectedBridgeStorageKey(k)).length;
             }
 
             // 2) Shared safeLocalStorage (falls back to prefixed pluginStorage if unavailable)
@@ -10151,7 +10379,9 @@
                         namespace: String(m.namespace || ''),
                         lowLevelAccess: Boolean(m.lowLevelAccess),
                         trigger: Array.isArray(m.trigger) ? m.trigger : [],
-                        regex: Array.isArray(m.regex) ? m.regex : [],
+                        regex: Array.isArray(m.regex) ? m.regex : (Array.isArray(m.customScripts) ? m.customScripts : []),
+                        customScripts: Array.isArray(m.customScripts) ? m.customScripts : [],
+                        defaultVariables: (m.defaultVariables && typeof m.defaultVariables === 'object') ? m.defaultVariables : {},
                         assets: Array.isArray(m.assets) ? m.assets : [],
                         customModuleToggle: String(m.customModuleToggle || ''),
                     };
@@ -10299,6 +10529,11 @@
             if (kindOp === 'db.reloadPcPlugins') {
                 cachedPcPluginsList = null;
                 cachedPcPluginsAt = 0;
+                try {
+                    if (hasWalStorageBackend()) {
+                        await risuai.pluginStorage.setItem(CHAT_WAL_RELOAD_MARKER_KEY, String(Date.now()));
+                    }
+                } catch (_) {}
                 setTimeout(() => {
                     try {
                         if (typeof risuai.loadPlugins === 'function') {
@@ -10595,6 +10830,7 @@
                 }
                 const triggerEvent = pendingTriggerEvent;
     
+                const commitBatch = Array.from(pendingJournalCommits.values());
                 const res = await risuai.nativeFetch(endpoint, {
                     method: 'POST',
                     headers: {
@@ -10609,6 +10845,7 @@
                         pcCharIndex: pcPersistNow.pcCharIdx,
                         pcCharId: pcPersistNow.pcCharId,
                         unpersistedChars: Array.from(unpersistedChars.values()),
+                        journalCommits: commitBatch,
                         catalog: catRes ? catRes.catalog : null,
                         snapshot: snapRes ? snapRes.snapshot : null,
                         triggerEvent,
@@ -10619,6 +10856,12 @@
                 if (!res || !res.ok) {
                     lastStatus = `연결 오류 (HTTP ${res ? res.status : '?'})`;
                     return;
+                }
+                for (const jc of commitBatch) {
+                    const cur = pendingJournalCommits.get(jc.key);
+                    if (cur && cur.updatedAt === jc.updatedAt) {
+                        pendingJournalCommits.delete(jc.key);
+                    }
                 }
                 if (catRes && catRes.catalog) lastCatalogSig = catRes.sig;
                 if (snapRes && snapRes.snapshot) lastSnapSig = snapRes.sig;
@@ -10841,6 +11084,26 @@
         }, '📡', 'html');
     
         const remoteChatOutputListener = async () => {
+            try {
+                const pcCharIdx = await risuai.getCurrentCharacterIndex();
+                const pcChatIdx = pcCharIdx >= 0 ? await risuai.getCurrentChatIndex() : -1;
+                if (pcCharIdx >= 0 && pcChatIdx >= 0) {
+                    const charObj = await risuai.getCharacterFromIndex(pcCharIdx).catch(() => null);
+                    const chatObj = await risuai.getChatFromIndex(pcCharIdx, pcChatIdx).catch(() => null);
+                    if (chatObj && Array.isArray(chatObj.message)) {
+                        const persistInfo = await trackCharPersistence(pcCharIdx, pcChatIdx, chatObj, charObj);
+                        queuePendingJournalCommit({
+                            charIndex: pcCharIdx,
+                            chatIndex: pcChatIdx,
+                            chaId: persistInfo.chaId,
+                            charName: persistInfo.charName,
+                            persistedToDisk: persistInfo.persistedToDisk,
+                            source: 'pc_chat_output',
+                            chatObj,
+                        });
+                    }
+                }
+            } catch (_) {}
             lastSnapSig = '';
             lastCatalogSig = '';
             setTimeout(() => pollOnce(true), 250);

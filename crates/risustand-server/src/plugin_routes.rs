@@ -924,7 +924,12 @@ pub(crate) async fn resolve_plugin_asset_token_url(
     if tok.is_empty() {
         return String::new();
     }
-    if tok.len() > 12 && tok[..10].eq_ignore_ascii_case("[[RSASSET:") && tok.ends_with("]]") {
+    if tok.len() > 12
+        && tok
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("[[RSASSET:"))
+        && tok.ends_with("]]")
+    {
         let key = &tok[10..tok.len() - 2];
         return base_snap
             .and_then(|s| s.get("assetMap"))
@@ -1421,7 +1426,10 @@ fn strip_mustache_tag_ci<'a>(raw: &'a str, prefixes: &[&str]) -> Option<&'a str>
     let inner = &trimmed[2..trimmed.len() - 2];
     for p in prefixes {
         let prefix = format!("{p}::");
-        if inner.len() >= prefix.len() && inner[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        if inner
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+        {
             return Some(inner[prefix.len()..].trim());
         }
     }

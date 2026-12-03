@@ -123,15 +123,21 @@ pub fn join_provider_endpoint(base: &str, endpoint_path: &str) -> String {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    let mut overlap = String::new();
+    let clean_path = if segments.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+    let mut overlap_len = 0usize;
     for count in (1..=segments.len()).rev() {
         let candidate = format!("/{}", segments[..count].join("/"));
         if base_lower.ends_with(&candidate.to_ascii_lowercase()) {
-            overlap = candidate;
+            overlap_len = candidate.len();
             break;
         }
     }
-    let joined = format!("{raw_base}{}", &normalized_path[overlap.len()..]);
+    let suffix = clean_path.get(overlap_len..).unwrap_or("");
+    let joined = format!("{raw_base}{suffix}");
     if query_part.is_empty() {
         joined
     } else {
@@ -439,6 +445,10 @@ mod tests {
             "z-ai-coding"
         );
         assert_eq!(detect_provider_preset_id("", "anthropic", ""), "claude");
+        assert_eq!(
+            join_provider_endpoint("https://example.com", "//한글경로/models"),
+            "https://example.com/한글경로/models"
+        );
     }
 
     #[test]

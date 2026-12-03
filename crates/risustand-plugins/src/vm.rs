@@ -13,9 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce};
 use base64::Engine as _;
-use flate2::write::{
-    DeflateDecoder, DeflateEncoder, GzDecoder, GzEncoder, ZlibDecoder, ZlibEncoder,
-};
+use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::Compression;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use hmac::{Hmac, Mac};
@@ -529,8 +527,8 @@ fn native_crypto_pbkdf2<'js>(
     iterations: f64,
     out_len: f64,
 ) -> rquickjs::Result<TypedArray<'js, u8>> {
-    let iters = iterations.clamp(1.0, 10_000_000.0) as u32;
-    let len = out_len.clamp(0.0, (1024 * 1024) as f64) as usize;
+    let iters = iterations.clamp(1.0, 1_000_000.0) as u32;
+    let len = out_len.clamp(0.0, (64 * 1024) as f64) as usize;
     let pw = extract_u8_vec(&password);
     let salt_b = extract_u8_vec(&salt);
     let mut dk = Vec::with_capacity(len);
@@ -674,24 +672,36 @@ fn native_decompress<'js>(
     fmt: String,
     data: QjsVal<'js>,
 ) -> rquickjs::Result<TypedArray<'js, u8>> {
+    use std::io::Read;
+    const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
     let d = extract_u8_vec(&data);
-    let out = match fmt.as_str() {
+    let mut out = Vec::new();
+    let ok = match fmt.as_str() {
         "deflate" => {
-            let mut dec = ZlibDecoder::new(Vec::new());
-            let _ = dec.write_all(&d);
-            dec.finish().unwrap_or_default()
+            flate2::read::ZlibDecoder::new(&d[..])
+                .take((MAX_DECOMPRESSED_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+                .is_ok()
+                && out.len() <= MAX_DECOMPRESSED_BYTES
         }
         "deflate-raw" => {
-            let mut dec = DeflateDecoder::new(Vec::new());
-            let _ = dec.write_all(&d);
-            dec.finish().unwrap_or_default()
+            flate2::read::DeflateDecoder::new(&d[..])
+                .take((MAX_DECOMPRESSED_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+                .is_ok()
+                && out.len() <= MAX_DECOMPRESSED_BYTES
         }
         _ => {
-            let mut dec = GzDecoder::new(Vec::new());
-            let _ = dec.write_all(&d);
-            dec.finish().unwrap_or_default()
+            flate2::read::GzDecoder::new(&d[..])
+                .take((MAX_DECOMPRESSED_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+                .is_ok()
+                && out.len() <= MAX_DECOMPRESSED_BYTES
         }
     };
+    if !ok {
+        out.clear();
+    }
     TypedArray::new(ctx, out)
 }
 

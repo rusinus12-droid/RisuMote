@@ -27,7 +27,12 @@ use crate::types::{
     StandaloneOocInput,
 };
 
-pub const LEAVE_PRESET_ID: &str = "preset-leave-r1.1";
+pub const LEAVE_PRESET_ID: &str = "preset-leave-r1.2";
+pub const LEGACY_LEAVE_PRESET_IDS: &[&str] = &["preset-leave-r1.1"];
+
+pub fn is_leave_preset_id(id: &str) -> bool {
+    id == LEAVE_PRESET_ID || LEGACY_LEAVE_PRESET_IDS.contains(&id)
+}
 
 fn value_to_string(v: &Value) -> String {
     match v {
@@ -226,7 +231,7 @@ pub fn build_direct_prompt_messages(input: &DirectPromptInput<'_>) -> Vec<Prompt
 
     let eff_direct_id = match input.preset {
         None => "off".to_string(),
-        Some(p) if p.id == LEAVE_PRESET_ID => "bundled:leave".to_string(),
+        Some(p) if is_leave_preset_id(&p.id) => "bundled:leave".to_string(),
         Some(p) if !p.id.is_empty() => format!("custom:{}", p.id),
         Some(_) if !input.config_direct_preset_id.is_empty() => {
             input.config_direct_preset_id.to_string()
@@ -1313,8 +1318,8 @@ mod tests {
         let ko_msgs = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "1")]);
         let ko_sys = join_sys(&ko_msgs);
         assert!(ko_sys.contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"));
-        assert!(ko_sys.contains("per-character situational outlook"));
-        assert!(ko_sys.contains("situational outlook response"));
+        assert!(ko_sys.contains("per-cast outlook"));
+        assert!(ko_sys.contains("outlook & inertia"));
         assert!(ko_sys.contains("• 국면:"));
         assert!(!ko_sys.contains("{{#if"));
         assert!(!ko_sys.contains("{{/if}}"));
@@ -1323,8 +1328,8 @@ mod tests {
         // 2) Pipeline Mode 2
         let m2_msgs = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "2")]);
         let m2_sys = join_sys(&m2_msgs);
-        assert!(m2_sys.contains("plus each present character's situational outlook"));
-        assert!(m2_sys.contains("· Situational Appraisal"));
+        assert!(m2_sys.contains("per-cast outlook"));
+        assert!(m2_sys.contains("· Outlook & inertia"));
 
         // 3) EN (output_lang=1) — zero Hangul in Leave system blocks
         let en_msgs = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
@@ -1333,7 +1338,9 @@ mod tests {
         assert!(en_sys.contains("• Outlook:"));
         assert!(!en_sys.contains("• 국면:"));
         assert!(
-            !en_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            !en_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
             "EN Leave system messages leaked Hangul"
         );
 
@@ -1344,7 +1351,9 @@ mod tests {
         assert!(jp_sys.contains("• 局面:"));
         assert!(!jp_sys.contains("• 국면:"));
         assert!(
-            !jp_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            !jp_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
             "JP Leave system messages leaked Hangul"
         );
 
@@ -1356,12 +1365,11 @@ mod tests {
         assert!(!off_sys.contains("• Outlook:"));
         assert!(!off_sys.contains("• 局面:"));
 
-        // 6) GRADIA and OOC modes omit the Sub-AIDE
-        let gradia_msgs = run_case(&[("toggle_gradia_compat_mode", "1")]);
-        assert!(!join_sys(&gradia_msgs).contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"));
-
+        // 6) OOC mode omits the Sub-AIDE
         let ooc_msgs = run_case(&[("toggle_ooc_mode", "1")]);
-        assert!(!join_sys(&ooc_msgs).contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"));
+        assert!(
+            !join_sys(&ooc_msgs).contains("[SUB-AIDE: Situational Appraisal & Outlook Response]")
+        );
     }
 
     #[test]
@@ -1419,29 +1427,33 @@ mod tests {
         let ko_sys = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "1")]);
         assert!(ko_sys.contains("Deep Oral / Throat Obstruction (irrumatio"));
         assert!(ko_sys.contains("Lip-Locked Kiss"));
-        assert!(ko_sys.contains("ORAL & SPEECH PHYSICS LOCK (RECENCY CHECK)"));
+        assert!(ko_sys.contains("ORAL & SPEECH PHYSICS LOCK:"));
         assert!(ko_sys.contains("목구멍 깊숙이 밀어 넣자"));
         assert!(!ko_sys.contains("{{#if"));
         assert!(!ko_sys.contains("{{/if}}"));
 
         let en_sys = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
-        assert!(en_sys.contains("ORAL & SPEECH PHYSICS LOCK (RECENCY CHECK)"));
+        assert!(en_sys.contains("ORAL & SPEECH PHYSICS LOCK:"));
         assert!(en_sys.contains("While thrusting deep down her throat"));
         assert!(
-            !en_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            !en_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
             "EN Leave system messages leaked Hangul"
         );
 
         let jp_sys = run_case(&[("toggle_output_lang", "2"), ("toggle_pipeline_mode", "1")]);
-        assert!(jp_sys.contains("ORAL & SPEECH PHYSICS LOCK (RECENCY CHECK)"));
+        assert!(jp_sys.contains("ORAL & SPEECH PHYSICS LOCK:"));
         assert!(jp_sys.contains("喉奥まで押し込まれたまま"));
         assert!(
-            !jp_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            !jp_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
             "JP Leave system messages leaked Hangul"
         );
 
         let off_sys = run_case(&[("toggle_sub_dialogue", "0")]);
-        assert!(!off_sys.contains("ORAL & SPEECH PHYSICS LOCK (RECENCY CHECK)"));
+        assert!(!off_sys.contains("ORAL & SPEECH PHYSICS LOCK:"));
         assert!(!off_sys.contains("[SUB-AIDE: Dialogue & Speechcraft]"));
     }
 
@@ -1517,7 +1529,11 @@ mod tests {
                 "missing female climax rule for lang={lang}"
             );
             assert!(
-                sys.contains("group/threesome/MFM/FFM/gangbang/orgy/double-penetration"),
+                sys.contains("Adversarial, Grudge & Power-Reversal Intimacy"),
+                "missing adversarial intimacy rule for lang={lang}"
+            );
+            assert!(
+                sys.contains("multi-partner/group/3P/MFM/FFM/gangbang/DP"),
                 "missing group clause in recency lock for lang={lang}"
             );
             if lang == "1" || lang == "2" {
@@ -1591,45 +1607,407 @@ mod tests {
         let ko_sys = run_case("0");
         assert!(ko_sys.contains("Timestamp Drift Override"));
         assert!(ko_sys.contains("Past-Event Actor/Target Fidelity"));
+        assert!(ko_sys.contains("Hostile / Captor Register Separation"));
         assert!(ko_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
-        assert!(ko_sys.contains("Calendar Date + Story-Day Format (Always Anchored)"));
+        assert!(ko_sys.contains("Calendar System, Weekday & Story-Day Format (Always Anchored)"));
         assert!(ko_sys.contains("Recalled Past-Event Distance Cap"));
         assert!(ko_sys.contains("Off-Screen Overnight Rest Default"));
-        assert!(ko_sys.contains("Prior-Turn HUD Carryover Override"));
-        assert!(ko_sys.contains("TIME & ELAPSED-CLOCK LOCK (RECENCY CHECK)"));
-        assert!(ko_sys.contains("[YYYY.MM.DD (N일차) · 시각 (직전 대비 +경과)]"));
-        assert!(ko_sys.contains("라벨 '억결' 원형 유지"));
+        assert!(ko_sys.contains("Prior-Turn HUD & Card-Status Carryover Override"));
+        assert!(ko_sys.contains("TIME, CALENDAR & REST LOCK:"));
+        assert!(ko_sys.contains("[YYYY.MM.DD (요일 · N일차) 또는 작중 역법 날짜 (요일/주기 · N일차) · 시각 (직전 대비 +경과)]"));
+        assert!(ko_sys.contains("라벨 '억결' 고정"));
         assert!(!ko_sys.contains("{{#if"));
         assert!(!ko_sys.contains("{{/if}}"));
 
         let en_sys = run_case("1");
         assert!(en_sys.contains("Timestamp Drift Override"));
         assert!(en_sys.contains("Past-Event Actor/Target Fidelity"));
+        assert!(en_sys.contains("Hostile / Captor Register Separation"));
         assert!(en_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
-        assert!(en_sys.contains("Calendar Date + Story-Day Format (Always Anchored)"));
+        assert!(en_sys.contains("Calendar System, Weekday & Story-Day Format (Always Anchored)"));
         assert!(en_sys.contains("Recalled Past-Event Distance Cap"));
         assert!(en_sys.contains("Off-Screen Overnight Rest Default"));
-        assert!(en_sys.contains("Prior-Turn HUD Carryover Override"));
-        assert!(en_sys.contains("TIME & ELAPSED-CLOCK LOCK (RECENCY CHECK)"));
-        assert!(en_sys.contains("[YYYY.MM.DD (Day N) · Time (+elapsed since prev turn)]"));
+        assert!(en_sys.contains("Prior-Turn HUD & Card-Status Carryover Override"));
+        assert!(en_sys.contains("TIME, CALENDAR & REST LOCK:"));
+        assert!(en_sys.contains(
+            "[YYYY.MM.DD (Weekday · Day N) or In-World Date (Cycle · Day N) · Time (+elapsed)]"
+        ));
         assert!(
-            !en_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            !en_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
             "EN Leave system messages leaked Hangul"
         );
 
         let jp_sys = run_case("2");
         assert!(jp_sys.contains("Timestamp Drift Override"));
         assert!(jp_sys.contains("Past-Event Actor/Target Fidelity"));
+        assert!(jp_sys.contains("Hostile / Captor Register Separation"));
         assert!(jp_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
-        assert!(jp_sys.contains("Calendar Date + Story-Day Format (Always Anchored)"));
+        assert!(jp_sys.contains("Calendar System, Weekday & Story-Day Format (Always Anchored)"));
         assert!(jp_sys.contains("Recalled Past-Event Distance Cap"));
         assert!(jp_sys.contains("Off-Screen Overnight Rest Default"));
-        assert!(jp_sys.contains("Prior-Turn HUD Carryover Override"));
-        assert!(jp_sys.contains("TIME & ELAPSED-CLOCK LOCK (RECENCY CHECK)"));
-        assert!(jp_sys.contains("[YYYY.MM.DD (N日目) · 時刻 (前回比 +経過)]"));
+        assert!(jp_sys.contains("Prior-Turn HUD & Card-Status Carryover Override"));
+        assert!(jp_sys.contains("TIME, CALENDAR & REST LOCK:"));
+        assert!(jp_sys.contains("[YYYY.MM.DD (曜日 · N日目) または作中暦日付 (曜日/周期 · N日目) · 時刻 (前回比 +経過)]"));
         assert!(
-            !jp_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            !jp_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
             "JP Leave system messages leaked Hangul"
         );
+    }
+
+    #[test]
+    fn leave_preset_memory_backend_order_and_no_gradia() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        assert!(
+            !preset
+                .effective_toggle_syntax()
+                .contains("gradia_compat_mode"),
+            "gradia_compat_mode toggle must be removed"
+        );
+        assert!(
+            preset.effective_toggle_syntax().contains(
+                "memory_backend=장기기억 연동 (기본: ARAYA)=select=ARAYA (기본 · 단독 장기기억),RisuAI 기본 장기기억 (Hypa · SupaMemory),끔 / 기타 장기기억 (외부 플러그인 · 미사용),LIB 레거시 (LIBRA · HAYAKU · Flashback)"
+            ),
+            "memory_backend select options must match 1. ARAYA 2. Hypa 3. Off/Generic 4. LIB Legacy"
+        );
+        assert!(
+            !preset
+                .effective_default_variables()
+                .contains("toggle_gradia_compat_mode"),
+            "toggle_gradia_compat_mode default must be removed"
+        );
+        assert!(
+            preset
+                .effective_default_variables()
+                .contains("toggle_memory_backend=0"),
+            "toggle_memory_backend default must be 0 (ARAYA)"
+        );
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Bomi".to_string(),
+            char_context: Some(CharContext {
+                name: "Bomi".into(),
+                desc: "College student.".into(),
+                persona_name: "Puding".into(),
+                persona_prompt: "Neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Hello.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |mem: Option<&str>, lang: &str| -> String {
+            let mut remote = BTreeMap::new();
+            remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            if let Some(m) = mem {
+                remote.insert("toggle_memory_backend".to_string(), m.to_string());
+            }
+            let built = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Next turn.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-chat",
+                ..Default::default()
+            });
+            built
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for m in [None, Some("0")] {
+            let sys = run_case(m, "0");
+            assert!(sys.contains("[EXTERNAL MEMORY BLOCK — ARAYA STANDALONE MEMORY GUIDE]"));
+            assert!(sys.contains("[ARAYA.memory]"));
+            assert!(!sys.contains("LIB LEGACY"));
+            assert!(!sys.to_ascii_lowercase().contains("gradia"));
+        }
+
+        let hypa = run_case(Some("1"), "0");
+        assert!(hypa.contains("RISUAI NATIVE MEMORY (HYPAMEMORY / SUPAMEMORY)"));
+        assert!(!hypa.contains("[ARAYA.memory]"));
+        assert!(!hypa.to_ascii_lowercase().contains("gradia"));
+
+        let generic = run_case(Some("2"), "0");
+        assert!(generic.contains("GENERIC / EXTERNAL MEMORY"));
+        assert!(!generic.contains("[ARAYA.memory]"));
+        assert!(!generic.to_ascii_lowercase().contains("gradia"));
+
+        let lib = run_case(Some("3"), "0");
+        assert!(lib.contains("LIB LEGACY (LIBRA · HAYAKU · FLASHBACK)"));
+        assert!(!lib.contains("[ARAYA.memory]"));
+        assert!(!lib.to_ascii_lowercase().contains("gradia"));
+
+        for m in ["0", "1", "2", "3"] {
+            for lang in ["1", "2"] {
+                let sys = run_case(Some(m), lang);
+                assert!(!sys.to_ascii_lowercase().contains("gradia"));
+                assert!(
+                    !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                    "mem={m} lang={lang} Leave system messages leaked Hangul"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leave_preset_rp_agency_recency_lock_and_anti_pingpong() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "한봄이".to_string(),
+            char_context: Some(CharContext {
+                name: "한봄이".into(),
+                desc: "Neighbor across the hall.".into(),
+                persona_name: "푸딩".into(),
+                persona_prompt: "Friendly neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("봄이가 천천히 눈을 떴다.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |writing_mode: &str, lang: &str| -> String {
+            let mut remote = BTreeMap::new();
+            remote.insert("toggle_writing_mode".to_string(), writing_mode.to_string());
+            remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            let built = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "괜찮아?",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-v4.1-flash:1017-cloud",
+                ..Default::default()
+            });
+            built
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1) RP Mode KO (writing_mode=0, lang=0)
+        let rp_ko = run_case("0", "0");
+        assert!(rp_ko.contains("Prior-Turn Impersonation Carryover Override"));
+        assert!(rp_ko.contains("RP USER AGENCY LOCK:"));
+        assert!(rp_ko.contains("Speaker Clarity & Anti-Ping-Pong Banter"));
+        assert!(rp_ko.contains("SPEAKER CLARITY LOCK:"));
+        assert!(!rp_ko.contains("{{#if"));
+        assert!(!rp_ko.contains("{{/if}}"));
+
+        // 2) Novel Mode KO (writing_mode=1, lang=0)
+        let novel_ko = run_case("1", "0");
+        assert!(novel_ko.contains("LEAVE NOVEL MODE"));
+        assert!(novel_ko.contains("SPEAKER CLARITY LOCK:"));
+        assert!(!novel_ko.contains("RP USER AGENCY LOCK:"));
+        assert!(!novel_ko.contains("{{#if"));
+        assert!(!novel_ko.contains("{{/if}}"));
+
+        // 3) EN (lang=1) & JP (lang=2) in RP Mode -> contain both locks & ZERO Hangul in system text
+        for lang in ["1", "2"] {
+            // Use neutral English char/persona names so [CHARACTER] slot checks only preset Hangul leaks
+            let mut remote = BTreeMap::new();
+            remote.insert("toggle_writing_mode".to_string(), "0".to_string());
+            remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            let neutral_snap = PromptSnapshot {
+                char_index: Some(0),
+                char_name: "Bomi".to_string(),
+                char_context: Some(CharContext {
+                    name: "Bomi".into(),
+                    desc: "Neighbor across the hall.".into(),
+                    persona_name: "Puding".into(),
+                    persona_prompt: "Friendly neighbor.".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let neutral_history = vec![ChatHistoryMessage {
+                index: Some(0),
+                role: "char".into(),
+                raw: Some("Bomi opened her eyes.".into()),
+                chat_id: Some("c0".into()),
+                ..Default::default()
+            }];
+            let built = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&neutral_snap),
+                history_messages: &neutral_history,
+                user_text: "Are you okay?",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-v4.1-flash:1017-cloud",
+                ..Default::default()
+            });
+            let sys = built
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(sys.contains("RP USER AGENCY LOCK:"));
+            assert!(sys.contains("SPEAKER CLARITY LOCK:"));
+            assert!(
+                !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                "lang={lang} Leave system messages leaked Hangul"
+            );
+        }
+    }
+
+    #[test]
+    fn leave_preset_patched_lite_defaults_ooc_null_safe_and_lib_hud_suppression() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let regex_arr = decoded
+            .get("regex")
+            .and_then(|v| v.as_array())
+            .expect("regex array present")
+            .clone();
+        let ooc_rx = &regex_arr[5];
+        assert_eq!(ooc_rx.get("flag").and_then(|v| v.as_str()), Some("gsi"));
+        assert!(ooc_rx
+            .get("out")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("white-space:pre-line;")));
+
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        assert!(
+            preset
+                .effective_default_variables()
+                .contains("toggle_ooc_mode=0"),
+            "default variables must include toggle_ooc_mode=0"
+        );
+        assert!(
+            preset
+                .effective_default_variables()
+                .contains("toggle_sub_intimacy=1"),
+            "default variables must include toggle_sub_intimacy=1"
+        );
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Bomi".to_string(),
+            char_context: Some(CharContext {
+                name: "Bomi".into(),
+                desc: "Neighbor.".into(),
+                persona_name: "Puding".into(),
+                persona_prompt: "Friend.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Hello.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        // 1) Null-safe OOC check: toggle_ooc_mode="null" stays in normal narrative mode
+        let mut null_remote = BTreeMap::new();
+        null_remote.insert("toggle_ooc_mode".to_string(), "null".to_string());
+        let null_msgs = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &history,
+            user_text: "Walk in.",
+            staged_user_chat_id: "u1",
+            remote_toggle_values: Some(&null_remote),
+            config_direct_preset_id: LEAVE_PRESET_ID,
+            model_name: "claude-3-7-sonnet",
+            ..Default::default()
+        });
+        let null_sys = null_msgs
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(null_sys.contains("[LEAVE ENGINE — OUTPUT CONTRACT & BASE QUALITY FLOOR]"));
+        assert!(!null_sys.contains("[LIBRARIAN_OOC_MODE:ACTIVE]"));
+
+        // 2) LIB Legacy (toggle_memory_backend=3) suppresses Leave HUD across KO/EN/JP
+        for lang in ["0", "1", "2"] {
+            let mut lib_remote = BTreeMap::new();
+            lib_remote.insert("toggle_memory_backend".to_string(), "3".to_string());
+            lib_remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            let lib_msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Next beat.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&lib_remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-chat",
+                ..Default::default()
+            });
+            let lib_sys = lib_msgs
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                lib_sys.contains("STEP 2 — LEAVE HUD: Disabled for this session (skip Leave HUD)."),
+                "missing HUD skip notice for lang={lang}"
+            );
+            assert!(!lib_sys.contains("STATE HUD CARD:"));
+            assert!(!lib_sys.contains("📖 Leave HUD"));
+            if lang == "1" || lang == "2" {
+                assert!(
+                    !lib_sys
+                        .chars()
+                        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                    "LIB backend lang={lang} leaked Hangul"
+                );
+            }
+        }
     }
 }

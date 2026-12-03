@@ -16,7 +16,8 @@ use risustand_core::config::{
     TtsConfig,
 };
 use risustand_core::security::{
-    extract_request_token, is_loopback_address, is_trusted_origin, safe_token_equal,
+    extract_request_token, is_loopback_address, is_loopback_host_header, is_trusted_origin,
+    safe_token_equal,
 };
 use risustand_media::{normalize_image_gen_config, normalize_tts_config};
 use risustand_router::llm::{call_llm_non_stream, start_openai_passthrough, LlmCallOptions};
@@ -38,7 +39,18 @@ use crate::routes::{
 };
 use crate::state::{now_ms, random_hex, AppState};
 
-fn require_proxy_auth(
+fn has_forwarded_headers(headers: &HeaderMap) -> bool {
+    const FORWARD_HEADERS: &[&str] = &[
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+        "cf-connecting-ip",
+    ];
+    FORWARD_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+pub(crate) fn require_proxy_auth(
     state: &AppState,
     req_headers: &HeaderMap,
     peer: &PeerIp,
@@ -59,13 +71,16 @@ fn require_proxy_auth(
     );
     let origin = header_str(req_headers, "origin");
     let host = header_str(req_headers, "host");
+    let local_direct_exempt = is_loopback_address(ip)
+        && is_loopback_host_header(host)
+        && !has_forwarded_headers(req_headers);
 
     if !provided.is_empty() {
         if safe_token_equal(&provided, &state.token) {
             state.auth_limiter.reset(ip);
             return Ok(());
         }
-        if is_loopback_address(ip) {
+        if local_direct_exempt {
             if let Some(orig) = origin {
                 if !is_trusted_origin(Some(orig), host) {
                     return Err(json_response(
@@ -85,7 +100,7 @@ fn require_proxy_auth(
         ));
     }
 
-    if is_loopback_address(ip) {
+    if local_direct_exempt {
         if let Some(orig) = origin {
             if !is_trusted_origin(Some(orig), host) {
                 return Err(json_response(
@@ -659,6 +674,13 @@ pub(crate) async fn post_router_models(
         }
     };
 
+    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+    let provider_type = body
+        .get("providerType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let base_url = body.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("");
+
     let mut api_key = body
         .get("apiKey")
         .and_then(|v| v.as_str())
@@ -667,21 +689,61 @@ pub(crate) async fn post_router_models(
         .to_string();
     if api_key.is_empty() {
         let cfg = state.config.read().await;
-        if body.get("target").and_then(|v| v.as_str()) == Some("translator") {
-            api_key = cfg.translator.api_key.clone();
+        let stored_quad = if body.get("target").and_then(|v| v.as_str()) == Some("translator") {
+            Some((
+                cfg.translator.api_key.clone(),
+                cfg.translator.base_url.clone(),
+                String::new(),
+                cfg.translator.provider_type.clone(),
+            ))
         } else if let Some(pid) = body.get("profileId").and_then(|v| v.as_str()) {
-            if let Some(p) = cfg.profiles.iter().find(|p| p.id == pid) {
-                api_key = p.api_key.clone();
+            cfg.profiles.iter().find(|p| p.id == pid).map(|p| {
+                (
+                    p.api_key.clone(),
+                    p.base_url.clone(),
+                    p.provider.clone().unwrap_or_default(),
+                    p.provider_type.clone(),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some((stored_key, stored_url, stored_prov, stored_ptype)) = stored_quad {
+            let trimmed_req_url = base_url.trim();
+            let effective_stored_url = if !stored_url.trim().is_empty() {
+                stored_url.clone()
+            } else {
+                let stored_pid =
+                    detect_provider_preset_id(&stored_prov, &stored_ptype, &stored_url);
+                list_provider_presets()
+                    .into_iter()
+                    .find(|pr| pr.get("id").and_then(Value::as_str) == Some(stored_pid.as_str()))
+                    .and_then(|pr| {
+                        pr.get("endpoint")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default()
+            };
+            let same_origin = trimmed_req_url.is_empty()
+                || match (
+                    risustand_core::security::http_origin_tuple(trimmed_req_url),
+                    risustand_core::security::http_origin_tuple(&effective_stored_url),
+                ) {
+                    (Some(req_o), Some(st_o)) => req_o == st_o,
+                    (None, None) => true,
+                    _ => false,
+                };
+            if !same_origin && !stored_key.is_empty() {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "저장된 API 키를 다른 주소로 전송할 수 없습니다. API 키를 직접 입력해 주세요." }),
+                    &headers,
+                );
             }
+            api_key = stored_key;
         }
     }
-
-    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("");
-    let provider_type = body
-        .get("providerType")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let base_url = body.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("");
 
     match fetch_provider_models(
         state.llm.http(),

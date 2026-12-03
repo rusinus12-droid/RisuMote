@@ -503,10 +503,12 @@ impl<'a> ExprParser<'a> {
     }
 
     fn has_word_keyword(rest: &str, kw: &str) -> bool {
-        if rest.len() < kw.len() {
+        let Some(head) = rest.get(..kw.len()) else {
             return false;
-        }
-        let (head, tail) = rest.split_at(kw.len());
+        };
+        let Some(tail) = rest.get(kw.len()..) else {
+            return false;
+        };
         if !head.eq_ignore_ascii_case(kw) {
             return false;
         }
@@ -2373,5 +2375,15 @@ mod tests {
         let items = [0, 1, 2, 3, 4];
         assert_eq!(slice_chat_range(&items, &json!(-2), &json!("end")), &[3, 4]);
         assert_eq!(slice_chat_range(&items, &json!(1), &json!(-1)), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn expr_parser_handles_unquoted_korean_without_panicking() {
+        let mut ctx = CbsContext::default();
+        let out = eval_preset_cbs(
+            "{{? 활성 == 1}}|{{? 가나다 and 1}}|{{calc::한글}}",
+            &mut ctx,
+        );
+        assert_eq!(out, "0|0|0");
     }
 }

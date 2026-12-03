@@ -130,7 +130,7 @@ fn parse_js_flags(flag_text: &str) -> (String, bool) {
         chars.insert('g');
     }
     let has_no_g = flag_text.contains("<no_g>");
-    let is_global = !has_no_g || chars.contains(&'g');
+    let is_global = !has_no_g;
 
     // `regress` accepts i, m, s, u (strip g, d, v, y).
     let mut regress_flags = String::new();

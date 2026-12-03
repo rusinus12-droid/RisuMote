@@ -1045,6 +1045,7 @@ fn identify_lorebook_culprit(
     None
 }
 
+#[derive(Debug)]
 pub struct PrefixDiffResult {
     pub prefix_match_pct: f64,
     pub diff_seg_idx: isize,
@@ -1163,22 +1164,48 @@ pub fn compute_prefix_diff(
         if prev_tail.is_empty() || prev_tail.len() > 12 {
             return false;
         }
-        if prev_tail.iter().any(|s| s.role == "assistant") {
+        let prev_assts: Vec<(usize, &RequestSegment)> = prev_tail
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.role == "assistant")
+            .collect();
+        if prev_assts.len() > 2 {
             return false;
+        }
+        let prev_first_sys = prev_tail.iter().position(|s| s.kind == "sys_tail");
+        let curr_tail = &curr_segs[d_idx..];
+        for (rel_idx, pa) in &prev_assts {
+            if prev_tail.len() - rel_idx > 3 {
+                return false;
+            }
+            if prev_tail.len() > 3 && !prev_first_sys.is_some_and(|fs| *rel_idx > fs) {
+                return false;
+            }
+            let prev_dist_end = (prev_tail.len() - rel_idx) as isize;
+            let matched = curr_tail.iter().enumerate().any(|(c_rel, ct)| {
+                ct.role == "assistant"
+                    && ct.exact_hash == pa.exact_hash
+                    && c_rel > *rel_idx
+                    && curr_tail.len() - c_rel <= 3
+                    && ((curr_tail.len() - c_rel) as isize - prev_dist_end).abs() <= 1
+            });
+            if !matched {
+                return false;
+            }
         }
         let prev_sys_tails: Vec<&RequestSegment> =
             prev_tail.iter().filter(|s| s.kind == "sys_tail").collect();
         if prev_sys_tails.is_empty() {
             return false;
         }
-        let curr_tail = &curr_segs[d_idx..];
         static AN_RE: OnceLock<Regex> = OnceLock::new();
         static HAYAKU_HEAD_RE: OnceLock<Regex> = OnceLock::new();
         let an_re = AN_RE.get_or_init(|| {
             Regex::with_flags(r"^\[(?:Author's Note|LEAVE AUTHOR'S NOTE)\]", "i").unwrap()
         });
-        let hayaku_head_re =
-            HAYAKU_HEAD_RE.get_or_init(|| Regex::with_flags(r"^\s*\[HAYAKU\b", "i").unwrap());
+        let hayaku_head_re = HAYAKU_HEAD_RE.get_or_init(|| {
+            Regex::with_flags(r"^\s*(?:\[HAYAKU\b|<ARAYA_MEMORY>|<LIBRA_MEMORY>)", "i").unwrap()
+        });
 
         for pt in prev_sys_tails {
             if an_re.find(&pt.text).is_some()
@@ -1229,7 +1256,7 @@ pub fn compute_prefix_diff(
     static MEM_RE: OnceLock<Regex> = OnceLock::new();
     static MACRO_RE: OnceLock<Regex> = OnceLock::new();
     let mem_re = MEM_RE.get_or_init(|| {
-        Regex::with_flags(r"(?:\[LBDATA|<lb-|StatusPanel|Hayaku|Flashback|currentTime|currentDate|\[?Time:|\[?Turn[:\s]|\[?Day\s+\d+|HP:|MP:|호감도|affection)", "i").unwrap()
+        Regex::with_flags(r"(?:\[LBDATA|<lb-|<ARAYA_MEMORY>|<LIBRA_MEMORY>|\[STORY ARCS\]|\[ACTIVE SCENE\]|StatusPanel|Hayaku|Flashback|currentTime|currentDate|\[?Time:|\[?Turn[:\s]|\[?Day\s+\d+|HP:|MP:|호감도|affection)", "i").unwrap()
     });
     let macro_re = MACRO_RE.get_or_init(|| {
         Regex::with_flags(r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2}(?::\d{2})?|\{\{\s*(?:time|date|random|roll|pick|idle_duration)\b)", "i").unwrap()
@@ -1794,5 +1821,206 @@ mod tests {
         );
         assert_eq!(d_bad.cause_code, "system_modified");
         assert!(d_bad.prefix_match_pct < 98.0);
+    }
+
+    #[test]
+    fn tail_shift_recognizes_leave_araya_and_bianca_assistant_prefill() {
+        let bianca_prefill = "I am Bianca — cherished, unhurried, and ready.";
+        let hud_sys = "[HUD]\n## HUD\nEnd every response with <statusdata>.";
+        let final_sys = "[LEAVE BIANCA WORKING POSTURE — FINAL REMINDER]\nStay focused.";
+
+        let s_prev = cg_extract_request_segments(
+            Some(&json!({
+                "messages": [
+                    { "role": "system", "content": "Static system prompt 0" },
+                    { "role": "system", "content": "Static system prompt 1" },
+                    { "role": "user", "content": "Turn 1 user" },
+                    { "role": "assistant", "content": "Turn 1 assistant" },
+                    { "role": "system", "content": "<ARAYA_MEMORY>\n[ACTIVE SCENE]\nNOW: T1\n</ARAYA_MEMORY>" },
+                    { "role": "system", "content": hud_sys },
+                    { "role": "user", "content": "Turn 2 user" },
+                    { "role": "assistant", "content": bianca_prefill },
+                    { "role": "system", "content": final_sys }
+                ]
+            })),
+            &[],
+            "openai_compat",
+        );
+        let s_curr = cg_extract_request_segments(
+            Some(&json!({
+                "messages": [
+                    { "role": "system", "content": "Static system prompt 0" },
+                    { "role": "system", "content": "Static system prompt 1" },
+                    { "role": "user", "content": "Turn 1 user" },
+                    { "role": "assistant", "content": "Turn 1 assistant" },
+                    { "role": "user", "content": "Turn 2 user" },
+                    { "role": "assistant", "content": "Turn 2 assistant response" },
+                    { "role": "system", "content": "<ARAYA_MEMORY>\n[ACTIVE SCENE]\nNOW: T2\n</ARAYA_MEMORY>" },
+                    { "role": "system", "content": hud_sys },
+                    { "role": "user", "content": "Turn 3 user" },
+                    { "role": "assistant", "content": bianca_prefill },
+                    { "role": "system", "content": final_sys }
+                ]
+            })),
+            &[],
+            "openai_compat",
+        );
+
+        let diff = compute_prefix_diff(
+            "deepseek-v4.1-flash",
+            &s_prev.segments,
+            -1,
+            "deepseek-v4.1-flash",
+            &s_curr.segments,
+            -1,
+            &[],
+        );
+        assert!(
+            diff.tail_shift_only,
+            "expected tail_shift_only=true, got {diff:?}"
+        );
+        assert_eq!(diff.cause_code, "tail_post_history_shift");
+        assert!(diff.prefix_match_pct > 0.0);
+    }
+
+    #[test]
+    fn mid_history_assistant_edit_still_breaks_cache() {
+        let bianca_prefill = "I am Bianca — cherished, unhurried, and ready.";
+        let s_prev = cg_extract_request_segments(
+            Some(&json!({
+                "messages": [
+                    { "role": "system", "content": "Static system prompt 0" },
+                    { "role": "user", "content": "Opening message from user" },
+                    { "role": "assistant", "content": "Opening assistant reply original" },
+                    { "role": "system", "content": "<ARAYA_MEMORY>\nNOW: T1\n</ARAYA_MEMORY>" },
+                    { "role": "user", "content": "Follow-up message from user" },
+                    { "role": "assistant", "content": bianca_prefill },
+                    { "role": "system", "content": "[FINAL REMINDER]" }
+                ]
+            })),
+            &[],
+            "openai_compat",
+        );
+        let s_curr = cg_extract_request_segments(
+            Some(&json!({
+                "messages": [
+                    { "role": "system", "content": "Static system prompt 0" },
+                    { "role": "user", "content": "Opening message from user" },
+                    { "role": "assistant", "content": "Opening assistant reply EDITED" },
+                    { "role": "user", "content": "Follow-up message from user" },
+                    { "role": "assistant", "content": "Follow-up assistant reply" },
+                    { "role": "system", "content": "<ARAYA_MEMORY>\nNOW: T2\n</ARAYA_MEMORY>" },
+                    { "role": "user", "content": "Third message from user" },
+                    { "role": "assistant", "content": bianca_prefill },
+                    { "role": "system", "content": "[FINAL REMINDER]" }
+                ]
+            })),
+            &[],
+            "openai_compat",
+        );
+
+        let diff = compute_prefix_diff(
+            "deepseek-v4.1-flash",
+            &s_prev.segments,
+            -1,
+            "deepseek-v4.1-flash",
+            &s_curr.segments,
+            -1,
+            &[],
+        );
+        assert!(!diff.tail_shift_only, "mid-history edit must break cache");
+        assert_eq!(diff.cause_code, "history_modified");
+    }
+
+    #[test]
+    fn changed_assistant_prefill_still_breaks_cache() {
+        let s_prev = cg_extract_request_segments(
+            Some(&json!({
+                "messages": [
+                    { "role": "system", "content": "Static system prompt 0" },
+                    { "role": "user", "content": "Turn 1 user" },
+                    { "role": "assistant", "content": "Turn 1 assistant" },
+                    { "role": "system", "content": "<ARAYA_MEMORY>\nNOW: T1\n</ARAYA_MEMORY>" },
+                    { "role": "user", "content": "Turn 2 user" },
+                    { "role": "assistant", "content": "Bianca prefill v1" },
+                    { "role": "system", "content": "[FINAL REMINDER]" }
+                ]
+            })),
+            &[],
+            "openai_compat",
+        );
+        let s_curr = cg_extract_request_segments(
+            Some(&json!({
+                "messages": [
+                    { "role": "system", "content": "Static system prompt 0" },
+                    { "role": "user", "content": "Turn 1 user" },
+                    { "role": "assistant", "content": "Turn 1 assistant" },
+                    { "role": "user", "content": "Turn 2 user" },
+                    { "role": "assistant", "content": "Turn 2 assistant" },
+                    { "role": "system", "content": "<ARAYA_MEMORY>\nNOW: T2\n</ARAYA_MEMORY>" },
+                    { "role": "user", "content": "Turn 3 user" },
+                    { "role": "assistant", "content": "Bianca prefill v2 changed" },
+                    { "role": "system", "content": "[FINAL REMINDER]" }
+                ]
+            })),
+            &[],
+            "openai_compat",
+        );
+
+        let diff = compute_prefix_diff(
+            "deepseek-v4.1-flash",
+            &s_prev.segments,
+            -1,
+            "deepseek-v4.1-flash",
+            &s_curr.segments,
+            -1,
+            &[],
+        );
+        assert!(
+            !diff.tail_shift_only,
+            "changed prefill must not look like pure tail shift"
+        );
+    }
+
+    #[test]
+    fn araya_reroll_classified_as_dynamic_memory() {
+        let s_prev = cg_extract_request_segments(
+            Some(&json!({
+                "messages": [
+                    { "role": "system", "content": "Static system prompt 0" },
+                    { "role": "user", "content": "Turn 1 user" },
+                    { "role": "assistant", "content": "Turn 1 assistant" },
+                    { "role": "system", "content": "<ARAYA_MEMORY>\n[STORY ARCS]\n[EP1 · 15:20]\n</ARAYA_MEMORY>" },
+                    { "role": "user", "content": "Turn 2 user" }
+                ]
+            })),
+            &[],
+            "openai_compat",
+        );
+        let s_curr = cg_extract_request_segments(
+            Some(&json!({
+                "messages": [
+                    { "role": "system", "content": "Static system prompt 0" },
+                    { "role": "user", "content": "Turn 1 user" },
+                    { "role": "assistant", "content": "Turn 1 assistant" },
+                    { "role": "system", "content": "<ARAYA_MEMORY>\n[STORY ARCS]\n[EP2 · 18:12]\n</ARAYA_MEMORY>" },
+                    { "role": "user", "content": "Turn 2 user" }
+                ]
+            })),
+            &[],
+            "openai_compat",
+        );
+
+        let diff = compute_prefix_diff(
+            "deepseek-v4.1-flash",
+            &s_prev.segments,
+            -1,
+            "deepseek-v4.1-flash",
+            &s_curr.segments,
+            -1,
+            &[],
+        );
+        assert!(!diff.tail_shift_only);
+        assert_eq!(diff.cause_code, "dynamic_memory_or_plugin");
     }
 }

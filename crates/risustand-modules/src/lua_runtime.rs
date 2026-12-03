@@ -1,11 +1,15 @@
 //! Sandboxed Lua 5.4 runtime (`mlua`) implementing RisuAI's `triggerscript` host API.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::format::StrftimeItems;
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike, Utc};
-use mlua::{Function, Lua, LuaOptions, LuaSerdeExt, MultiValue, StdLib, Table, Value as LuaValue};
+use mlua::{
+    Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, MultiValue, StdLib, Table,
+    Value as LuaValue, VmState,
+};
 use risustand_prompt::cbs::{eval_preset_cbs, CbsChatItem, CbsContext};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -532,10 +536,42 @@ fn normalize_msg_idx(idx: isize, len: usize) -> Option<usize> {
     }
 }
 
+const LUA_MAX_INSTRUCTIONS_PER_CALL: u64 = 10_000_000;
+const LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
+fn reset_lua_instruction_budget(lua: &Lua) {
+    if let Some(counter) = lua.app_data_ref::<Arc<AtomicU64>>() {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
 fn install_safe_os_and_json(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
     globals.set("dofile", LuaValue::Nil)?;
     globals.set("loadfile", LuaValue::Nil)?;
+    if let Ok(str_tbl) = globals.get::<Table>("string") {
+        let _ = str_tbl.set("dump", LuaValue::Nil);
+    }
+    if let Ok(orig_load) = globals.get::<Function>("load") {
+        let safe_load = lua.create_function(move |lua_ctx, mut args: MultiValue| {
+            let chunk = args.pop_front().unwrap_or(LuaValue::Nil);
+            let chunkname = args.pop_front().unwrap_or(LuaValue::Nil);
+            let _ignored_mode = args.pop_front();
+            let env = args.pop_front();
+            let mut call_args = MultiValue::new();
+            call_args.push_back(chunk);
+            call_args.push_back(chunkname);
+            call_args.push_back(LuaValue::String(
+                // Never allow binary Lua bytecode (`mode = "b"` / `"bt"`).
+                lua_ctx.create_string("t")?,
+            ));
+            if let Some(env_val) = env {
+                call_args.push_back(env_val);
+            }
+            orig_load.call::<MultiValue>(call_args)
+        })?;
+        globals.set("load", safe_load)?;
+    }
     if let Ok(pkg) = globals.get::<Table>("package") {
         let _ = pkg.set("loadlib", LuaValue::Nil);
         let _ = pkg.set("cpath", "");
@@ -636,6 +672,11 @@ fn install_safe_os_and_json(lua: &Lua) -> mlua::Result<()> {
                 }
                 return Ok(LuaValue::Table(tbl));
             }
+            if StrftimeItems::new(&fmt).any(|it| matches!(it, chrono::format::Item::Error)) {
+                return Err(mlua::Error::RuntimeError(
+                    "invalid os.date format specifier".into(),
+                ));
+            }
             let rendered = if use_utc {
                 Utc.timestamp_opt(ts, 0)
                     .single()
@@ -675,6 +716,22 @@ pub async fn build_lua_engine(
         | StdLib::COROUTINE
         | StdLib::PACKAGE;
     let lua = Lua::new_with(stdlib, LuaOptions::default())?;
+    let _ = lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES);
+    let step_budget = Arc::new(AtomicU64::new(0));
+    lua.set_app_data(Arc::clone(&step_budget));
+    let hook_counter = Arc::clone(&step_budget);
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(50_000),
+        move |_lua, _debug| {
+            let prev = hook_counter.fetch_add(50_000, Ordering::Relaxed);
+            if prev >= LUA_MAX_INSTRUCTIONS_PER_CALL {
+                return Err(mlua::Error::RuntimeError(
+                    "Lua instruction limit exceeded".into(),
+                ));
+            }
+            Ok(VmState::Continue)
+        },
+    );
     install_safe_os_and_json(&lua)?;
 
     let allow_low_level = Arc::new(AtomicBool::new(false));
@@ -1406,10 +1463,10 @@ pub async fn build_lua_engine(
             })?,
         )?;
     }
-    for fn_name in ["addChat", "insertChat"] {
+    {
         let ctx_arc = active_ctx.clone();
         globals.set(
-            fn_name,
+            "addChat",
             lua.create_function(move |_, args: MultiValue| {
                 let mut it = args.into_iter();
                 let _id = it.next();
@@ -1428,6 +1485,45 @@ pub async fn build_lua_engine(
                             "chatId": new_uuid_v4(),
                             "time": chrono::Utc::now().timestamp_millis(),
                         }));
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let ctx_arc = active_ctx.clone();
+        globals.set(
+            "insertChat",
+            lua.create_function(move |_, args: MultiValue| {
+                let mut it = args.into_iter();
+                let _id = it.next();
+                let idx_f = it.next().and_then(|v| lua_val_to_f64(&v)).unwrap_or(-1.0);
+                let role_raw = it.next().map(|v| lua_val_to_string(&v)).unwrap_or_default();
+                let data = it.next().map(|v| lua_val_to_string(&v)).unwrap_or_default();
+                let role = if role_raw == "user" { "user" } else { "char" };
+                let mut ctx = ctx_arc.lock().expect("active_ctx lock");
+                if let Some(chat_obj) = ctx.chat_obj.as_mut().and_then(Value::as_object_mut) {
+                    if !chat_obj.get("message").is_some_and(Value::is_array) {
+                        chat_obj.insert("message".into(), Value::Array(Vec::new()));
+                    }
+                    if let Some(arr) = chat_obj.get_mut("message").and_then(Value::as_array_mut) {
+                        let len = arr.len() as isize;
+                        let raw_idx = idx_f as isize;
+                        let pos = if raw_idx < 0 {
+                            (len + raw_idx).max(0) as usize
+                        } else {
+                            (raw_idx as usize).min(arr.len())
+                        };
+                        arr.insert(
+                            pos,
+                            json!({
+                                "role": role,
+                                "data": data,
+                                "chatId": new_uuid_v4(),
+                                "time": chrono::Utc::now().timestamp_millis(),
+                            }),
+                        );
                     }
                 }
                 Ok(())
@@ -1464,16 +1560,8 @@ pub async fn build_lua_engine(
             lua.create_function(move |_, args: MultiValue| {
                 let mut it = args.into_iter();
                 let _id = it.next();
-                let s = it
-                    .next()
-                    .and_then(|v| lua_val_to_f64(&v))
-                    .unwrap_or(0.0)
-                    .max(0.0) as usize;
-                let e = it
-                    .next()
-                    .and_then(|v| lua_val_to_f64(&v))
-                    .unwrap_or(0.0)
-                    .max(s as f64) as usize;
+                let s_opt = it.next().and_then(|v| lua_val_to_f64(&v));
+                let e_opt = it.next().and_then(|v| lua_val_to_f64(&v));
                 let mut ctx = ctx_arc.lock().expect("active_ctx lock");
                 if let Some(msgs) = ctx
                     .chat_obj
@@ -1481,10 +1569,27 @@ pub async fn build_lua_engine(
                     .and_then(|c| c.get_mut("message"))
                     .and_then(Value::as_array_mut)
                 {
-                    let len = msgs.len();
-                    let s_clamped = s.min(len);
-                    let e_clamped = e.min(len);
-                    *msgs = msgs[s_clamped..e_clamped].to_vec();
+                    let len = msgs.len() as isize;
+                    let norm = |opt: Option<f64>, default_val: isize| -> usize {
+                        match opt {
+                            Some(v) => {
+                                let n = v as isize;
+                                if n < 0 {
+                                    (len + n).max(0) as usize
+                                } else {
+                                    (n.min(len)) as usize
+                                }
+                            }
+                            None => default_val.max(0) as usize,
+                        }
+                    };
+                    let s_clamped = norm(s_opt, 0);
+                    let e_clamped = norm(e_opt, len);
+                    *msgs = if s_clamped < e_clamped {
+                        msgs[s_clamped..e_clamped].to_vec()
+                    } else {
+                        Vec::new()
+                    };
                 }
                 Ok(())
             })?,
@@ -2087,7 +2192,9 @@ pub async fn build_lua_engine(
         )?;
     }
 
+    reset_lua_instruction_budget(&lua);
     lua.load(LUA_PREAMBLE).exec_async().await?;
+    reset_lua_instruction_budget(&lua);
     lua.load(&entry.code).exec_async().await?;
 
     Ok(EngineHolder {
@@ -2104,6 +2211,7 @@ pub fn call_global_function_exists(lua: &Lua, name: &str) -> bool {
 }
 
 pub async fn run_trigger_call(lua: &Lua, fn_name: &str, args: Vec<Value>) -> mlua::Result<Value> {
+    reset_lua_instruction_budget(lua);
     let call_fn: Function = lua.globals().get("__rsCallTrigger")?;
     let mut mv = MultiValue::new();
     mv.push_back(LuaValue::String(lua.create_string(fn_name)?));
@@ -2126,6 +2234,7 @@ pub async fn run_edit_handlers(
     data: &Value,
     meta: &Value,
 ) -> mlua::Result<Value> {
+    reset_lua_instruction_budget(lua);
     let run_fn: Function = lua.globals().get("__rsRunEditHandlers")?;
     let lua_data = json_to_lua_value(lua, data)?;
     let lua_meta = json_to_lua_value(lua, meta)?;
@@ -2158,4 +2267,114 @@ pub fn new_uuid_v4() -> String {
             | ((bytes[14] as u64) << 8)
             | (bytes[15] as u64),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{BoxFuture, ModuleHost, ModuleLlmResponse, ToggleContext};
+
+    struct DummyHost;
+    impl ModuleHost for DummyHost {
+        fn is_rpc_connected(&self) -> BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn rpc_invoke(
+            &self,
+            _: &str,
+            _: Vec<Value>,
+            _: u64,
+        ) -> BoxFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn get_toggle_context(&self) -> BoxFuture<'_, ToggleContext> {
+            Box::pin(async { ToggleContext::default() })
+        }
+        fn get_remote_toggle_values(&self) -> BoxFuture<'_, HashMap<String, String>> {
+            Box::pin(async { HashMap::new() })
+        }
+        fn run_llm(&self, _: ModuleLlmRequest, _: &str) -> BoxFuture<'_, ModuleLlmResponse> {
+            Box::pin(async {
+                ModuleLlmResponse {
+                    ok: false,
+                    result: String::new(),
+                }
+            })
+        }
+        fn generate_image(&self, _: ModuleImageRequest) -> BoxFuture<'_, Result<String, String>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn on_trigger_notice(&self, _: TriggerNotice) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn begin_activity(&self, _: &str, _: &str, _: &str) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn end_activity(&self, _: Option<String>) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    async fn build_test_engine(code: &str) -> mlua::Result<EngineHolder> {
+        let entry = TriggerLuaEntry {
+            key: "test".into(),
+            source_name: "test".into(),
+            source_id: "test".into(),
+            source_kind: "module".into(),
+            code: code.into(),
+            low_level_access: false,
+        };
+        let ctx = Arc::new(Mutex::new(ActiveTurnCtx::default()));
+        let host: Arc<dyn ModuleHost> = Arc::new(DummyHost);
+        build_lua_engine(&entry, ctx, host).await
+    }
+
+    #[tokio::test]
+    async fn lua_sandbox_blocks_os_date_panic_bytecode_and_infinite_loop() {
+        let eng = build_test_engine("").await.expect("empty engine");
+        let date_res: mlua::Result<String> = eng.lua.load(r#"return os.date("%")"#).eval();
+        assert!(date_res.is_err());
+
+        let bc_res: mlua::Result<LuaValue> = eng
+            .lua
+            .load(r#"local f, err = load("\27Lua"); assert(f == nil and err ~= nil); return true"#)
+            .eval();
+        assert!(bc_res.is_ok());
+
+        reset_lua_instruction_budget(&eng.lua);
+        let loop_res: mlua::Result<()> = eng.lua.load("while true do end").exec();
+        assert!(loop_res.is_err());
+    }
+
+    #[tokio::test]
+    async fn lua_cut_chat_and_insert_chat_handle_indices() {
+        let entry = TriggerLuaEntry {
+            key: "cut".into(),
+            source_name: "cut".into(),
+            source_id: "cut".into(),
+            source_kind: "module".into(),
+            code: "".into(),
+            low_level_access: false,
+        };
+        let ctx = Arc::new(Mutex::new(ActiveTurnCtx {
+            chat_obj: Some(json!({ "message": [{"data":"a"},{"data":"b"},{"data":"c"}] })),
+            ..Default::default()
+        }));
+        let host: Arc<dyn ModuleHost> = Arc::new(DummyHost);
+        let eng = build_lua_engine(&entry, ctx.clone(), host).await.unwrap();
+        eng.lua.load("cutChat('id', 0, -1)").exec().unwrap();
+        {
+            let left = ctx.lock().unwrap().chat_obj.clone().unwrap();
+            assert_eq!(left["message"].as_array().unwrap().len(), 2);
+        }
+        eng.lua
+            .load("insertChat('id', 1, 'user', 'mid')")
+            .exec()
+            .unwrap();
+        let after = ctx.lock().unwrap().chat_obj.clone().unwrap();
+        let msgs = after["message"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["data"], "mid");
+    }
 }

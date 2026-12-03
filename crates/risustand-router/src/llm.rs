@@ -345,37 +345,46 @@ fn to_reqwest_headers(map: &BTreeMap<String, String>) -> HeaderMap {
     out
 }
 
+fn drain_utf8_lines(raw_buf: &mut Vec<u8>, mut on_line: impl FnMut(&str)) {
+    while let Some(nl_pos) = raw_buf.iter().position(|&b| b == b'\n') {
+        let mut line_bytes: Vec<u8> = raw_buf.drain(..=nl_pos).collect();
+        while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
+            line_bytes.pop();
+        }
+        let line = String::from_utf8_lossy(&line_bytes);
+        on_line(&line);
+    }
+}
+
+fn consume_sse_line<F: FnMut(Value)>(raw_line: &str, on_event: &mut F) {
+    let line = raw_line.trim();
+    let Some(rest) = line.strip_prefix("data:") else {
+        return;
+    };
+    let payload = rest.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(payload) {
+        on_event(parsed);
+    }
+}
+
 async fn read_sse_events<F>(resp: reqwest::Response, mut on_event: F) -> Result<(), String>
 where
     F: FnMut(Value),
 {
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
-    let mut flush_line = |raw_line: &str| {
-        let line = raw_line.trim();
-        let Some(rest) = line.strip_prefix("data:") else {
-            return;
-        };
-        let payload = rest.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            return;
-        }
-        if let Ok(parsed) = serde_json::from_str::<Value>(payload) {
-            on_event(parsed);
-        }
-    };
+    let mut raw_buf: Vec<u8> = Vec::new();
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| e.to_string())?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].to_string();
-            buf.drain(..=nl);
-            flush_line(&line);
-        }
+        raw_buf.extend_from_slice(&bytes);
+        drain_utf8_lines(&mut raw_buf, |line| consume_sse_line(line, &mut on_event));
     }
-    if !buf.is_empty() {
-        flush_line(&buf);
+    if !raw_buf.is_empty() {
+        let line = String::from_utf8_lossy(&raw_buf);
+        consume_sse_line(&line, &mut on_event);
     }
     Ok(())
 }
@@ -569,9 +578,17 @@ pub async fn call_llm_non_stream(
 
                 if ok && ctype.contains("text/event-stream") {
                     did_stream = true;
+                    let mut stream_err: Option<String> = None;
                     read_sse_events(resp, |ev| {
                         let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if ev_type == "message_start" {
+                        if ev_type == "error" || ev.get("error").is_some() {
+                            let msg = ev
+                                .get("error")
+                                .and_then(|e| e.get("message").or(Some(e)))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Anthropic stream error");
+                            stream_err = Some(msg.to_string());
+                        } else if ev_type == "message_start" {
                             if let Some(m) = ev.get("message") {
                                 if let Some(mod_s) = m.get("model").and_then(|v| v.as_str()) {
                                     log_model = mod_s.to_string();
@@ -602,6 +619,11 @@ pub async fn call_llm_non_stream(
                     })
                     .await
                     .map_err(RouterError::Message)?;
+                    if let Some(err_msg) = stream_err {
+                        if out.trim().is_empty() {
+                            return Err(RouterError::Message(err_msg));
+                        }
+                    }
                     log_resp_data = Some(json!({
                         "model": log_model,
                         "usage": usage_obj,
@@ -648,8 +670,12 @@ pub async fn call_llm_non_stream(
                     && base
                         .to_ascii_lowercase()
                         .contains("generativelanguage.googleapis.com");
-                let enc_model =
-                    utf8_percent_encode(&profile.model, ECMA_URI_COMPONENT_SET).to_string();
+                let raw_model = profile
+                    .model
+                    .trim()
+                    .strip_prefix("models/")
+                    .unwrap_or(profile.model.trim());
+                let enc_model = utf8_percent_encode(raw_model, ECMA_URI_COMPONENT_SET).to_string();
                 let endpoint = if use_sse {
                     format!("{base}/models/{enc_model}:streamGenerateContent?alt=sse")
                 } else {
@@ -711,7 +737,16 @@ pub async fn call_llm_non_stream(
 
                 if ok && ctype.contains("text/event-stream") {
                     did_stream = true;
+                    let mut stream_err: Option<String> = None;
                     read_sse_events(resp, |ev| {
+                        if let Some(err_val) = ev.get("error") {
+                            let msg = err_val
+                                .get("message")
+                                .or(Some(err_val))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Gemini stream error");
+                            stream_err = Some(msg.to_string());
+                        }
                         if let Some(parts) = ev
                             .get("candidates")
                             .and_then(|c| c.get(0))
@@ -739,6 +774,11 @@ pub async fn call_llm_non_stream(
                     })
                     .await
                     .map_err(RouterError::Message)?;
+                    if let Some(err_msg) = stream_err {
+                        if out.trim().is_empty() {
+                            return Err(RouterError::Message(err_msg));
+                        }
+                    }
                     log_resp_data = Some(json!({
                         "modelVersion": log_model,
                         "usageMetadata": usage_obj,
@@ -855,11 +895,21 @@ pub async fn call_llm_non_stream(
                     .to_ascii_lowercase();
 
                 let mut out = String::new();
+                let mut reasoning_out = String::new();
                 let mut usage_obj: Option<Value> = None;
 
                 if ok && ctype.contains("text/event-stream") {
                     did_stream = true;
+                    let mut stream_err: Option<String> = None;
                     read_sse_events(resp, |ev| {
+                        if let Some(err_val) = ev.get("error") {
+                            let msg = err_val
+                                .get("message")
+                                .or(Some(err_val))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("OpenAI stream error");
+                            stream_err = Some(msg.to_string());
+                        }
                         if let Some(m) = ev.get("model").and_then(|v| v.as_str()) {
                             log_model = m.to_string();
                         }
@@ -875,25 +925,66 @@ pub async fn call_llm_non_stream(
                             .and_then(|c| c.get(0))
                             .and_then(|c| c.get("delta"))
                         {
-                            let piece = delta
-                                .get("content")
+                            let c_piece =
+                                delta.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                            let r_piece = delta
+                                .get("reasoning_content")
                                 .and_then(|v| v.as_str())
-                                .or_else(|| delta.get("reasoning_content").and_then(|v| v.as_str()))
                                 .unwrap_or("");
-                            out.push_str(piece);
-                            if (!piece.is_empty() || u_obj.is_some()) && tracker_ref.is_some() {
+                            if !c_piece.is_empty() {
+                                out.push_str(c_piece);
+                            }
+                            if !r_piece.is_empty() {
+                                reasoning_out.push_str(r_piece);
+                            }
+                            if (!c_piece.is_empty() || !r_piece.is_empty() || u_obj.is_some())
+                                && tracker_ref.is_some()
+                            {
                                 if let Some(g) = tracker_ref {
-                                    g.progress(&out, Some(&log_model), usage_obj.as_ref());
+                                    let preview = if reasoning_out.trim().is_empty() {
+                                        out.clone()
+                                    } else if out.is_empty() {
+                                        format!(
+                                            "<thinking>\n{}\n</thinking>\n",
+                                            reasoning_out.trim()
+                                        )
+                                    } else {
+                                        format!(
+                                            "<thinking>\n{}\n</thinking>\n{out}",
+                                            reasoning_out.trim()
+                                        )
+                                    };
+                                    g.progress(&preview, Some(&log_model), usage_obj.as_ref());
                                 }
                             }
                         } else if u_obj.is_some() {
                             if let Some(g) = tracker_ref {
-                                g.progress(&out, Some(&log_model), usage_obj.as_ref());
+                                let preview = if reasoning_out.trim().is_empty() {
+                                    out.clone()
+                                } else {
+                                    format!(
+                                        "<thinking>\n{}\n</thinking>\n{out}",
+                                        reasoning_out.trim()
+                                    )
+                                };
+                                g.progress(&preview, Some(&log_model), usage_obj.as_ref());
                             }
                         }
                     })
                     .await
                     .map_err(RouterError::Message)?;
+                    if let Some(err_msg) = stream_err {
+                        if out.trim().is_empty() && reasoning_out.trim().is_empty() {
+                            return Err(RouterError::Message(err_msg));
+                        }
+                    }
+                    if !reasoning_out.trim().is_empty() {
+                        out = if out.is_empty() {
+                            format!("<thinking>\n{}\n</thinking>", reasoning_out.trim())
+                        } else {
+                            format!("<thinking>\n{}\n</thinking>\n{out}", reasoning_out.trim())
+                        };
+                    }
                     log_resp_data = Some(json!({
                         "model": log_model,
                         "usage": usage_obj,
@@ -1028,7 +1119,7 @@ pub async fn call_llm_non_stream(
 
 pub struct PassthroughStreamState {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    sse_buf: String,
+    sse_buf: Vec<u8>,
     stream_text: String,
     stream_accum_text: String,
     stream_truncated: bool,
@@ -1188,10 +1279,10 @@ impl Stream for PassthroughStreamState {
         let this = self.get_mut();
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
-                this.sse_buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(nl) = this.sse_buf.find('\n') {
-                    let line = this.sse_buf[..nl].to_string();
-                    this.sse_buf.drain(..=nl);
+                this.sse_buf.extend_from_slice(&bytes);
+                let mut lines: Vec<String> = Vec::new();
+                drain_utf8_lines(&mut this.sse_buf, |line| lines.push(line.to_string()));
+                for line in lines {
                     this.process_line(&line);
                 }
                 Poll::Ready(Some(Ok(bytes)))
@@ -1204,7 +1295,8 @@ impl Stream for PassthroughStreamState {
             }
             Poll::Ready(None) => {
                 if !this.sse_buf.is_empty() {
-                    let rem = std::mem::take(&mut this.sse_buf);
+                    let rem_bytes = std::mem::take(&mut this.sse_buf);
+                    let rem = String::from_utf8_lossy(&rem_bytes);
                     this.process_line(&rem);
                 }
                 if !this.finished {
@@ -1246,9 +1338,23 @@ pub async fn start_openai_passthrough(
         headers.insert("X-Title".into(), "RisuStand Remote".into());
     }
 
+    let clean_msgs: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            let Some(obj) = m.as_object() else {
+                return m.clone();
+            };
+            let mut c = obj.clone();
+            c.remove("memo");
+            c.remove("data");
+            c.remove("_cachePoint");
+            Value::Object(c)
+        })
+        .collect();
+
     let mut up_map = req_body.as_object().cloned().unwrap_or_default();
     up_map.insert("model".into(), json!(profile.model));
-    up_map.insert("messages".into(), Value::Array(messages.to_vec()));
+    up_map.insert("messages".into(), Value::Array(clean_msgs));
     up_map.insert("stream".into(), json!(true));
     if let Some(t) = parse_optional_number(Some(&profile.temperature)) {
         up_map.insert("temperature".into(), json!(t));
@@ -1353,7 +1459,7 @@ pub async fn start_openai_passthrough(
 
     Ok(PassthroughStreamState {
         inner: Box::pin(resp.bytes_stream()),
-        sse_buf: String::new(),
+        sse_buf: Vec::new(),
         stream_text: String::new(),
         stream_accum_text: String::new(),
         stream_truncated: false,
@@ -1373,4 +1479,31 @@ pub async fn start_openai_passthrough(
         lore_entries,
         gen_guard,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_utf8_lines_preserves_split_multibyte_korean() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"가나다라\"}}]}\n\n";
+        let bytes = sse.as_bytes();
+        // Split right inside the 3-byte UTF-8 sequence of '가'
+        let split_at = sse.find("가나다라").unwrap() + 1;
+        let mut raw_buf = Vec::new();
+        let mut collected = String::new();
+        for chunk in [&bytes[..split_at], &bytes[split_at..]] {
+            raw_buf.extend_from_slice(chunk);
+            drain_utf8_lines(&mut raw_buf, |line| {
+                consume_sse_line(line, &mut |ev| {
+                    if let Some(s) = ev["choices"][0]["delta"]["content"].as_str() {
+                        collected.push_str(s);
+                    }
+                });
+            });
+        }
+        assert_eq!(collected, "가나다라");
+        assert!(!collected.contains('\u{FFFD}'));
+    }
 }

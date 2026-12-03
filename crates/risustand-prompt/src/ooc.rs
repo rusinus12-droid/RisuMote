@@ -464,7 +464,10 @@ pub fn format_recent_ooc_thread_block(entries: &[OocThreadEntry], max_entries: u
 }
 
 pub fn is_ooc_mode_active_from_vars(vars: &BTreeMap<String, String>) -> bool {
-    vars.get("toggle_ooc_mode").map(|s| s.trim()).unwrap_or("0") != "0"
+    matches!(
+        vars.get("toggle_ooc_mode").map(|s| s.trim()),
+        Some("1" | "2")
+    )
 }
 
 fn is_card_status_line(trimmed: &str) -> bool {
@@ -492,9 +495,11 @@ pub fn normalize_leave_hud_labels(text: &str) -> String {
     }
     let re_status =
         Regex::with_flags(r"<statusdata\b[^>]*>[\s\S]*?(?:</statusdata>|$)", "i").expect("re");
-    let re_label =
-        Regex::with_flags(r"(^|\r?\n)([ \t]*[•\-\*][ \t]*)(?:얽결|얼결)([ \t]*[:：])", "m")
-            .expect("re");
+    let re_label = Regex::with_flags(
+        r"(^|\r?\n)([ \t]*[•\-\*][ \t]*)(?:얽결|얼결)([ \t]*[:：])",
+        "m",
+    )
+    .expect("re");
 
     let mut out = String::with_capacity(text.len());
     let mut outer_last = 0usize;
@@ -663,5 +668,25 @@ mod tests {
         let expected = "봄이가 얽결에 대답했다.\n• 얽결: 본문 문장\n\n<statusdata>\n📖 Leave HUD · 2026.05.12 (4일차)\n• 억결: A\n- 억결: B\n</statusdata>";
         assert_eq!(normalize_leave_hud_labels(input), expected);
         assert_eq!(dedupe_trailing_status_lines(input), expected);
+    }
+
+    #[test]
+    fn ooc_mode_active_only_for_explicit_codes_1_or_2() {
+        let mut vars = BTreeMap::new();
+        assert!(!is_ooc_mode_active_from_vars(&vars));
+        for inactive in ["", "0", "null", "false", " 0 "] {
+            vars.insert("toggle_ooc_mode".to_string(), inactive.to_string());
+            assert!(
+                !is_ooc_mode_active_from_vars(&vars),
+                "expected inactive for {inactive:?}"
+            );
+        }
+        for active in ["1", "2", " 1 "] {
+            vars.insert("toggle_ooc_mode".to_string(), active.to_string());
+            assert!(
+                is_ooc_mode_active_from_vars(&vars),
+                "expected active for {active:?}"
+            );
+        }
     }
 }

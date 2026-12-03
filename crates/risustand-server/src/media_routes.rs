@@ -55,13 +55,40 @@ fn merge_tts_patch(base_tts: &Value, patch: &Map<String, Value>) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let prev_url = base_obj
+        .get("apiUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let explicit_key = patch
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let next_url = patch
+        .get("apiUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let origin_changed = match (
+        next_url.and_then(risustand_core::security::http_origin_tuple),
+        risustand_core::security::http_origin_tuple(&prev_url),
+    ) {
+        (Some(n), Some(p)) => n != p,
+        (Some(_), None) => !prev_url.trim().is_empty(),
+        _ => false,
+    };
     for (k, v) in patch {
         if k == "apiKey" {
             let s = v.as_str().unwrap_or("");
             base_obj.insert(
                 "apiKey".into(),
                 Value::String(if s.is_empty() {
-                    prev_key.clone()
+                    if origin_changed {
+                        String::new()
+                    } else {
+                        prev_key.clone()
+                    }
                 } else {
                     s.to_string()
                 }),
@@ -69,6 +96,9 @@ fn merge_tts_patch(base_tts: &Value, patch: &Map<String, Value>) -> Value {
         } else {
             base_obj.insert(k.clone(), v.clone());
         }
+    }
+    if explicit_key.is_none() && origin_changed {
+        base_obj.insert("apiKey".into(), Value::String(String::new()));
     }
     normalize_tts_config(&Value::Object(base_obj))
 }
@@ -1159,6 +1189,7 @@ pub(crate) async fn post_tts_voice_profiles(
         Err(r) => return r,
     };
 
+    let presets = state.presets.read().await;
     let sanitized_out = {
         let mut cfg = state.config.write().await;
         let mut cur_tts = normalize_tts_config(&tts_val_from_config(&cfg));
@@ -1269,7 +1300,7 @@ pub(crate) async fn post_tts_voice_profiles(
         if let Ok(typed) = serde_json::from_value::<TtsConfig>(next_norm) {
             cfg.tts = typed;
         }
-        state.sanitize_full_config(&cfg).await
+        state.sanitize_full_config_with_presets(&cfg, &presets)
     };
 
     state.tts_provider.clear_cache();
@@ -1443,6 +1474,7 @@ pub(crate) async fn post_tts_analyze_bot_cast(
         .trim()
         .to_string();
 
+    let presets = state.presets.read().await;
     let (saved_bot_chars, sanitized_cfg, resolved_bot_name) = {
         let mut cfg = state.config.write().await;
         let mut next_tts = normalize_tts_config(&tts_val_from_config(&cfg));
@@ -1467,7 +1499,7 @@ pub(crate) async fn post_tts_analyze_bot_cast(
         }
         (
             entry["characters"].clone(),
-            state.sanitize_full_config(&cfg).await,
+            state.sanitize_full_config_with_presets(&cfg, &presets),
             entry["botName"].clone(),
         )
     };
@@ -1518,6 +1550,7 @@ pub(crate) async fn post_tts_characters(
         .map(build_tts_bot_key_str)
         .unwrap_or_default();
 
+    let presets = state.presets.read().await;
     let sanitized_out = {
         let mut cfg = state.config.write().await;
         let mut cur_tts = normalize_tts_config(&tts_val_from_config(&cfg));
@@ -1574,7 +1607,7 @@ pub(crate) async fn post_tts_characters(
         if let Ok(typed) = serde_json::from_value::<TtsConfig>(next_norm) {
             cfg.tts = typed;
         }
-        state.sanitize_full_config(&cfg).await
+        state.sanitize_full_config_with_presets(&cfg, &presets)
     };
 
     state.tts_provider.clear_cache();

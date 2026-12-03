@@ -270,6 +270,7 @@ jobs:
         id: github-release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           NEXT_VERSION: ${{ needs.prepare.outputs.next_version }}
           RELEASE_COMMIT_SHA: ${{ needs.prepare.outputs.release_commit_sha }}
         run: |

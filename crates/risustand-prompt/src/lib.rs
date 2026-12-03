@@ -9,9 +9,10 @@ pub mod types;
 
 pub use builder::{
     build_direct_prompt_messages, build_standalone_ooc_prompt_messages,
-    get_lore_char_key_from_snap, resolve_effective_intimate_asset_mode,
+    get_lore_char_key_from_snap, is_leave_preset_id, resolve_effective_intimate_asset_mode,
     resolve_effective_toggle_vars, resolve_effective_writing_rp_mode,
     select_source_history_for_turn, sync_snap_vars_from_chat_obj, LEAVE_PRESET_ID,
+    LEGACY_LEAVE_PRESET_IDS,
 };
 pub use cbs::{
     clean_preset_prompt_text, eval_cbs_when_condition, eval_preset_cbs, eval_simple_cbs_expr,

@@ -235,20 +235,28 @@ pub fn reconcile_leave_hayaku_footer_contract(messages: &[PromptMessage]) -> Vec
     .expect("re");
     let re3 = Regex::with_flags(r"FINAL CONTENT MUST END WITH:\s*</statusdata>", "i").expect("re");
 
+    let has_status_data = has_active_status_data_contract(messages);
+    let hayaku_footer_replacement = if has_status_data {
+        LEAVE_HAYAKU_FOOTER_REPLACEMENT
+    } else {
+        "Place the entire HAYAKU packet at the very bottom of the response (after all prose and any character-card status line)."
+    };
+    let hayaku_end_replacement = if has_status_data {
+        "FINAL CONTENT MUST END WITH THE HAYAKU PACKET AFTER </statusdata> AND ANY STATUS LINE"
+    } else {
+        "FINAL CONTENT MUST END WITH THE HAYAKU PACKET AFTER ALL PROSE AND ANY STATUS LINE"
+    };
+
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         if hayaku_re.find(&m.content).is_none() || status_tag_re.find(&m.content).is_none() {
             out.push(m.clone());
             continue;
         }
-        let s1 = regex_replace_all(&re1, &m.content, LEAVE_HAYAKU_FOOTER_REPLACEMENT);
-        let mut next = regex_replace_all(&re2, &s1, LEAVE_HAYAKU_FOOTER_REPLACEMENT);
+        let s1 = regex_replace_all(&re1, &m.content, hayaku_footer_replacement);
+        let mut next = regex_replace_all(&re2, &s1, hayaku_footer_replacement);
         if next == m.content {
-            next = regex_replace_all(
-                &re3,
-                &m.content,
-                "FINAL CONTENT MUST END WITH THE HAYAKU PACKET AFTER </statusdata> AND ANY STATUS LINE",
-            );
+            next = regex_replace_all(&re3, &m.content, hayaku_end_replacement);
         }
         let mut copy = m.clone();
         copy.content = next;
@@ -1258,7 +1266,7 @@ fn split_with_regex<'a>(re: &Regex, input: &'a str) -> Vec<&'a str> {
     out
 }
 
-/// Runs all 7 deterministic guards on a Pass 1 draft before Pass 2 polish.
+/// Runs all 10 deterministic guards on a Pass 1 draft before Pass 2 polish.
 pub fn audit_draft_with_deterministic_guards(
     draft_text: &str,
     opts: &DeterministicAuditOptions<'_>,
@@ -1307,7 +1315,7 @@ pub fn audit_draft_with_deterministic_guards(
             let persona_patterns = [
                 (
                     format!(
-                        r"{escaped}(?:은|는|이|가)\s+[^.!?\n]{{2,32}}(?:했다|말했다|물었다|받았다|들었다|웃었다|움직였다|대답했다)"
+                        r"{escaped}(?:은|는|이|가)\s+[^.!?\n]{{0,32}}(?:했다|말했다|물었다|되물었다|내뱉었다|중얼거렸다|속삭였다|외쳤다|덧붙였다|받았다|들었다|웃었다|움직였다|대답했다|일어났다|일어섰다|내려놓았다|집어\s*들었다|잡았다|뻗었다|돌아섰다|걸어갔다|나갔다|돌아왔다|앉았다|누웠다|고개를\s*(?:저었|끄덕였|돌렸|들었|숙였)|입을\s*열었|손을\s*(?:뻗|내밀|잡|올렸))"
                     ),
                     "",
                 ),
@@ -1716,8 +1724,8 @@ pub fn audit_draft_with_deterministic_guards(
             "i",
         )
         .expect("re");
-        let quote_re =
-            Regex::new(r#"(?:["“]([^"”\n]{2,160})["”]|[「『]([^」』\n]{2,160})[」』])"#).expect("re");
+        let quote_re = Regex::new(r#"(?:["“]([^"”\n]{2,160})["”]|[「『]([^」』\n]{2,160})[」』])"#)
+            .expect("re");
 
         let mut suspect_quotes: Vec<String> = Vec::new();
         let mut saw_deep_oral = false;
@@ -1833,7 +1841,8 @@ pub fn audit_draft_with_deterministic_guards(
         )
         .expect("re");
         if user_timeskip_re.find(opts.user_text).is_none() {
-            let quote_strip_re = Regex::new(r#"["“][^"”\n]*["”]|[「『][^」』\n]*[」』]"#).expect("re");
+            let quote_strip_re =
+                Regex::new(r#"["“][^"”\n]*["”]|[「『][^」』\n]*[」』]"#).expect("re");
             let narration_only = regex_replace_all(&quote_strip_re, &visible_draft, " ");
             let unprompted_multiday_re = Regex::with_flags(
                 r"(?:(?:이틀|사흘|나흘|닷새|엿새|이레|며칠|[2-9]\s*일|\d{2,}\s*일)\s*(?:후|뒤(?:\s|,|\.|에)|이\s*(?:지났|지나|흘렀|흐른)|가\s*(?:지났|지나|흘렀|흐른))|\b(?:two|three|four|five|several|[2-9])\s+days?\s+(?:later|had\s+passed|passed)\b|(?:数日|[2-9]日)(?:後|が過ぎた|が経った))",
@@ -1849,6 +1858,58 @@ pub fn audit_draft_with_deterministic_guards(
                     ),
                 });
             }
+        }
+    }
+
+    // 10) Untagged rapid-fire ping-pong dialogue ("만담") check
+    {
+        let bare_quote_strip_re =
+            Regex::new(r#"(?:"[^"\n]*"|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』)"#).expect("re");
+        let mut cur_run = 0usize;
+        let mut max_bare_run = 0usize;
+        for raw_line in visible_draft.split('\n') {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("<img")
+                || lower.starts_with("<hy-status")
+                || trimmed.starts_with("◈CG")
+                || trimmed.starts_with("⏱️")
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("---")
+                || is_emoji_status_bracket_line(trimmed)
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                continue;
+            }
+            let is_bare_quote = trimmed.chars().count() <= 90
+                && matches!(trimmed.chars().next(), Some('"' | '“' | '「' | '『'))
+                && matches!(trimmed.chars().last(), Some('"' | '”' | '」' | '』'))
+                && regex_replace_all(&bare_quote_strip_re, trimmed, "")
+                    .trim()
+                    .is_empty();
+            if is_bare_quote {
+                cur_run += 1;
+                max_bare_run = max_bare_run.max(cur_run);
+            } else {
+                cur_run = 0;
+            }
+        }
+        let limit = if opts.is_rp_mode { 3 } else { 4 };
+        if max_bare_run >= limit {
+            let rp_clause = if opts.is_rp_mode {
+                " In RP mode, delete every fabricated {{user}} reply line and end cleanly after the NPC's grounded move."
+            } else {
+                ""
+            };
+            issues.push(DraftAuditIssue {
+                code: "untagged_dialogue_pingpong".into(),
+                message: format!(
+                    "Untagged rapid-fire ping-pong dialogue detected ({max_bare_run} consecutive bare quote-only lines). Establish who is speaking clearly before or with each line and weave concrete physical action, posture, gaze, silence, or environmental beats between exchanges rather than running disembodied banter.{rp_clause}"
+                ),
+            });
         }
     }
 
@@ -1879,17 +1940,16 @@ fn find_first_card_status_byte_offset(
 }
 
 pub fn preset_defines_toggle(preset: &PresetData, toggle_key: &str) -> bool {
-    let bare = toggle_key
-        .trim()
+    let trimmed = toggle_key.trim();
+    let bare = trimmed
         .strip_prefix("toggle_")
         .or_else(|| {
-            if toggle_key.len() >= 7 && toggle_key[..7].eq_ignore_ascii_case("toggle_") {
-                Some(&toggle_key[7..])
-            } else {
-                None
-            }
+            trimmed
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("toggle_"))
+                .map(|_| &trimmed[7..])
         })
-        .unwrap_or(toggle_key)
+        .unwrap_or(trimmed)
         .trim();
     if bare.is_empty() {
         return false;
@@ -2024,7 +2084,7 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
         } else if tier2_re.find(&pass1_sys).is_some() {
             (2, 24000)
         } else if tier3_re.find(&pass1_sys).is_some() {
-            (3, 16000)
+            (3, 24000)
         } else if re_bianca.find(&pass1_sys).is_some() {
             (4, 24000)
         } else {
@@ -2098,7 +2158,7 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
     };
     let writing_mode_rule = match input.is_rp_mode {
         None => "- WRITING MODE & AGENCY: Strictly follow the active preset's writing-mode, POV, and user-agency rules without inventing unauthorized user actions.".to_string(),
-        Some(true) => "- RP AGENCY LOCK: {{user}} performs ONLY what their latest input explicitly states. Never invent unstated {{user}} dialogue, actions, feelings, or third-person proxying (\"그가/그녀가\" / \"he/she\" / \"彼/彼女\").".to_string(),
+        Some(true) => "- RP AGENCY LOCK: {{user}} performs ONLY what their latest input explicitly states. Never invent even a single short spoken word, quip, or reply (e.g., \"yeah\", \"why\", \"what?\", \"no\"), unstated action, feeling, or third-person proxying (\"그가/그녀가\" / \"he/she\" / \"彼/彼女\"). Treat [USER PERSONA] strictly as read-only background reference (never as an AI-controlled actor). Even if earlier assistant turns in chat history mistakenly scripted {{user}}'s lines or actions, override that carryover immediately and stop cleanly when the beat hands back to {{user}}.".to_string(),
         Some(false) => format!("- NOVEL MODE (ACTIVE FULL-CAST FICTION): Treat {persona_label} as an active, full lead character — NOT a silent RP observer. Actively write {persona_label}'s spoken back-and-forth dialogue, physical actions, gaze exchanges, reactions, and inner texture matching the [USER PERSONA] profile while advancing the full cast naturally and honoring explicit author reservations."),
     };
     let prose_only_rule = if has_status_data {
@@ -2117,15 +2177,17 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
         format!("- You are writing a clean Pass 1 scene draft for \"{safe_char}\"{persona_suffix}."),
         writing_mode_rule,
         "- TERMINAL-FIRST CONTINUITY: Continue seamlessly from the immediately preceding scene tail without replaying earlier turns or adding sudden contrived interruptions.".to_string(),
-        "- TIME & ELAPSED-CLOCK CONTINUITY: Compute current day and time strictly by adding the actual on-page duration of this turn to the immediately preceding turn's clock — NEVER invent unprompted multi-day skips, silently bump day counters within the same day, or call an event from earlier today or a few hours ago \"yesterday\" or \"days ago\". Visible recent chat and the prior HUD clock ALWAYS override drifted relative timestamps inside <ARAYA_MEMORY>. Assume normal off-screen overnight rest whenever days pass off-screen unless continuous on-page confinement or explicit text proves an all-nighter — never fabricate multi-day sleeplessness or copy stale unverified multi-day sleeplessness from prior HUDs. When referencing an older recalled event from <ARAYA_MEMORY>, check its stamped day/date against NOW (e.g., Day 1 vs. Day 4 = 3 days ago) and NEVER inflate a few-days-old canon event into distant-past phrasing (\"last semester\", \"months ago\", \"long ago\").".to_string(),
+        "- TIME & ELAPSED-CLOCK CONTINUITY: Compute current day and time strictly by adding the actual on-page duration of this turn to the immediately preceding turn's clock — NEVER invent unprompted multi-day skips, silently bump day counters within the same day, or call an event from earlier today or a few hours ago \"yesterday\" or \"days ago\". Keep the weekday/cycle advancing +1 step per +1 day without drifting (matching the real calendar weekday when first anchoring Gregorian dates, or honoring the story's established weekday consistently across days), and follow any setting-established custom calendar (lunar, imperial/reign era, BCE, or fantasy months/cycles) instead of forcing Gregorian dates. Visible recent chat and the prior HUD clock ALWAYS override drifted relative timestamps inside <ARAYA_MEMORY>. Assume normal off-screen overnight rest whenever days pass off-screen unless continuous on-page confinement or explicit text proves an all-nighter — never fabricate multi-day sleeplessness or copy stale unverified multi-day sleeplessness from prior HUDs or character-card status blocks. When referencing an older recalled event from <ARAYA_MEMORY>, check its stamped day/date against NOW (e.g., Day 1 vs. Day 4 = 3 days ago) and NEVER inflate a few-days-old canon event into distant-past phrasing (\"last semester\", \"months ago\", \"long ago\").".to_string(),
         "- CANON & LORE FIDELITY: Strictly honor [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and the latest continuity snapshot (relationships, shared residence/locations, known secrets, asset tags, and speech registers). Never treat an established neighbor, relationship, or known fact as newly discovered. Preserve established past-event actor/target direction (who did what to whom) when the user alludes to an earlier incident with compact or syntactically ambiguous wording — never invert perpetrator and target unless an explicit retcon is stated.".to_string(),
-        "- CHARACTER VOICE FIDELITY: Match each speaker's character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats.".to_string(),
+        "- CHARACTER VOICE FIDELITY: Match each speaker's character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats. Never misclassify a kidnapper, captor, blackmailer, or active enemy as an ordinary polite client/employer — keep a defiant character's conflict register and resentment sharp in non-sexual confrontations too.".to_string(),
+        "- SPEAKER CLARITY & ANTI-PING-PONG BANTER: Keep every spoken line unmistakably attributable to its speaker before or with the quote. NEVER stack 3 or more consecutive bare, unattributed quote-only lines or run a scene as rapid-fire disembodied banter; anchor exchanges in physical action, posture, gaze, silence, and environmental reaction. In RP mode, never fabricate {{user}}'s side of a back-and-forth exchange.".to_string(),
         "- SITUATIONAL APPRAISAL & OUTLOOK RESPONSE: Judge each present character's perceived situational outlook (desperate/cornered, precarious/tense, hopeful/opening, hopeless/despairing, or relieved/ordinary) strictly from what they know and face right now, and express it through concrete decisions, timing, risk tolerance, posture, and voice filtered by their temperament (showing, never flatly labeling emotions, and never manufacturing crisis in ordinary scenes).".to_string(),
         "- NATURAL PHYSICAL TRANSITIONS: When a character moves into a physical context that implies attire or posture changes (e.g., entering a bath or shower to wash), show the natural undressing/transition on-screen rather than keeping them awkwardly clothed.".to_string(),
         "- ANATOMICAL & SPATIAL FEASIBILITY: Strictly honor physical reach, insertion depth, occlusion, and knowledge boundaries — never have a character touch, see, or detect something physically unreachable in the current posture (e.g., feeling the enclosed tip or pinhole of a condom with external fingers while fully inserted during penetration) or leak hidden secrets they have no sensory path to learn.".to_string(),
         "- ORAL & SPEECH CAUSALITY (KISS / IRRUMATIO / ORAL / GAG): Enforce vocal physics strictly — during irrumatio, deepthroat, or full mouth/gag obstruction, the obstructed character CANNOT pronounce crisp intelligible words (emit ONLY choked, gagging, or nasal muffled sounds like \"Mmmph—! Ghk...!\" until an explicit withdrawal/release beat restores airflow). During lip-locked kisses, NEITHER participant can speak fluent multi-word sentences — either show an explicit lip-separation beat BEFORE clear dialogue, OR render slurred, consonant-blurred muffled fragments.".to_string(),
         "- INDIVIDUAL MALE AROUSAL & NATURAL EJACULATION: During active sexual scenes, track each male participant's own stamina and ejaculation threshold individually (shaped by age, experience, temperament, stimulation, and elapsed time — never synchronizing multiple men artificially). Show physical cues of rising urge and let each man naturally ejaculate on page once his threshold is crossed, matching his intent, contraception state, and scene boundaries.".to_string(),
         "- INDIVIDUAL FEMALE AROUSAL, EROGENOUS ZONES, LUBRICATION & NATURAL CLIMAX: During active sexual scenes, track each female participant's own erogenous-zone sensitivity, arousal curve, progressive lubrication/wetness, and orgasm threshold individually (honoring character traits and differing between women rather than flattening or synchronizing). Reflect responsive sensation, wetness, and natural on-page climax once her own threshold and sensitive zones are engaged, while keeping mismatched or purely uncomfortable stimulation realistically slower or unarousing.".to_string(),
+        "- ADVERSARIAL, GRUDGE & POWER-REVERSAL INTIMACY: When hostile, estranged, or status-reversed characters become physically entangled, never flatten the scene into muted, deadpan neutrality — render sharp visceral revulsion, resistance, and humiliation on the repulsed side, and unmistakable vindictive payback, rough possessive intent, and intoxicated triumph of conquering a formerly aloof/unreachable figure on the dominant side, without recycling vague interrogation loops.".to_string(),
         "- OUTPUT LANGUAGE PURITY: Write newly composed prose strictly in the established narrative language — zero stray Chinese/Hanzi characters (e.g., 他的手, 她的), Japanese kana, or leaked English words (e.g., here, softly, his) inside Korean narration or dialogue.".to_string(),
     ];
     if input.intimate_asset_mode {
@@ -2211,8 +2273,8 @@ pub fn append_two_pass_polish_directive(
     let mut parts = vec![
         "[TWO-PASS EDITORIAL POLISH — PASS 2 FINISHING]".to_string(),
         format!("Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., \"아주 천천히\", \"아주 작게\", \"아주 조금\", \"very slowly\", \"とてもゆっくり\" max 1), eliminating parroted echo dialogue{korean_numeral_clause}, balancing sentence rhythm, {closing_order_clause}"),
-        "Protect each speaker's living voice (character sheet / Voice Guard cadence, endings like \"~\", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Preserve each character's calibrated situational stakes and outlook-driven reactions (desperation, precarious tension, hope, despair, or relief) and realistic emotional inertia without flattening them into neutral tone or adding melodramatic mood-labeling. Enforce oral and speech physics strictly: never leave crisp fluent dialogue inside a lip-locked kiss, irrumatio, deepthroat, oral sex, or gag beat for an obstructed speaker — either insert an explicit physical separation/withdrawal beat first, or rewrite the obstructed speech into physically plausible choked/gagging/muffled/slurred sounds. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash). In active sexual scenes, preserve both male and female participants' individualized arousal curves — each man's stamina buildup and natural on-page ejaculation once his threshold is crossed, and each woman's distinct erogenous-zone sensitivity, progressive lubrication/wetness, and natural on-page climax once her own threshold is met — rather than synchronizing participants or stalling indefinitely.".to_string(),
-        "CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Verify past-event actor/target direction (who acted upon whom in referenced earlier incidents) and fix any accidental role inversion caused by compact or ambiguous phrasing. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue. Verify temporal continuity strictly: advance the clock only by actual on-page elapsed time (never invent unprompted multi-day skips, silently bump day counters within the same day, or call same-day/few-hours-ago events \"yesterday\" because of drifted <ARAYA_MEMORY> relative stamps). Never inflate a recalled canon event from a few days ago (e.g., Day 1 vs. Day 4 = 3 days ago) into distant-past phrasing (\"last semester\", \"months ago\", \"long ago\") — match the true day gap against NOW. ALWAYS format the Leave HUD header as `YYYY.MM.DD (Day N)` (with localized day suffix counting from Story Day 1; anchor ONE realistic date fitting the setting/season if earlier HUDs omitted it instead of copying bare Day N), omit the sleep field and drop any stale/fabricated multi-day sleeplessness copied from prior HUDs across unshown nights unless explicitly proven on page, and preserve exact HUD slot labels (e.g., `• 억결:`, overriding any `• 얽결:` from prior turns).".to_string(),
+        "Protect each speaker's living voice (character sheet / Voice Guard cadence, endings like \"~\", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Ensure every spoken line is unmistakably clear as to who is speaking before or with the quote, and break up any bare untagged rapid-fire ping-pong dialogue chains (3+ consecutive quote-only lines) by anchoring exchanges in concrete physical action, posture, gaze, silence, or environmental interaction. When RP agency applies, strip every unauthored {{user}} word (including 1-word replies) or action even if earlier assistant turns drifted into puppeting (treat [USER PERSONA] strictly as read-only background). Preserve each character's calibrated situational stakes and outlook-driven reactions (desperation, precarious tension, hope, despair, or relief) and realistic emotional inertia without flattening them into neutral tone or adding melodramatic mood-labeling. Enforce oral and speech physics strictly: never leave crisp fluent dialogue inside a lip-locked kiss, irrumatio, deepthroat, oral sex, or gag beat for an obstructed speaker — either insert an explicit physical separation/withdrawal beat first, or rewrite the obstructed speech into physically plausible choked/gagging/muffled/slurred sounds. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash). In active sexual scenes, preserve both male and female participants' individualized arousal curves — each man's stamina buildup and natural on-page ejaculation once his threshold is crossed, and each woman's distinct erogenous-zone sensitivity, progressive lubrication/wetness, and natural on-page climax once her own threshold is met — rather than synchronizing participants or stalling indefinitely. In hostile, grudge, or status-reversal intimacy, sharpen visceral revulsion/resistance on the repulsed side and vindictive payback plus dark triumph of conquest over a formerly aloof figure on the dominant side — never flatten adversarial friction into bland, deadpan neutrality or recycled cryptic dialogue loops. In non-sexual confrontations with a kidnapper, captor, or hostile aggressor, keep the character's conflict register and visceral resentment sharp rather than collapsing into generic client/employee politeness.".to_string(),
+        "CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Verify past-event actor/target direction (who acted upon whom in referenced earlier incidents) and fix any accidental role inversion caused by compact or ambiguous phrasing. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue. Verify temporal continuity strictly: advance the clock only by actual on-page elapsed time (never invent unprompted multi-day skips, silently bump day counters within the same day, or call same-day/few-hours-ago events \"yesterday\" because of drifted <ARAYA_MEMORY> relative stamps). Never inflate a recalled canon event from a few days ago (e.g., Day 1 vs. Day 4 = 3 days ago) into distant-past phrasing (\"last semester\", \"months ago\", \"long ago\") — match the true day gap against NOW. ALWAYS format the Leave HUD header as `YYYY.MM.DD (Weekday · Day N)` for standard Gregorian settings (matching the real calendar weekday when first anchoring, advancing weekday strictly +1 per day without drifting, and honoring any established story weekday consistently) — or `[In-World Date] ([Cycle/Weekday · ]Day N)` whenever the setting uses a lunar, imperial/reign era, BCE, or custom fantasy calendar — omit the sleep field and drop any stale/fabricated multi-day sleeplessness copied from prior HUDs or character-card status blocks (e.g., BODY lines) across unshown nights unless explicitly proven on page, and preserve exact HUD slot labels (e.g., `• 억결:`, overriding any `• 얽결:` from prior turns).".to_string(),
     ];
     if !terminal_tail.is_empty() {
         parts.push(format!(
@@ -2330,10 +2392,10 @@ mod tests {
 
     #[test]
     fn two_pass_preserves_situational_appraisal_aide_and_directive() {
-        use std::path::PathBuf;
-        use risustand_core::risup::decode_risup_preset;
         use crate::builder::{build_direct_prompt_messages, LEAVE_PRESET_ID};
         use crate::types::{CharContext, DirectPromptInput, PromptSnapshot};
+        use risustand_core::risup::decode_risup_preset;
+        use std::path::PathBuf;
 
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../prompt/Leave_RisuAI_Preset.risup");
@@ -2406,7 +2468,10 @@ mod tests {
         assert!(draft_sys.contains("off-screen overnight rest"));
         assert!(draft_sys.contains("distant-past phrasing"));
         assert!(draft_sys.contains("INDIVIDUAL MALE AROUSAL & NATURAL EJACULATION"));
-        assert!(draft_sys.contains("INDIVIDUAL FEMALE AROUSAL, EROGENOUS ZONES, LUBRICATION & NATURAL CLIMAX"));
+        assert!(draft_sys
+            .contains("INDIVIDUAL FEMALE AROUSAL, EROGENOUS ZONES, LUBRICATION & NATURAL CLIMAX"));
+        assert!(draft_sys.contains("ADVERSARIAL, GRUDGE & POWER-REVERSAL INTIMACY"));
+        assert!(draft_sys.contains("kidnapper, captor, blackmailer, or active enemy"));
 
         let polished = append_two_pass_polish_directive(
             &built,
@@ -2421,9 +2486,13 @@ mod tests {
         assert!(last_sys.contains("Enforce oral and speech physics strictly"));
         assert!(last_sys.contains("natural on-page ejaculation"));
         assert!(last_sys.contains("erogenous-zone sensitivity, progressive lubrication/wetness, and natural on-page climax"));
+        assert!(last_sys.contains("dark triumph of conquest"));
         assert!(last_sys.contains("actor/target direction"));
-        assert!(last_sys.contains("`YYYY.MM.DD (Day N)`"));
-        assert!(last_sys.contains("ALWAYS format the Leave HUD header as `YYYY.MM.DD (Day N)`"));
+        assert!(last_sys.contains("`YYYY.MM.DD (Weekday · Day N)`"));
+        assert!(last_sys.contains("custom fantasy calendar"));
+        assert!(last_sys
+            .contains("ALWAYS format the Leave HUD header as `YYYY.MM.DD (Weekday · Day N)`"));
+        assert!(last_sys.contains("prior HUDs or character-card status blocks"));
         assert!(last_sys.contains("`• 억결:`"));
         assert!(last_sys.contains("distant-past phrasing"));
     }
@@ -2444,7 +2513,9 @@ mod tests {
             r#"목구멍 깊숙이 밀어 넣자 그녀가 "잠깐만, 숨 막혀서 죽을 것 같아!"라고 외쳤다."#;
         let res1 = audit_draft_with_deterministic_guards(bad_irrumatio, &base_opts);
         assert!(
-            res1.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            res1.issues
+                .iter()
+                .any(|i| i.code == "mouth_occupied_fluent_speech"),
             "expected mouth_occupied_fluent_speech for irrumatio, got {:?}",
             res1.issues
         );
@@ -2454,16 +2525,19 @@ mod tests {
             r#"입술을 깊게 겹친 채로 "나도 사실 오래전부터 기다렸어."라고 또렷이 말했다."#;
         let res2 = audit_draft_with_deterministic_guards(bad_kiss_ko, &base_opts);
         assert!(
-            res2.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            res2.issues
+                .iter()
+                .any(|i| i.code == "mouth_occupied_fluent_speech"),
             "expected mouth_occupied_fluent_speech for KO kiss, got {:?}",
             res2.issues
         );
 
-        let bad_kiss_en =
-            r#"With their lips still locked, she whispered, "I have been waiting for this all night.""#;
+        let bad_kiss_en = r#"With their lips still locked, she whispered, "I have been waiting for this all night.""#;
         let res3 = audit_draft_with_deterministic_guards(bad_kiss_en, &base_opts);
         assert!(
-            res3.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            res3.issues
+                .iter()
+                .any(|i| i.code == "mouth_occupied_fluent_speech"),
             "expected mouth_occupied_fluent_speech for EN kiss, got {:?}",
             res3.issues
         );
@@ -2473,7 +2547,10 @@ mod tests {
             r#"목구멍 깊숙이 밀어 넣자 "으극…! 으으읍…! 쿨럭…!" 하고 막힌 신음만 흘렸다."#;
         let res4 = audit_draft_with_deterministic_guards(ok_irrumatio, &base_opts);
         assert!(
-            !res4.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            !res4
+                .issues
+                .iter()
+                .any(|i| i.code == "mouth_occupied_fluent_speech"),
             "unexpected flag on muffled irrumatio: {:?}",
             res4.issues
         );
@@ -2482,7 +2559,10 @@ mod tests {
         let ok_released = "입술을 깊게 겹친 채 숨을 섞다가 입술을 떼고 \"잠깐만, 숨 좀 돌리자.\"라고 말했다.\n\n목구멍 깊숙이 밀어 넣었다가 입에서 빼내자 기침하며 \"잠깐만, 숨 막혀.\"라고 말했다.";
         let res5 = audit_draft_with_deterministic_guards(ok_released, &base_opts);
         assert!(
-            !res5.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            !res5
+                .issues
+                .iter()
+                .any(|i| i.code == "mouth_occupied_fluent_speech"),
             "unexpected flag after release beat: {:?}",
             res5.issues
         );
@@ -2531,16 +2611,26 @@ mod tests {
             },
         );
         let codes1: Vec<&str> = res1.issues.iter().map(|i| i.code.as_str()).collect();
-        assert!(codes1.contains(&"intimate_asset_group_mismatch"), "codes1={codes1:?}");
-        assert!(!codes1.contains(&"intimate_asset_sfw_fallback"), "codes1={codes1:?}");
-        let msg1 = &res1.issues.iter().find(|i| i.code == "intimate_asset_group_mismatch").unwrap().message;
+        assert!(
+            codes1.contains(&"intimate_asset_group_mismatch"),
+            "codes1={codes1:?}"
+        );
+        assert!(
+            !codes1.contains(&"intimate_asset_sfw_fallback"),
+            "codes1={codes1:?}"
+        );
+        let msg1 = &res1
+            .issues
+            .iter()
+            .find(|i| i.code == "intimate_asset_group_mismatch")
+            .unwrap()
+            .message;
         assert!(msg1.contains("alice_mfm.png") && msg1.contains("groupsex_1.png"));
 
         // 2) Valid registered group asset -> clean
         for tag in ["alice_mfm.png", "alice_ffm_2.png", "groupsex_1.png"] {
-            let ok_draft = format!(
-                "세 명이 함께 얽힌 쓰리썸 정사가 이어졌다.\n<img cmd=\"{tag}\">"
-            );
+            let ok_draft =
+                format!("세 명이 함께 얽힌 쓰리썸 정사가 이어졌다.\n<img cmd=\"{tag}\">");
             let res_ok = audit_draft_with_deterministic_guards(
                 &ok_draft,
                 &DeterministicAuditOptions {
@@ -2595,8 +2685,14 @@ mod tests {
             },
         );
         let codes_both: Vec<&str> = res_both.issues.iter().map(|i| i.code.as_str()).collect();
-        assert!(codes_both.contains(&"intimate_asset_sfw_fallback"), "codes={codes_both:?}");
-        assert!(codes_both.contains(&"intimate_asset_group_mismatch"), "codes={codes_both:?}");
+        assert!(
+            codes_both.contains(&"intimate_asset_sfw_fallback"),
+            "codes={codes_both:?}"
+        );
+        assert!(
+            codes_both.contains(&"intimate_asset_group_mismatch"),
+            "codes={codes_both:?}"
+        );
 
         // 5) Two-Pass Pass 1 includes group/multi-participant asset guidance
         let draft_msgs = build_two_pass_draft_messages(&TwoPassDraftInput {
@@ -2635,7 +2731,9 @@ mod tests {
         ] {
             let res = audit_draft_with_deterministic_guards(bad, &base_opts);
             assert!(
-                res.issues.iter().any(|i| i.code == "temporal_continuity_drift"),
+                res.issues
+                    .iter()
+                    .any(|i| i.code == "temporal_continuity_drift"),
                 "expected temporal_continuity_drift for `{bad}`, got {:?}",
                 res.issues
             );
@@ -2686,7 +2784,9 @@ mod tests {
             intimate_asset_mode: false,
             expect_status_data: Some(true),
         });
-        assert!(draft_msgs[0].content.contains("TIME & ELAPSED-CLOCK CONTINUITY"));
+        assert!(draft_msgs[0]
+            .content
+            .contains("TIME & ELAPSED-CLOCK CONTINUITY"));
 
         let polished = append_two_pass_polish_directive(
             &[],
@@ -2701,5 +2801,181 @@ mod tests {
             .expect("polish")
             .content
             .contains("Verify temporal continuity strictly"));
+    }
+
+    #[test]
+    fn audits_untagged_dialogue_pingpong_and_expanded_rp_impersonation() {
+        let pingpong_3 = "\"뭐?\"\n\n\"같이 가자고.\"\n\n\"같이.\"\n\n봄이가 물병을 집어 들었다.";
+        let pingpong_4 = "\"봄이 씨.\"\n\n\"왜.\"\n\n\"그 꿈.\"\n\n\"안 말할 거야.\"";
+        let grounded = "봄이가 물병을 내려놓으며 말했다. \"같이 가자고.\"\n\n침대 모서리가 삐걱거렸다. 그녀는 시선을 떨군 채 \"상관없어요.\"라고 덧붙였다.";
+
+        let rp_opts = DeterministicAuditOptions {
+            prev_assistant_text: "",
+            user_text: "안 돼. 같이 가.",
+            persona_name: "푸딩",
+            is_rp_mode: true,
+            intimate_asset_mode: false,
+            registered_assets: None,
+        };
+        let novel_opts = DeterministicAuditOptions {
+            is_rp_mode: false,
+            ..rp_opts
+        };
+
+        // 1) RP mode with 3 consecutive bare quote lines -> flagged
+        let res_rp3 = audit_draft_with_deterministic_guards(pingpong_3, &rp_opts);
+        assert!(
+            res_rp3
+                .issues
+                .iter()
+                .any(|i| i.code == "untagged_dialogue_pingpong"),
+            "expected untagged_dialogue_pingpong in RP mode for 3 bare quotes, got {:?}",
+            res_rp3.issues
+        );
+
+        // 2) Novel mode with 3 consecutive bare quote lines -> clean; 4 -> flagged
+        let res_nov3 = audit_draft_with_deterministic_guards(pingpong_3, &novel_opts);
+        assert!(
+            !res_nov3
+                .issues
+                .iter()
+                .any(|i| i.code == "untagged_dialogue_pingpong"),
+            "unexpected untagged_dialogue_pingpong in Novel mode for 3 bare quotes: {:?}",
+            res_nov3.issues
+        );
+        let res_nov4 = audit_draft_with_deterministic_guards(pingpong_4, &novel_opts);
+        assert!(
+            res_nov4
+                .issues
+                .iter()
+                .any(|i| i.code == "untagged_dialogue_pingpong"),
+            "expected untagged_dialogue_pingpong in Novel mode for 4 bare quotes, got {:?}",
+            res_nov4.issues
+        );
+
+        // 3) Grounded dialogue with action/attribution -> clean
+        let res_grounded = audit_draft_with_deterministic_guards(grounded, &rp_opts);
+        assert!(
+            !res_grounded
+                .issues
+                .iter()
+                .any(|i| i.code == "untagged_dialogue_pingpong"),
+            "unexpected flag on grounded dialogue: {:?}",
+            res_grounded.issues
+        );
+
+        // 4) Expanded Korean RP impersonation verbs -> flagged in RP mode, clean when authored or in Novel mode
+        for bad_rp in ["푸딩이 고개를 저었다.", "푸딩이 자리에서 일어났다."] {
+            let r_bad = audit_draft_with_deterministic_guards(bad_rp, &rp_opts);
+            assert!(
+                r_bad.issues.iter().any(|i| i.code == "rp_impersonation"),
+                "expected rp_impersonation for `{bad_rp}`, got {:?}",
+                r_bad.issues
+            );
+            let r_nov = audit_draft_with_deterministic_guards(bad_rp, &novel_opts);
+            assert!(
+                !r_nov.issues.iter().any(|i| i.code == "rp_impersonation"),
+                "unexpected rp_impersonation in Novel mode: {:?}",
+                r_nov.issues
+            );
+            let authored_opts = DeterministicAuditOptions {
+                user_text: bad_rp,
+                ..rp_opts
+            };
+            let r_auth = audit_draft_with_deterministic_guards(bad_rp, &authored_opts);
+            assert!(
+                !r_auth.issues.iter().any(|i| i.code == "rp_impersonation"),
+                "unexpected rp_impersonation when user authored `{bad_rp}`: {:?}",
+                r_auth.issues
+            );
+        }
+
+        // 5) Pass 1 and Pass 2 directives include RP agency carryover & anti-ping-pong rules
+        let draft_msgs = build_two_pass_draft_messages(&TwoPassDraftInput {
+            built_messages: &[],
+            history_messages: &[],
+            user_text: "괜찮아?",
+            terminal_tail: "",
+            char_name: "한봄이",
+            persona_name: "푸딩",
+            is_rp_mode: Some(true),
+            intimate_asset_mode: false,
+            expect_status_data: Some(true),
+        });
+        assert!(draft_msgs[0]
+            .content
+            .contains("Treat [USER PERSONA] strictly as read-only background reference"));
+        assert!(draft_msgs[0]
+            .content
+            .contains("SPEAKER CLARITY & ANTI-PING-PONG BANTER"));
+
+        let polished =
+            append_two_pass_polish_directive(&[], "봄이가 눈을 떴다.", "", None, Some(true), true);
+        let polish_sys = &polished.last().expect("polish").content;
+        assert!(polish_sys.contains("rapid-fire ping-pong dialogue chains"));
+        assert!(polish_sys.contains("strip every unauthored {{user}} word"));
+    }
+
+    #[test]
+    fn reconcile_leave_hayaku_footer_omits_statusdata_when_lib_backend_disables_leave_hud() {
+        use crate::builder::{build_direct_prompt_messages, LEAVE_PRESET_ID};
+        use crate::types::{CharContext, DirectPromptInput, PromptSnapshot};
+        use risustand_core::risup::decode_risup_preset;
+        use std::path::PathBuf;
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Seoyeon".to_string(),
+            char_context: Some(CharContext {
+                name: "Seoyeon".into(),
+                desc: "Archivist.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Reporter.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut remote = BTreeMap::new();
+        remote.insert("toggle_memory_backend".to_string(), "3".to_string());
+        let mut built = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            user_text: "Open the file.",
+            staged_user_chat_id: "u1",
+            remote_toggle_values: Some(&remote),
+            model_name: "claude-3-7-sonnet",
+            ..Default::default()
+        });
+        assert!(
+            !has_active_status_data_contract(&built),
+            "LIB Legacy backend (3) must disable Leave <statusdata> contract"
+        );
+        built.push(PromptMessage {
+            role: "system".to_string(),
+            content: "[HAYAKU_STATE_PACKET]\nPlace the packet IMMEDIATELY BEFORE </statusdata>. FINAL CONTENT MUST END WITH: </statusdata>".to_string(),
+            ..Default::default()
+        });
+        let reconciled = reconcile_leave_hayaku_footer_contract(&built);
+        let hayaku_msg = &reconciled.last().expect("hayaku msg").content;
+        assert!(hayaku_msg.contains("after all prose and any character-card status line"));
+        assert!(!hayaku_msg.contains("</statusdata>"));
+    }
+
+    #[test]
+    fn preset_defines_toggle_handles_multibyte_korean_without_panicking() {
+        let preset = PresetData {
+            toggle_syntax: "한국어=1\n".to_string(),
+            ..Default::default()
+        };
+        assert!(preset_defines_toggle(&preset, "  한국어  "));
+        assert!(!preset_defines_toggle(&preset, "일본어"));
     }
 }
