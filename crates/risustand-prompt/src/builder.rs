@@ -1241,4 +1241,207 @@ mod tests {
             "missing persona prompt"
         );
     }
+
+    #[test]
+    fn leave_preset_situational_appraisal_aide_toggles_and_i18n_hud() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let default_vars = parse_preset_default_toggles(
+            preset.effective_toggle_syntax(),
+            preset.effective_default_variables(),
+        );
+        assert_eq!(
+            default_vars
+                .get("toggle_sub_situation_appraisal")
+                .map(String::as_str),
+            Some("1"),
+            "default toggle_sub_situation_appraisal must be 1"
+        );
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Seoyeon".to_string(),
+            char_context: Some(CharContext {
+                name: "Seoyeon".into(),
+                desc: "Quiet archivist.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Investigative reporter.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("The vault door clicked shut.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |pairs: &[(&str, &str)]| -> Vec<PromptMessage> {
+            let mut remote = BTreeMap::new();
+            for (k, v) in pairs {
+                remote.insert((*k).to_string(), (*v).to_string());
+            }
+            build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Check the lock.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                model_name: "claude-3-7-sonnet",
+                ..Default::default()
+            })
+        };
+
+        let join_sys = |msgs: &[PromptMessage]| -> String {
+            msgs.iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1) Default KO (pipeline_mode=1)
+        let ko_msgs = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "1")]);
+        let ko_sys = join_sys(&ko_msgs);
+        assert!(ko_sys.contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"));
+        assert!(ko_sys.contains("per-character situational outlook"));
+        assert!(ko_sys.contains("situational outlook response"));
+        assert!(ko_sys.contains("• 국면:"));
+        assert!(!ko_sys.contains("{{#if"));
+        assert!(!ko_sys.contains("{{/if}}"));
+        assert!(!ko_sys.contains("{{getglobalvar::"));
+
+        // 2) Pipeline Mode 2
+        let m2_msgs = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "2")]);
+        let m2_sys = join_sys(&m2_msgs);
+        assert!(m2_sys.contains("plus each present character's situational outlook"));
+        assert!(m2_sys.contains("· Situational Appraisal"));
+
+        // 3) EN (output_lang=1) — zero Hangul in Leave system blocks
+        let en_msgs = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
+        let en_sys = join_sys(&en_msgs);
+        assert!(en_sys.contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"));
+        assert!(en_sys.contains("• Outlook:"));
+        assert!(!en_sys.contains("• 국면:"));
+        assert!(
+            !en_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "EN Leave system messages leaked Hangul"
+        );
+
+        // 4) JP (output_lang=2) — zero Hangul in Leave system blocks
+        let jp_msgs = run_case(&[("toggle_output_lang", "2"), ("toggle_pipeline_mode", "1")]);
+        let jp_sys = join_sys(&jp_msgs);
+        assert!(jp_sys.contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"));
+        assert!(jp_sys.contains("• 局面:"));
+        assert!(!jp_sys.contains("• 국면:"));
+        assert!(
+            !jp_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "JP Leave system messages leaked Hangul"
+        );
+
+        // 5) Disabled (toggle_sub_situation_appraisal=0)
+        let off_msgs = run_case(&[("toggle_sub_situation_appraisal", "0")]);
+        let off_sys = join_sys(&off_msgs);
+        assert!(!off_sys.contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"));
+        assert!(!off_sys.contains("• 국면:"));
+        assert!(!off_sys.contains("• Outlook:"));
+        assert!(!off_sys.contains("• 局面:"));
+
+        // 6) GRADIA and OOC modes omit the Sub-AIDE
+        let gradia_msgs = run_case(&[("toggle_gradia_compat_mode", "1")]);
+        assert!(!join_sys(&gradia_msgs).contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"));
+
+        let ooc_msgs = run_case(&[("toggle_ooc_mode", "1")]);
+        assert!(!join_sys(&ooc_msgs).contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"));
+    }
+
+    #[test]
+    fn leave_preset_oral_speech_physics_i18n_and_recency_lock() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Seoyeon".to_string(),
+            char_context: Some(CharContext {
+                name: "Seoyeon".into(),
+                desc: "Quiet archivist.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Investigative reporter.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("She leaned closer.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |pairs: &[(&str, &str)]| -> String {
+            let mut remote = BTreeMap::new();
+            for (k, v) in pairs {
+                remote.insert((*k).to_string(), (*v).to_string());
+            }
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Hold her close.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                model_name: "claude-3-7-sonnet",
+                ..Default::default()
+            });
+            msgs.iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let ko_sys = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "1")]);
+        assert!(ko_sys.contains("Deep Oral / Throat Obstruction (irrumatio"));
+        assert!(ko_sys.contains("Lip-Locked Kiss"));
+        assert!(ko_sys.contains("ORAL & SPEECH PHYSICS LOCK (RECENCY CHECK)"));
+        assert!(ko_sys.contains("목구멍 깊숙이 밀어 넣자"));
+        assert!(!ko_sys.contains("{{#if"));
+        assert!(!ko_sys.contains("{{/if}}"));
+
+        let en_sys = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
+        assert!(en_sys.contains("ORAL & SPEECH PHYSICS LOCK (RECENCY CHECK)"));
+        assert!(en_sys.contains("While thrusting deep down her throat"));
+        assert!(
+            !en_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "EN Leave system messages leaked Hangul"
+        );
+
+        let jp_sys = run_case(&[("toggle_output_lang", "2"), ("toggle_pipeline_mode", "1")]);
+        assert!(jp_sys.contains("ORAL & SPEECH PHYSICS LOCK (RECENCY CHECK)"));
+        assert!(jp_sys.contains("喉奥まで押し込まれたまま"));
+        assert!(
+            !jp_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "JP Leave system messages leaked Hangul"
+        );
+
+        let off_sys = run_case(&[("toggle_sub_dialogue", "0")]);
+        assert!(!off_sys.contains("ORAL & SPEECH PHYSICS LOCK (RECENCY CHECK)"));
+        assert!(!off_sys.contains("[SUB-AIDE: Dialogue & Speechcraft]"));
+    }
 }

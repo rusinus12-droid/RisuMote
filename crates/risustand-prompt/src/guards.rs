@@ -1659,6 +1659,138 @@ pub fn audit_draft_with_deterministic_guards(
         }
     }
 
+    // 8) Mouth-occupied fluent speech causality check (irrumatio / deep oral / gag / lip-locked kiss)
+    {
+        let para_sep_re = Regex::new(r"\r?\n\s*\r?\n").expect("re");
+        let kiss_obs_re = Regex::with_flags(
+            r#"(?:입술(?:을|이)\s*(?:[^\s.!?"“”']+\s+){0,2}(?:겹친\s*채|맞댄\s*채|포갠\s*채|삼키며|탐하며|붙인\s*채)|혀(?:를|가)\s*(?:[^\s.!?"“”']+\s+){0,2}(?:섞으며|얽히며|밀어\s*넣으며|휘저으며|탐하며)|키스(?:를\s*(?:[^\s.!?"“”']+\s+){0,2}나누며|하는\s*동안|한\s*채|하며\s*입술을)|입맞춤(?:을\s*(?:[^\s.!?"“”']+\s+){0,2}나누며|하는\s*동안|한\s*채)|\b(?:lips\s+(?:still\s+)?(?:locked|pressed\s+together|sealed)|tongues?\s+(?:tangled|entwined|sliding\s+inside)|mid[- ]?kiss|while\s+kissing|kissing\s+(?:her|him|them)\s+deeply)\b|唇を(?:重ねたまま|塞いだまま|合わせたまま)|舌を(?:絡めながら|絡ませたまま|押し込みながら)|キス(?:しながら|したまま))"#,
+            "i",
+        )
+        .expect("re");
+        let deep_oral_obs_re = Regex::with_flags(
+            r#"(?:이라마치오|아라마치오|딥쓰롯|목구멍(?:까지|\s*안쪽(?:까지|으로)?|\s*깊숙이|을|에|으로)?\s*(?:[^\s.!?"“”']+\s+){0,2}(?:찔|박|밀어|채우|처박|쑤셔|관통)|입\s*안(?:을|에|으로)?\s*(?:[^\s.!?"“”']+\s+){0,2}(?:밀어\s*넣|처박|쑤셔|채우|물고|머금고|삼킨\s*채)|성기(?:를|가)\s*(?:[^\s.!?"“”']+\s+){0,2}(?:입|목구멍)|재갈(?:을|이)\s*(?:물|채)|입을\s*(?:틀어막|손으로\s*막)|\b(?:irrumatio|deepthroat(?:ing|ed)?|throat[- ]?fuck(?:ing|ed)?|rammed\s+(?:down|into)\s+(?:her|his|their)\s+throat|mouth\s+(?:stuffed|filled|gagged|occupied)\s+(?:with|by)|gagged\s+(?:with|by)|hand\s+clamped\s+over\s+(?:her|his|their)\s+mouth)\b|イラマチオ|ディープスロート|喉奥(?:まで|に|を)(?:突|押し込|貫)|口(?:の中|を)(?:塞|いっぱいに|含んだまま|咥えたまま)|猿轡)"#,
+            "i",
+        )
+        .expect("re");
+        let oral_release_re = Regex::with_flags(
+            r"(?:입술(?:을|이)\s*(?:떼|떨어|풀|거두)|입에서\s*(?:빼|빠져|거두|뽑|놓)|목구멍에서\s*(?:빼|빠져|뽑)|재갈(?:을|이)\s*(?:풀|빼|벗)|손(?:을|이)\s*(?:떼|거두|치우|풀)|고개를\s*(?:돌려|젖혀|빼)|몸을\s*(?:물리|떼)|\b(?:pulled\s+(?:out|back|away)|broke\s+(?:the\s+)?kiss|parted\s+(?:their|her|his)\s+lips|released\s+(?:her|his|their)\s+(?:mouth|jaw|lips)|removed\s+the\s+gag|slipped\s+out\s+of\s+(?:her|his|their)\s+mouth|withdrew)\b|唇を(?:離|はな|解)|口から(?:抜|引き抜|離)|猿轡を(?:外|解)|手を(?:離|退け))",
+            "i",
+        )
+        .expect("re");
+        let muffled_re = Regex::with_flags(
+            r"(?:으읍|으극|으으|우욱|흐읍|흐극|응읍|커흑|쿨럭|끅|음음|으응|아읍|흐응|응으|으븝|우읍|흡|됴|듀|셰|키슈|하랑|\b(?:mm+p?h|ghk|urk|hngh|nngh|mngh|gack)\b|んっ|んむ|うぐ|むぐ|ふぐ|げほ|んぶ|んふ)",
+            "i",
+        )
+        .expect("re");
+        let quote_re =
+            Regex::new(r#"(?:["“]([^"”\n]{2,160})["”]|[「『]([^」』\n]{2,160})[」』])"#).expect("re");
+
+        let mut suspect_quotes: Vec<String> = Vec::new();
+        let mut saw_deep_oral = false;
+        let mut saw_kiss = false;
+
+        for para in split_with_regex(&para_sep_re, &visible_draft) {
+            let kiss_m = kiss_obs_re.find(para);
+            let deep_m = deep_oral_obs_re.find(para);
+            let obs_start = match (kiss_m, deep_m) {
+                (Some(km), Some(dm)) => {
+                    if dm.start() <= km.start() {
+                        saw_deep_oral = true;
+                        dm.end()
+                    } else {
+                        saw_kiss = true;
+                        km.end()
+                    }
+                }
+                (None, Some(dm)) => {
+                    saw_deep_oral = true;
+                    dm.end()
+                }
+                (Some(km), None) => {
+                    saw_kiss = true;
+                    km.end()
+                }
+                (None, None) => continue,
+            };
+
+            let mut capped_end = (obs_start + 260).min(para.len());
+            while capped_end > obs_start && !para.is_char_boundary(capped_end) {
+                capped_end -= 1;
+            }
+            let window_end = oral_release_re
+                .find(&para[obs_start..])
+                .map(|rm| (obs_start + rm.start()).min(capped_end))
+                .unwrap_or(capped_end);
+            let window = &para[obs_start..window_end];
+
+            for qm in quote_re.find_iter(window) {
+                let q = qm
+                    .group(1)
+                    .or_else(|| qm.group(2))
+                    .map(|r| window[r].trim())
+                    .unwrap_or("");
+                if q.is_empty() || muffled_re.find(q).is_some() {
+                    continue;
+                }
+                let has_cjk_or_hangul = q.chars().any(|c| {
+                    ('\u{AC00}'..='\u{D7A3}').contains(&c)
+                        || ('\u{3040}'..='\u{30FF}').contains(&c)
+                        || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                });
+                let core_chars = q
+                    .chars()
+                    .filter(|c| {
+                        ('\u{AC00}'..='\u{D7A3}').contains(c)
+                            || ('\u{3040}'..='\u{30FF}').contains(c)
+                            || ('\u{4E00}'..='\u{9FFF}').contains(c)
+                            || c.is_ascii_alphabetic()
+                    })
+                    .count();
+                let break_count = q
+                    .chars()
+                    .filter(|&c| matches!(c, '…' | ',' | '—' | '-'))
+                    .count();
+
+                if has_cjk_or_hangul {
+                    if core_chars < 6 {
+                        continue;
+                    }
+                } else {
+                    let ascii_words = q.split_whitespace().count();
+                    if core_chars < 12 || ascii_words < 3 {
+                        continue;
+                    }
+                }
+                if core_chars <= 10 && break_count >= 2 {
+                    continue;
+                }
+
+                suspect_quotes.push(format!("\"{}\"", truncate_chars(q, 36)));
+                if suspect_quotes.len() >= 2 {
+                    break;
+                }
+            }
+            if suspect_quotes.len() >= 2 {
+                break;
+            }
+        }
+
+        if !suspect_quotes.is_empty() {
+            let mode_note = match (saw_deep_oral, saw_kiss) {
+                (true, _) => "During deep oral / irrumatio / gag obstruction, zero crisp words are physically possible from the obstructed mouth — emit only choked/gagging/muffled sounds until an explicit withdrawal or release beat restores airflow.",
+                (false, true) => "During a lip-locked kiss, neither speaker can utter crisp fluent sentences — either show an explicit lip-separation beat first, or collapse the obstructed speech into slurred/muffled fragments.",
+                (false, false) => "",
+            };
+            issues.push(DraftAuditIssue {
+                code: "mouth_occupied_fluent_speech".into(),
+                message: format!(
+                    "Physically impossible fluent dialogue while mouth/lips/throat are occupied ({}). {mode_note} Keep any clearly unobstructed partner line intact.",
+                    suspect_quotes.join("; ")
+                ),
+            });
+        }
+    }
+
     DraftAuditResult {
         ok: issues.is_empty(),
         issues,
@@ -1831,7 +1963,7 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
         } else if tier2_re.find(&pass1_sys).is_some() {
             (2, 24000)
         } else if tier3_re.find(&pass1_sys).is_some() {
-            (3, 12000)
+            (3, 16000)
         } else if re_bianca.find(&pass1_sys).is_some() {
             (4, 24000)
         } else {
@@ -1926,8 +2058,10 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
         "- TERMINAL-FIRST CONTINUITY: Continue seamlessly from the immediately preceding scene tail without replaying earlier turns or adding sudden contrived interruptions.".to_string(),
         "- CANON & LORE FIDELITY: Strictly honor [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and the latest continuity snapshot (relationships, shared residence/locations, known secrets, asset tags, and speech registers). Never treat an established neighbor, relationship, or known fact as newly discovered.".to_string(),
         "- CHARACTER VOICE FIDELITY: Match each speaker's character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats.".to_string(),
+        "- SITUATIONAL APPRAISAL & OUTLOOK RESPONSE: Judge each present character's perceived situational outlook (desperate/cornered, precarious/tense, hopeful/opening, hopeless/despairing, or relieved/ordinary) strictly from what they know and face right now, and express it through concrete decisions, timing, risk tolerance, posture, and voice filtered by their temperament (showing, never flatly labeling emotions, and never manufacturing crisis in ordinary scenes).".to_string(),
         "- NATURAL PHYSICAL TRANSITIONS: When a character moves into a physical context that implies attire or posture changes (e.g., entering a bath or shower to wash), show the natural undressing/transition on-screen rather than keeping them awkwardly clothed.".to_string(),
         "- ANATOMICAL & SPATIAL FEASIBILITY: Strictly honor physical reach, insertion depth, occlusion, and knowledge boundaries — never have a character touch, see, or detect something physically unreachable in the current posture (e.g., feeling the enclosed tip or pinhole of a condom with external fingers while fully inserted during penetration) or leak hidden secrets they have no sensory path to learn.".to_string(),
+        "- ORAL & SPEECH CAUSALITY (KISS / IRRUMATIO / ORAL / GAG): Enforce vocal physics strictly — during irrumatio, deepthroat, or full mouth/gag obstruction, the obstructed character CANNOT pronounce crisp intelligible words (emit ONLY choked, gagging, or nasal muffled sounds like \"Mmmph—! Ghk...!\" until an explicit withdrawal/release beat restores airflow). During lip-locked kisses, NEITHER participant can speak fluent multi-word sentences — either show an explicit lip-separation beat BEFORE clear dialogue, OR render slurred, consonant-blurred muffled fragments.".to_string(),
         "- OUTPUT LANGUAGE PURITY: Write newly composed prose strictly in the established narrative language — zero stray Chinese/Hanzi characters (e.g., 他的手, 她的), Japanese kana, or leaked English words (e.g., here, softly, his) inside Korean narration or dialogue.".to_string(),
     ];
     if input.intimate_asset_mode {
@@ -2013,7 +2147,7 @@ pub fn append_two_pass_polish_directive(
     let mut parts = vec![
         "[TWO-PASS EDITORIAL POLISH — PASS 2 FINISHING]".to_string(),
         format!("Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices, cutting crutch intensifier adverbs (e.g., \"아주 천천히\", \"아주 작게\", \"아주 조금\", \"very slowly\", \"とてもゆっくり\" max 1), eliminating parroted echo dialogue{korean_numeral_clause}, balancing sentence rhythm, {closing_order_clause}"),
-        "Protect each speaker's living voice (character sheet / Voice Guard cadence, endings like \"~\", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash).".to_string(),
+        "Protect each speaker's living voice (character sheet / Voice Guard cadence, endings like \"~\", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Preserve each character's calibrated situational stakes and outlook-driven reactions (desperation, precarious tension, hope, despair, or relief) and realistic emotional inertia without flattening them into neutral tone or adding melodramatic mood-labeling. Enforce oral and speech physics strictly: never leave crisp fluent dialogue inside a lip-locked kiss, irrumatio, deepthroat, oral sex, or gag beat for an obstructed speaker — either insert an explicit physical separation/withdrawal beat first, or rewrite the obstructed speech into physically plausible choked/gagging/muffled/slurred sounds. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash).".to_string(),
         "CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue.".to_string(),
     ];
     if !terminal_tail.is_empty() {
@@ -2128,5 +2262,167 @@ mod tests {
         assert!(normalized[3].content.contains("[Scene]"));
         assert_eq!(normalized[4].content, "Real input");
         assert!(normalized[5].content.contains("[FINAL OUTPUT LOCK]"));
+    }
+
+    #[test]
+    fn two_pass_preserves_situational_appraisal_aide_and_directive() {
+        use std::path::PathBuf;
+        use risustand_core::risup::decode_risup_preset;
+        use crate::builder::{build_direct_prompt_messages, LEAVE_PRESET_ID};
+        use crate::types::{CharContext, DirectPromptInput, PromptSnapshot};
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Seoyeon".to_string(),
+            char_context: Some(CharContext {
+                name: "Seoyeon".into(),
+                desc: "Archivist under pressure.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Investigative reporter.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("The deadline clock ticked down.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let mut remote = BTreeMap::new();
+        remote.insert("toggle_nsfw_mode".to_string(), "3".to_string());
+        remote.insert("toggle_sub_intimacy".to_string(), "1".to_string());
+        remote.insert("toggle_sub_intimacy_asset".to_string(), "1".to_string());
+        remote.insert("toggle_sub_body_repro".to_string(), "1".to_string());
+
+        let built = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &history,
+            user_text: "Show me the ledger.",
+            staged_user_chat_id: "u1",
+            remote_toggle_values: Some(&remote),
+            model_name: "claude-3-7-sonnet",
+            ..Default::default()
+        });
+
+        let draft_msgs = build_two_pass_draft_messages(&TwoPassDraftInput {
+            built_messages: &built,
+            history_messages: &history,
+            user_text: "Show me the ledger.",
+            terminal_tail: "The deadline clock ticked down.",
+            char_name: "Seoyeon",
+            persona_name: "Minho",
+            is_rp_mode: Some(true),
+            intimate_asset_mode: true,
+            expect_status_data: Some(true),
+        });
+        let draft_sys = draft_msgs
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            draft_sys.contains("[SUB-AIDE: Situational Appraisal & Outlook Response]"),
+            "Pass 1 must preserve Situational Appraisal Sub-AIDE without truncation"
+        );
+        assert!(draft_sys.contains("SITUATIONAL APPRAISAL & OUTLOOK RESPONSE"));
+
+        let polished = append_two_pass_polish_directive(
+            &built,
+            "Seoyeon slid the ledger across the desk.",
+            "The deadline clock ticked down.",
+            None,
+            Some(true),
+            true,
+        );
+        let last_sys = &polished.last().expect("polish msg").content;
+        assert!(last_sys.contains("calibrated situational stakes and outlook-driven reactions"));
+        assert!(last_sys.contains("Enforce oral and speech physics strictly"));
+    }
+
+    #[test]
+    fn audits_mouth_occupied_fluent_speech_for_irrumatio_and_kiss() {
+        let base_opts = DeterministicAuditOptions {
+            prev_assistant_text: "",
+            user_text: "계속 진행해.",
+            persona_name: "민수",
+            is_rp_mode: true,
+            intimate_asset_mode: false,
+            registered_assets: None,
+        };
+
+        // 1) Irrumatio with fluent Korean speech -> flagged
+        let bad_irrumatio =
+            r#"목구멍 깊숙이 밀어 넣자 그녀가 "잠깐만, 숨 막혀서 죽을 것 같아!"라고 외쳤다."#;
+        let res1 = audit_draft_with_deterministic_guards(bad_irrumatio, &base_opts);
+        assert!(
+            res1.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            "expected mouth_occupied_fluent_speech for irrumatio, got {:?}",
+            res1.issues
+        );
+
+        // 2) Lip-locked kiss with fluent Korean & English speech -> flagged
+        let bad_kiss_ko =
+            r#"입술을 깊게 겹친 채로 "나도 사실 오래전부터 기다렸어."라고 또렷이 말했다."#;
+        let res2 = audit_draft_with_deterministic_guards(bad_kiss_ko, &base_opts);
+        assert!(
+            res2.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            "expected mouth_occupied_fluent_speech for KO kiss, got {:?}",
+            res2.issues
+        );
+
+        let bad_kiss_en =
+            r#"With their lips still locked, she whispered, "I have been waiting for this all night.""#;
+        let res3 = audit_draft_with_deterministic_guards(bad_kiss_en, &base_opts);
+        assert!(
+            res3.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            "expected mouth_occupied_fluent_speech for EN kiss, got {:?}",
+            res3.issues
+        );
+
+        // 3) Properly muffled/choked irrumatio vocalization -> clean
+        let ok_irrumatio =
+            r#"목구멍 깊숙이 밀어 넣자 "으극…! 으으읍…! 쿨럭…!" 하고 막힌 신음만 흘렸다."#;
+        let res4 = audit_draft_with_deterministic_guards(ok_irrumatio, &base_opts);
+        assert!(
+            !res4.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            "unexpected flag on muffled irrumatio: {:?}",
+            res4.issues
+        );
+
+        // 4) Explicit separation / withdrawal before clear speech -> clean
+        let ok_released = "입술을 깊게 겹친 채 숨을 섞다가 입술을 떼고 \"잠깐만, 숨 좀 돌리자.\"라고 말했다.\n\n목구멍 깊숙이 밀어 넣었다가 입에서 빼내자 기침하며 \"잠깐만, 숨 막혀.\"라고 말했다.";
+        let res5 = audit_draft_with_deterministic_guards(ok_released, &base_opts);
+        assert!(
+            !res5.issues.iter().any(|i| i.code == "mouth_occupied_fluent_speech"),
+            "unexpected flag after release beat: {:?}",
+            res5.issues
+        );
+
+        // 5) Two-Pass Pass 1 includes ORAL & SPEECH CAUSALITY
+        let draft_msgs = build_two_pass_draft_messages(&TwoPassDraftInput {
+            built_messages: &[],
+            history_messages: &[],
+            user_text: "계속 진행해.",
+            terminal_tail: "",
+            char_name: "서연",
+            persona_name: "민수",
+            is_rp_mode: Some(true),
+            intimate_asset_mode: false,
+            expect_status_data: Some(false),
+        });
+        assert!(draft_msgs[0].content.contains("ORAL & SPEECH CAUSALITY"));
     }
 }
