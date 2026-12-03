@@ -27,10 +27,10 @@ use crate::storage::{
     PluginStorageState, RuntimeLedgerRecord,
 };
 use crate::types::{
-    BoxFuture, CustomPluginEntry, LiveGuiEventOptions, LiveGuiFileInput, PcPluginEntry,
-    PluginAdapterOptions, PluginHooksSummary, PluginHost, PluginListItem, PluginTurnContext,
-    PluginUiItem, ResolvedPluginEntry, RootWidgetClickOptions, RootWidgetDragOptions,
-    SurfaceActionOptions, VmBlobEntry, VmDownloadEntry,
+    BoxFuture, CustomPluginEntry, LiveGuiClientView, LiveGuiEventOptions, LiveGuiFileInput,
+    PcPluginEntry, PluginAdapterOptions, PluginHooksSummary, PluginHost, PluginListItem,
+    PluginScript, PluginTurnContext, PluginUiItem, ResolvedPluginEntry, RootWidgetClickOptions,
+    RootWidgetDragOptions, SurfaceActionOptions, VmBlobEntry, VmDownloadEntry,
 };
 use crate::vm::{PluginVmHandle, VmHostDispatcher};
 
@@ -40,18 +40,30 @@ const LIVE_GUI_HOST_REQUEST_MAX: usize = 8;
 const LIVE_GUI_CLIPBOARD_MAX_CHARS: usize = 2 * 1024 * 1024;
 const LIVE_GUI_FILES_MAX_BYTES: usize = 16 * 1024 * 1024;
 const LIVE_GUI_FILES_MAX_COUNT: usize = 16;
+/// Upper bound for one plugin hook or provider call. These legitimately wait on LLM and image
+/// requests for minutes (the Node adapter never cut them off), so this only catches hooks whose
+/// promise will never settle.
+const HOOK_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 
 #[derive(Debug, Clone, Default)]
 struct LiveGuiMeta {
     open: bool,
     open_seq: u64,
     attached: bool,
+    had_content: bool,
     active_entry_id: String,
-    last_styles_rev: String,
-    last_rev: String,
     capturing_logs: bool,
     captured_logs: Vec<String>,
     host_requests: Vec<(u64, Value)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FloatingWidgetCache {
+    blocks: Vec<String>,
+    styles: Vec<Value>,
+    modals: Vec<Value>,
+    from_idle_include: bool,
+    container_visible: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -61,6 +73,7 @@ struct ActivePluginMeta {
     has_body_intercepter: bool,
     providers: Vec<String>,
     live_gui: LiveGuiMeta,
+    last_floating_snapshot: Option<FloatingWidgetCache>,
 }
 
 #[derive(Clone)]
@@ -87,18 +100,73 @@ struct HookFrame {
     llm_count: usize,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct ActionTracker {
     db_mutated: bool,
     surface_mutated: bool,
     opened_container_plugin: String,
 }
 
+/// Hooks and UI actions from several requests overlap freely, so each one registers under its
+/// own id instead of sharing a single "current" slot.
 #[derive(Default)]
 struct AdapterRuntimeTracker {
-    active_hook_frame: Option<HookFrame>,
-    active_action_tracker: Option<ActionTracker>,
-    pending_async_ops: HashMap<String, usize>,
+    next_id: u64,
+    hook_frames: Vec<(u64, HookFrame)>,
+    actions: Vec<(u64, ActionTracker)>,
+}
+
+impl AdapterRuntimeTracker {
+    fn hook_frame_mut(&mut self, plugin_name: &str) -> Option<&mut HookFrame> {
+        self.hook_frames
+            .iter_mut()
+            .rev()
+            .map(|(_, f)| f)
+            .find(|f| f.plugin_name == plugin_name)
+    }
+
+    fn mark_actions(&mut self, mark: impl Fn(&mut ActionTracker)) {
+        for (_, action) in &mut self.actions {
+            mark(action);
+        }
+    }
+}
+
+/// Registers a UI action for as long as it lives.
+struct ActionScope {
+    tracker: Arc<StdMutex<AdapterRuntimeTracker>>,
+    id: u64,
+}
+
+impl ActionScope {
+    fn begin(tracker: &Arc<StdMutex<AdapterRuntimeTracker>>) -> Self {
+        let mut tr = tracker.lock().unwrap();
+        tr.next_id += 1;
+        let id = tr.next_id;
+        tr.actions.push((id, ActionTracker::default()));
+        drop(tr);
+        Self {
+            tracker: tracker.clone(),
+            id,
+        }
+    }
+
+    fn snapshot(&self) -> ActionTracker {
+        let tr = self.tracker.lock().unwrap();
+        tr.actions
+            .iter()
+            .find(|(id, _)| *id == self.id)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for ActionScope {
+    fn drop(&mut self) {
+        if let Ok(mut tr) = self.tracker.lock() {
+            tr.actions.retain(|(id, _)| *id != self.id);
+        }
+    }
 }
 
 struct PluginRegistry {
@@ -149,6 +217,9 @@ pub struct PluginAdapter {
     init_waiters: StdMutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     sync_pc_lock: AsyncMutex<()>,
     flush_dirty_lock: AsyncMutex<()>,
+    /// Serializes loading and unloading, so overlapping sync / reload / toggle requests cannot
+    /// leave two copies of one plugin running.
+    lifecycle_lock: AsyncMutex<()>,
     display_seq: AtomicUsize,
     self_weak: StdRwLock<Weak<PluginAdapter>>,
 }
@@ -318,6 +389,8 @@ impl PluginAdapter {
         let custom = storage_state.load_custom_plugins();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
+            // Idle limit, not a total one: auxiliary LLM and image requests take minutes.
+            .read_timeout(Duration::from_secs(300))
             .build()
             .expect("build reqwest client");
         let tokio_handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
@@ -341,6 +414,7 @@ impl PluginAdapter {
             init_waiters: StdMutex::new(HashMap::new()),
             sync_pc_lock: AsyncMutex::new(()),
             flush_dirty_lock: AsyncMutex::new(()),
+            lifecycle_lock: AsyncMutex::new(()),
             display_seq: AtomicUsize::new(0),
             self_weak: StdRwLock::new(Weak::new()),
         });
@@ -370,40 +444,6 @@ impl PluginAdapter {
         );
     }
 
-    async fn track_plugin_async<T>(
-        &self,
-        plugin_name: &str,
-        fut: impl std::future::Future<Output = T>,
-    ) -> T {
-        let key = plugin_name.trim().to_string();
-        if !key.is_empty() {
-            if let Ok(mut tr) = self.tracker.lock() {
-                *tr.pending_async_ops.entry(key.clone()).or_insert(0) += 1;
-            }
-        }
-        let out = fut.await;
-        if !key.is_empty() {
-            if let Ok(mut tr) = self.tracker.lock() {
-                if let Some(c) = tr.pending_async_ops.get_mut(&key) {
-                    if *c <= 1 {
-                        tr.pending_async_ops.remove(&key);
-                    } else {
-                        *c -= 1;
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn pending_ops_count(&self, plugin_name: &str) -> usize {
-        self.tracker
-            .lock()
-            .ok()
-            .and_then(|tr| tr.pending_async_ops.get(plugin_name).copied())
-            .unwrap_or(0)
-    }
-
     fn append_hook_step_log(&self, plugin_name: &str, text: &str) {
         let clean: String = text
             .split_whitespace()
@@ -416,11 +456,8 @@ impl PluginAdapter {
             return;
         }
         if let Ok(mut tr) = self.tracker.lock() {
-            if let Some(ref mut frame) = tr.active_hook_frame {
-                if frame.plugin_name == plugin_name
-                    && frame.logs.last().map(String::as_str) != Some(clean.as_str())
-                    && frame.logs.len() < 20
-                {
+            if let Some(frame) = tr.hook_frame_mut(plugin_name) {
+                if frame.logs.last() != Some(&clean) && frame.logs.len() < 20 {
                     frame.logs.push(clean);
                 }
             }
@@ -443,12 +480,9 @@ impl PluginAdapter {
             let Ok(mut tr) = self.tracker.lock() else {
                 return;
             };
-            let Some(ref mut frame) = tr.active_hook_frame else {
+            let Some(frame) = tr.hook_frame_mut(plugin_name) else {
                 return;
             };
-            if frame.plugin_name != plugin_name {
-                return;
-            }
             if !explicit && frame.explicit {
                 return;
             }
@@ -506,7 +540,7 @@ impl PluginAdapter {
                         .collect::<Vec<_>>()
                         .join(" ")
                         .chars()
-                        .take(320)
+                        .take(640)
                         .collect();
                     if !clean.is_empty() {
                         if let Some(meta_arc) = self.get_plugin_meta(plugin_name) {
@@ -535,9 +569,7 @@ impl PluginAdapter {
             }
             "surfaceMutated" => {
                 if let Ok(mut tr) = self.tracker.lock() {
-                    if let Some(ref mut act) = tr.active_action_tracker {
-                        act.surface_mutated = true;
-                    }
+                    tr.mark_actions(|act| act.surface_mutated = true);
                 }
                 let host = self.host.clone();
                 let pn = plugin_name.to_string();
@@ -549,15 +581,18 @@ impl PluginAdapter {
                 if let Some(meta_arc) = self.get_plugin_meta(plugin_name) {
                     if let Ok(mut meta) = meta_arc.write() {
                         meta.live_gui.open = true;
-                        meta.live_gui.open_seq += 1;
+                        meta.live_gui.open_seq = payload
+                            .get("openSeq")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(meta.live_gui.open_seq + 1);
                     }
                 }
                 if let Ok(mut tr) = self.tracker.lock() {
-                    if let Some(ref mut act) = tr.active_action_tracker {
+                    tr.mark_actions(|act| {
                         if act.opened_container_plugin.is_empty() {
                             act.opened_container_plugin = plugin_name.to_string();
                         }
-                    }
+                    });
                 }
             }
             "hideContainer" => {
@@ -841,7 +876,12 @@ impl PluginAdapter {
 
     // ---- Lifecycle: load / unload / reconcile / registry mutations ----
     async fn unload_plugin(&self, name: &str) {
-        let removed_vm: Option<ActiveHostEntry> = {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.unload_plugin_locked(name).await;
+    }
+
+    async fn unload_plugin_locked(&self, name: &str) {
+        let removed: Option<ActiveHostEntry> = {
             let mut reg = self.registry.write().await;
             reg.active_order.retain(|x| x != name);
             reg.active_hosts.remove(name)
@@ -849,11 +889,9 @@ impl PluginAdapter {
         if let Ok(mut m) = self.metas.write() {
             m.remove(name);
         }
-        if let Some(inst) = removed_vm {
-            let _ = inst.vm.call_js("runUnloads", json!({}), 2000).await;
-            if let Ok(vm) = Arc::try_unwrap(inst.vm) {
-                vm.shutdown().await;
-            }
+        if let Some(inst) = removed {
+            let _ = inst.vm.call_js("runUnloads", json!({}), 5000).await;
+            inst.vm.shutdown().await;
         }
         if let Ok(mut st) = self.storage.lock() {
             st.revoke_plugin_object_urls(name);
@@ -861,6 +899,7 @@ impl PluginAdapter {
     }
 
     async fn load_plugin(&self, name: &str) -> bool {
+        let _guard = self.lifecycle_lock.lock().await;
         let entry_opt = {
             let reg = self.registry.read().await;
             Self::get_plugin_entry_from_reg(&reg, name)
@@ -868,7 +907,7 @@ impl PluginAdapter {
         let Some(entry) = entry_opt else {
             return false;
         };
-        self.unload_plugin(name).await;
+        self.unload_plugin_locked(name).await;
         {
             let mut reg = self.registry.write().await;
             reg.last_errors.remove(name);
@@ -900,7 +939,8 @@ impl PluginAdapter {
             entry.script.clone(),
             dispatcher,
             self.tokio_handle.clone(),
-        );
+        )
+        .await;
 
         match spawned {
             Ok(vm) => {
@@ -1063,7 +1103,7 @@ impl PluginAdapter {
         vm.call_js(
             "invokeProvider",
             json!({ "providerName": provider_name, "req": req }),
-            120_000,
+            HOOK_TIMEOUT_MS,
         )
         .await
     }
@@ -1089,7 +1129,7 @@ impl PluginAdapter {
         let Some(arr) = meta_list.as_array() else {
             return Ok(Vec::new());
         };
-        let prev_scripts: HashMap<String, String> = {
+        let prev_scripts: HashMap<String, PluginScript> = {
             let reg = self.registry.read().await;
             reg.pc_plugins
                 .iter()
@@ -1115,7 +1155,7 @@ impl PluginAdapter {
                     && !expected_sig.is_empty()
                     && compute_plugin_script_sig(prev) == expected_sig
                 {
-                    Some(prev.clone())
+                    Some(prev.to_string())
                 } else {
                     None
                 }
@@ -1190,7 +1230,7 @@ impl PluginAdapter {
         let mut to_reload: Vec<String> = Vec::new();
         {
             let mut reg = self.registry.write().await;
-            let prev_scripts: HashMap<String, String> = reg
+            let prev_scripts: HashMap<String, PluginScript> = reg
                 .pc_plugins
                 .iter()
                 .map(|(k, v)| (k.clone(), v.script.clone()))
@@ -1228,7 +1268,7 @@ impl PluginAdapter {
                     .unwrap_or_default();
                 let pc_enabled = raw.get("enabled").and_then(Value::as_bool) != Some(false);
                 if reg.active_hosts.contains_key(&p_name)
-                    && prev_scripts.get(&p_name).map(String::as_str) != Some(script)
+                    && prev_scripts.get(&p_name).map(|s| &**s) != Some(script)
                 {
                     to_reload.push(p_name.clone());
                 }
@@ -1239,7 +1279,7 @@ impl PluginAdapter {
                         name: p_name,
                         display_name,
                         version,
-                        script: script.to_string(),
+                        script: script.into(),
                         header,
                         pc_real_arg,
                         pc_enabled,
@@ -1318,7 +1358,7 @@ impl PluginAdapter {
             } else {
                 filename.to_string()
             },
-            script: script.to_string(),
+            script: script.into(),
             header: Some(header),
             default_enabled: enabled,
             updated_at: now_ms(),
@@ -1516,16 +1556,27 @@ impl PluginAdapter {
         args: Vec<Value>,
         timeout_ms: u64,
     ) -> Result<Value, String> {
-        if let Ok(mut st) = self.storage.lock() {
+        let (token, read) = {
+            let mut st = self.storage.lock().map_err(|e| e.to_string())?;
             if let Some(hit) = st.get_fresh_read_cache(cache_key) {
                 return Ok(hit);
             }
-        }
-        let val = self.host.rpc_invoke(method, args, timeout_ms).await?;
+            st.join_or_start_read(cache_key, || {
+                let host = self.host.clone();
+                let method = method.to_string();
+                Box::pin(async move { host.rpc_invoke(&method, args, timeout_ms).await })
+            })
+        };
+        let res = read.await;
         if let Ok(mut st) = self.storage.lock() {
-            st.put_read_cache(cache_key.to_string(), val.clone());
+            let still_current = st.finish_read(cache_key, token);
+            if let Ok(ref val) = res {
+                if still_current && (method != "db.getDatabase" || val.is_object()) {
+                    st.put_read_cache(cache_key.to_string(), val.clone());
+                }
+            }
         }
-        Ok(val)
+        res
     }
 
     pub async fn flush_dirty_store_ops(&self) -> (usize, usize) {
@@ -1610,83 +1661,79 @@ impl PluginAdapter {
 
     // ---- Shared Storage Primitives ----
     async fn store_get(&self, store_kind: &str, key: &str, plugin_name: &str) -> Value {
-        self.track_plugin_async(plugin_name, async {
-            let dirty_val: Option<Value> = {
-                let Ok(mut st) = self.storage.lock() else {
-                    return Value::Null;
+        let dirty_val: Option<Value> = {
+            let Ok(mut st) = self.storage.lock() else {
+                return Value::Null;
+            };
+            st.record_storage_event(plugin_name, "read", store_kind, key, true, "");
+            if let Some(dirty) = st.dirty_store_ops.get(&format!("{store_kind}\0{key}")) {
+                let v = if dirty.op == "remove" {
+                    Value::Null
+                } else {
+                    dirty.value.clone().unwrap_or(Value::Null)
                 };
-                st.record_storage_event(plugin_name, "read", store_kind, key, true, "");
-                if let Some(dirty) = st.dirty_store_ops.get(&format!("{store_kind}\0{key}")) {
-                    let v = if dirty.op == "remove" {
-                        Value::Null
-                    } else {
-                        dirty.value.clone().unwrap_or(Value::Null)
-                    };
-                    Some(v)
-                } else if st
-                    .dirty_store_ops
-                    .get(&format!("{store_kind}\0*"))
-                    .is_some_and(|d| d.op == "clear")
-                {
-                    Some(Value::Null)
+                Some(v)
+            } else if st
+                .dirty_store_ops
+                .get(&format!("{store_kind}\0*"))
+                .is_some_and(|d| d.op == "clear")
+            {
+                Some(Value::Null)
+            } else {
+                None
+            }
+        };
+        if let Some(v) = dirty_val {
+            return v;
+        }
+
+        if store_kind == "pluginStorage" {
+            let turn_hit = {
+                let reg = self.registry.read().await;
+                if reg.turn_cache.active {
+                    reg.turn_cache.plugin_store_cache.get(key).cloned()
                 } else {
                     None
                 }
             };
-            if let Some(v) = dirty_val {
+            if let Some(v) = turn_hit {
                 return v;
             }
+        }
 
-            if store_kind == "pluginStorage" {
-                let turn_hit = {
-                    let reg = self.registry.read().await;
-                    if reg.turn_cache.active {
-                        reg.turn_cache.plugin_store_cache.get(key).cloned()
-                    } else {
-                        None
-                    }
-                };
-                if let Some(v) = turn_hit {
-                    return v;
-                }
-            }
-
-            let val = if self.host.is_rpc_connected().await {
-                match self
-                    .cached_rpc_read(
-                        &format!("store:{store_kind}:{key}"),
-                        &format!("{store_kind}.getItem"),
-                        vec![json!(key)],
-                        15_000,
-                    )
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(_) => self
-                        .storage
-                        .lock()
-                        .map(|st| st.read_fallback_store(store_kind, key))
-                        .unwrap_or(Value::Null),
-                }
-            } else {
-                self.storage
+        let val = if self.host.is_rpc_connected().await {
+            match self
+                .cached_rpc_read(
+                    &format!("store:{store_kind}:{key}"),
+                    &format!("{store_kind}.getItem"),
+                    vec![json!(key)],
+                    15_000,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(_) => self
+                    .storage
                     .lock()
                     .map(|st| st.read_fallback_store(store_kind, key))
-                    .unwrap_or(Value::Null)
-            };
-
-            if store_kind == "pluginStorage" {
-                let mut reg = self.registry.write().await;
-                if reg.turn_cache.active {
-                    reg.turn_cache
-                        .plugin_store_cache
-                        .insert(key.to_string(), val.clone());
-                }
+                    .unwrap_or(Value::Null),
             }
-            self.schedule_ledger_save();
-            val
-        })
-        .await
+        } else {
+            self.storage
+                .lock()
+                .map(|st| st.read_fallback_store(store_kind, key))
+                .unwrap_or(Value::Null)
+        };
+
+        if store_kind == "pluginStorage" {
+            let mut reg = self.registry.write().await;
+            if reg.turn_cache.active {
+                reg.turn_cache
+                    .plugin_store_cache
+                    .insert(key.to_string(), val.clone());
+            }
+        }
+        val
     }
 
     async fn store_set(
@@ -1696,320 +1743,266 @@ impl PluginAdapter {
         value: Value,
         plugin_name: &str,
     ) -> bool {
-        self.track_plugin_async(plugin_name, async {
-            let normalized = {
-                let Ok(mut st) = self.storage.lock() else {
-                    return false;
-                };
-                st.delete_read_cache_key(&format!("store:{store_kind}:{key}"));
-                st.delete_read_cache_key(&format!("storeKeys:{store_kind}"));
-                st.write_fallback_store(store_kind, key, &value)
+        let normalized = {
+            let Ok(mut st) = self.storage.lock() else {
+                return false;
             };
-            if store_kind == "pluginStorage" {
-                let mut reg = self.registry.write().await;
-                if reg.turn_cache.active {
-                    reg.turn_cache
-                        .plugin_store_cache
-                        .insert(key.to_string(), normalized.clone());
-                }
+            st.delete_read_cache_key(&format!("store:{store_kind}:{key}"));
+            st.delete_read_cache_key(&format!("storeKeys:{store_kind}"));
+            st.write_fallback_store(store_kind, key, &value)
+        };
+        if store_kind == "pluginStorage" {
+            let mut reg = self.registry.write().await;
+            if reg.turn_cache.active {
+                reg.turn_cache
+                    .plugin_store_cache
+                    .insert(key.to_string(), normalized.clone());
             }
-            let dk = format!("{store_kind}\0{key}");
-            if self.host.is_rpc_connected().await {
-                let has_dirty = self
-                    .storage
-                    .lock()
-                    .map(|s| !s.dirty_store_ops.is_empty())
-                    .unwrap_or(false);
-                if has_dirty {
-                    let _ = self.flush_dirty_store_ops().await;
-                }
-                match self
-                    .host
-                    .rpc_invoke(
-                        &format!("{store_kind}.setItem"),
-                        vec![json!(key), normalized.clone()],
-                        15_000,
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        if let Ok(mut st) = self.storage.lock() {
-                            st.remove_dirty_op(&dk);
-                            st.record_storage_event(
-                                plugin_name,
-                                "write",
-                                store_kind,
-                                key,
-                                true,
-                                "",
-                            );
-                            st.storage_dirty = true;
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut st) = self.storage.lock() {
-                            st.insert_dirty_op(
-                                dk,
-                                DirtyStoreOp {
-                                    store_kind: store_kind.to_string(),
-                                    key: key.to_string(),
-                                    op: "set".to_string(),
-                                    value: Some(normalized),
-                                },
-                            );
-                            st.record_storage_event(
-                                plugin_name,
-                                "write",
-                                store_kind,
-                                key,
-                                false,
-                                &e,
-                            );
-                            st.storage_dirty = true;
-                        }
+        }
+        let dk = format!("{store_kind}\0{key}");
+        if self.host.is_rpc_connected().await {
+            let has_dirty = self
+                .storage
+                .lock()
+                .map(|s| !s.dirty_store_ops.is_empty())
+                .unwrap_or(false);
+            if has_dirty {
+                let _ = self.flush_dirty_store_ops().await;
+            }
+            match self
+                .host
+                .rpc_invoke(
+                    &format!("{store_kind}.setItem"),
+                    vec![json!(key), normalized.clone()],
+                    15_000,
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(mut st) = self.storage.lock() {
+                        st.remove_dirty_op(&dk);
+                        st.record_storage_event(plugin_name, "write", store_kind, key, true, "");
+                        st.storage_dirty = true;
                     }
                 }
-            } else if let Ok(mut st) = self.storage.lock() {
-                st.insert_dirty_op(
-                    dk,
-                    DirtyStoreOp {
-                        store_kind: store_kind.to_string(),
-                        key: key.to_string(),
-                        op: "set".to_string(),
-                        value: Some(normalized),
-                    },
-                );
-                st.record_storage_event(plugin_name, "write", store_kind, key, true, "");
-                st.storage_dirty = true;
+                Err(e) => {
+                    if let Ok(mut st) = self.storage.lock() {
+                        st.insert_dirty_op(
+                            dk,
+                            DirtyStoreOp {
+                                store_kind: store_kind.to_string(),
+                                key: key.to_string(),
+                                op: "set".to_string(),
+                                value: Some(normalized),
+                            },
+                        );
+                        st.record_storage_event(plugin_name, "write", store_kind, key, false, &e);
+                        st.storage_dirty = true;
+                    }
+                }
             }
-            self.schedule_storage_save();
-            self.schedule_ledger_save();
-            true
-        })
-        .await
+        } else if let Ok(mut st) = self.storage.lock() {
+            st.insert_dirty_op(
+                dk,
+                DirtyStoreOp {
+                    store_kind: store_kind.to_string(),
+                    key: key.to_string(),
+                    op: "set".to_string(),
+                    value: Some(normalized),
+                },
+            );
+            st.record_storage_event(plugin_name, "write", store_kind, key, true, "");
+            st.storage_dirty = true;
+        }
+        self.schedule_storage_save();
+        self.schedule_ledger_save();
+        true
     }
 
     async fn store_remove(&self, store_kind: &str, key: &str, plugin_name: &str) -> bool {
-        self.track_plugin_async(plugin_name, async {
-            if let Ok(mut st) = self.storage.lock() {
-                st.delete_read_cache_key(&format!("store:{store_kind}:{key}"));
-                st.delete_read_cache_key(&format!("storeKeys:{store_kind}"));
-                match store_kind {
-                    "pluginStorage" => {
-                        st.fallback_plugin_store.remove(key);
+        if let Ok(mut st) = self.storage.lock() {
+            st.delete_read_cache_key(&format!("store:{store_kind}:{key}"));
+            st.delete_read_cache_key(&format!("storeKeys:{store_kind}"));
+            match store_kind {
+                "pluginStorage" => {
+                    st.fallback_plugin_store.remove(key);
+                }
+                "safeLocalStorage" => {
+                    st.fallback_safe_local.remove(key);
+                }
+                _ => {
+                    st.fallback_local_plugin.remove(key);
+                }
+            }
+        }
+        if store_kind == "pluginStorage" {
+            let mut reg = self.registry.write().await;
+            if reg.turn_cache.active {
+                reg.turn_cache
+                    .plugin_store_cache
+                    .insert(key.to_string(), Value::Null);
+            }
+        }
+        let dk = format!("{store_kind}\0{key}");
+        if self.host.is_rpc_connected().await {
+            match self
+                .host
+                .rpc_invoke(
+                    &format!("{store_kind}.removeItem"),
+                    vec![json!(key)],
+                    15_000,
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(mut st) = self.storage.lock() {
+                        st.remove_dirty_op(&dk);
+                        st.record_storage_event(plugin_name, "write", store_kind, key, true, "");
+                        st.storage_dirty = true;
                     }
-                    "safeLocalStorage" => {
-                        st.fallback_safe_local.remove(key);
-                    }
-                    _ => {
-                        st.fallback_local_plugin.remove(key);
+                }
+                Err(e) => {
+                    if let Ok(mut st) = self.storage.lock() {
+                        st.insert_dirty_op(
+                            dk,
+                            DirtyStoreOp {
+                                store_kind: store_kind.to_string(),
+                                key: key.to_string(),
+                                op: "remove".to_string(),
+                                value: None,
+                            },
+                        );
+                        st.record_storage_event(plugin_name, "write", store_kind, key, false, &e);
+                        st.storage_dirty = true;
                     }
                 }
             }
-            if store_kind == "pluginStorage" {
-                let mut reg = self.registry.write().await;
-                if reg.turn_cache.active {
-                    reg.turn_cache
-                        .plugin_store_cache
-                        .insert(key.to_string(), Value::Null);
-                }
-            }
-            let dk = format!("{store_kind}\0{key}");
-            if self.host.is_rpc_connected().await {
-                match self
-                    .host
-                    .rpc_invoke(
-                        &format!("{store_kind}.removeItem"),
-                        vec![json!(key)],
-                        15_000,
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        if let Ok(mut st) = self.storage.lock() {
-                            st.remove_dirty_op(&dk);
-                            st.record_storage_event(
-                                plugin_name,
-                                "write",
-                                store_kind,
-                                key,
-                                true,
-                                "",
-                            );
-                            st.storage_dirty = true;
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut st) = self.storage.lock() {
-                            st.insert_dirty_op(
-                                dk,
-                                DirtyStoreOp {
-                                    store_kind: store_kind.to_string(),
-                                    key: key.to_string(),
-                                    op: "remove".to_string(),
-                                    value: None,
-                                },
-                            );
-                            st.record_storage_event(
-                                plugin_name,
-                                "write",
-                                store_kind,
-                                key,
-                                false,
-                                &e,
-                            );
-                            st.storage_dirty = true;
-                        }
-                    }
-                }
-            } else if let Ok(mut st) = self.storage.lock() {
-                st.insert_dirty_op(
-                    dk,
-                    DirtyStoreOp {
-                        store_kind: store_kind.to_string(),
-                        key: key.to_string(),
-                        op: "remove".to_string(),
-                        value: None,
-                    },
-                );
-                st.record_storage_event(plugin_name, "write", store_kind, key, true, "");
-                st.storage_dirty = true;
-            }
-            self.schedule_storage_save();
-            self.schedule_ledger_save();
-            true
-        })
-        .await
+        } else if let Ok(mut st) = self.storage.lock() {
+            st.insert_dirty_op(
+                dk,
+                DirtyStoreOp {
+                    store_kind: store_kind.to_string(),
+                    key: key.to_string(),
+                    op: "remove".to_string(),
+                    value: None,
+                },
+            );
+            st.record_storage_event(plugin_name, "write", store_kind, key, true, "");
+            st.storage_dirty = true;
+        }
+        self.schedule_storage_save();
+        self.schedule_ledger_save();
+        true
     }
 
     async fn store_clear(&self, store_kind: &str, plugin_name: &str) -> bool {
-        self.track_plugin_async(plugin_name, async {
-            if let Ok(mut st) = self.storage.lock() {
-                st.invalidate_read_cache(&format!("store:{store_kind}:"));
-                st.delete_read_cache_key(&format!("storeKeys:{store_kind}"));
-                match store_kind {
-                    "pluginStorage" => st.fallback_plugin_store.clear(),
-                    "safeLocalStorage" => st.fallback_safe_local.clear(),
-                    _ => st.fallback_local_plugin.clear(),
-                }
-                st.clear_dirty_ops_for_store(store_kind);
+        if let Ok(mut st) = self.storage.lock() {
+            st.invalidate_read_cache(&format!("store:{store_kind}:"));
+            st.delete_read_cache_key(&format!("storeKeys:{store_kind}"));
+            match store_kind {
+                "pluginStorage" => st.fallback_plugin_store.clear(),
+                "safeLocalStorage" => st.fallback_safe_local.clear(),
+                _ => st.fallback_local_plugin.clear(),
             }
-            if store_kind == "pluginStorage" {
-                let mut reg = self.registry.write().await;
-                if reg.turn_cache.active {
-                    reg.turn_cache.plugin_store_cache.clear();
-                }
+            st.clear_dirty_ops_for_store(store_kind);
+        }
+        if store_kind == "pluginStorage" {
+            let mut reg = self.registry.write().await;
+            if reg.turn_cache.active {
+                reg.turn_cache.plugin_store_cache.clear();
             }
-            if self.host.is_rpc_connected().await {
-                match self
-                    .host
-                    .rpc_invoke(&format!("{store_kind}.clear"), vec![], 15_000)
-                    .await
-                {
-                    Ok(_) => {
-                        if let Ok(mut st) = self.storage.lock() {
-                            st.record_storage_event(
-                                plugin_name,
-                                "write",
-                                store_kind,
-                                "*",
-                                true,
-                                "",
-                            );
-                            st.storage_dirty = true;
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut st) = self.storage.lock() {
-                            st.insert_dirty_op(
-                                format!("{store_kind}\0*"),
-                                DirtyStoreOp {
-                                    store_kind: store_kind.to_string(),
-                                    key: "*".to_string(),
-                                    op: "clear".to_string(),
-                                    value: None,
-                                },
-                            );
-                            st.record_storage_event(
-                                plugin_name,
-                                "write",
-                                store_kind,
-                                "*",
-                                false,
-                                &e,
-                            );
-                            st.storage_dirty = true;
-                        }
+        }
+        if self.host.is_rpc_connected().await {
+            match self
+                .host
+                .rpc_invoke(&format!("{store_kind}.clear"), vec![], 15_000)
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(mut st) = self.storage.lock() {
+                        st.record_storage_event(plugin_name, "write", store_kind, "*", true, "");
+                        st.storage_dirty = true;
                     }
                 }
-            } else if let Ok(mut st) = self.storage.lock() {
-                st.insert_dirty_op(
-                    format!("{store_kind}\0*"),
-                    DirtyStoreOp {
-                        store_kind: store_kind.to_string(),
-                        key: "*".to_string(),
-                        op: "clear".to_string(),
-                        value: None,
-                    },
-                );
-                st.record_storage_event(plugin_name, "write", store_kind, "*", true, "");
-                st.storage_dirty = true;
+                Err(e) => {
+                    if let Ok(mut st) = self.storage.lock() {
+                        st.insert_dirty_op(
+                            format!("{store_kind}\0*"),
+                            DirtyStoreOp {
+                                store_kind: store_kind.to_string(),
+                                key: "*".to_string(),
+                                op: "clear".to_string(),
+                                value: None,
+                            },
+                        );
+                        st.record_storage_event(plugin_name, "write", store_kind, "*", false, &e);
+                        st.storage_dirty = true;
+                    }
+                }
             }
-            self.schedule_storage_save();
-            self.schedule_ledger_save();
-            true
-        })
-        .await
+        } else if let Ok(mut st) = self.storage.lock() {
+            st.insert_dirty_op(
+                format!("{store_kind}\0*"),
+                DirtyStoreOp {
+                    store_kind: store_kind.to_string(),
+                    key: "*".to_string(),
+                    op: "clear".to_string(),
+                    value: None,
+                },
+            );
+            st.record_storage_event(plugin_name, "write", store_kind, "*", true, "");
+            st.storage_dirty = true;
+        }
+        self.schedule_storage_save();
+        self.schedule_ledger_save();
+        true
     }
 
     async fn store_keys(&self, store_kind: &str, plugin_name: &str) -> Vec<String> {
-        self.track_plugin_async(plugin_name, async {
-            let has_pending_clear = if let Ok(mut st) = self.storage.lock() {
-                st.record_storage_event(plugin_name, "read", store_kind, "*", true, "");
-                st.dirty_store_ops.contains_key(&format!("{store_kind}\0*"))
-            } else {
-                false
-            };
+        let has_pending_clear = if let Ok(mut st) = self.storage.lock() {
+            st.record_storage_event(plugin_name, "read", store_kind, "*", true, "");
+            st.dirty_store_ops.contains_key(&format!("{store_kind}\0*"))
+        } else {
+            false
+        };
 
-            let base_keys: Vec<String> = if has_pending_clear {
-                Vec::new()
-            } else if self.host.is_rpc_connected().await {
-                match self
-                    .cached_rpc_read(
-                        &format!("storeKeys:{store_kind}"),
-                        &format!("{store_kind}.keys"),
-                        vec![],
-                        15_000,
-                    )
-                    .await
-                {
-                    Ok(v) => v
-                        .as_array()
-                        .map(|arr| arr.iter().map(value_to_plain_str).collect())
-                        .unwrap_or_default(),
-                    Err(_) => self.fallback_keys(store_kind),
+        let base_keys: Vec<String> = if has_pending_clear {
+            Vec::new()
+        } else if self.host.is_rpc_connected().await {
+            match self
+                .cached_rpc_read(
+                    &format!("storeKeys:{store_kind}"),
+                    &format!("{store_kind}.keys"),
+                    vec![],
+                    15_000,
+                )
+                .await
+            {
+                Ok(v) => v
+                    .as_array()
+                    .map(|arr| arr.iter().map(value_to_plain_str).collect())
+                    .unwrap_or_default(),
+                Err(_) => self.fallback_keys(store_kind),
+            }
+        } else {
+            self.fallback_keys(store_kind)
+        };
+
+        let mut key_set: HashSet<String> = base_keys.into_iter().collect();
+        if let Ok(st) = self.storage.lock() {
+            let prefix = format!("{store_kind}\0");
+            for (dk, entry) in &st.dirty_store_ops {
+                if !dk.starts_with(&prefix) {
+                    continue;
                 }
-            } else {
-                self.fallback_keys(store_kind)
-            };
-
-            let mut key_set: HashSet<String> = base_keys.into_iter().collect();
-            if let Ok(st) = self.storage.lock() {
-                let prefix = format!("{store_kind}\0");
-                for (dk, entry) in &st.dirty_store_ops {
-                    if !dk.starts_with(&prefix) {
-                        continue;
-                    }
-                    if entry.op == "set" && !entry.key.is_empty() {
-                        key_set.insert(entry.key.clone());
-                    } else if entry.op == "remove" && !entry.key.is_empty() {
-                        key_set.remove(&entry.key);
-                    }
+                if entry.op == "set" && !entry.key.is_empty() {
+                    key_set.insert(entry.key.clone());
+                } else if entry.op == "remove" && !entry.key.is_empty() {
+                    key_set.remove(&entry.key);
                 }
             }
-            key_set.into_iter().collect()
-        })
-        .await
+        }
+        key_set.into_iter().collect()
     }
 
     fn fallback_keys(&self, store_kind: &str) -> Vec<String> {
@@ -2269,17 +2262,8 @@ impl PluginAdapter {
                 return (reg.turn_cache.char_index, reg.turn_cache.chat_index.max(0));
             }
         }
-        if let Some(snap) = self.host.get_fallback_snapshot().await {
-            if let Some(ci) = snap.get("charIndex").and_then(Value::as_i64) {
-                if ci >= 0 {
-                    let chi = snap
-                        .get("chatIndex")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0);
-                    return (ci as isize, chi as isize);
-                }
-            }
+        if let Some(loc) = self.host.get_fallback_location().await {
+            return loc;
         }
         {
             let reg = self.registry.read().await;
@@ -2413,9 +2397,7 @@ impl PluginAdapter {
             st.fallback_char_cache.insert(c_idx, char_obj.clone());
         }
         if let Ok(mut tr) = self.tracker.lock() {
-            if let Some(ref mut act) = tr.active_action_tracker {
-                act.db_mutated = true;
-            }
+            tr.mark_actions(|act| act.db_mutated = true);
         }
         if self.host.is_rpc_connected().await {
             let _ = self
@@ -2534,9 +2516,7 @@ impl PluginAdapter {
             st.fallback_char_cache.insert(c_idx, fb);
         }
         if let Ok(mut tr) = self.tracker.lock() {
-            if let Some(ref mut act) = tr.active_action_tracker {
-                act.db_mutated = true;
-            }
+            tr.mark_actions(|act| act.db_mutated = true);
         }
         if self.host.is_rpc_connected().await {
             let _ = self
@@ -2564,6 +2544,11 @@ impl PluginAdapter {
             || want
                 .as_array()
                 .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("plugins")));
+        let includes_heavy = want.as_str() == Some("all")
+            || want.as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|x| matches!(x.as_str(), Some("plugins" | "characters" | "modules")))
+            });
 
         let mut out = if self.host.is_rpc_connected().await {
             let db_key = match want.as_array() {
@@ -2574,14 +2559,29 @@ impl PluginAdapter {
                 }
                 None => format!("db:{}", value_to_plain_str(&want)),
             };
-            self.cached_rpc_read(
-                &db_key,
-                "db.getDatabase",
-                vec![want],
-                if includes_plugins { 60_000 } else { 15_000 },
-            )
-            .await
-            .unwrap_or_else(|_| json!({}))
+            match self
+                .cached_rpc_read(
+                    &db_key,
+                    "db.getDatabase",
+                    vec![want],
+                    if includes_heavy { 60_000 } else { 15_000 },
+                )
+                .await
+            {
+                Ok(val) if val.is_object() => val,
+                Ok(other) => {
+                    tracing::warn!(
+                        db_key = %db_key,
+                        value_type = %if other.is_null() { "null" } else { "non-object" },
+                        "db.getDatabase RPC returned non-object"
+                    );
+                    json!({})
+                }
+                Err(err) => {
+                    tracing::warn!(db_key = %db_key, error = %err, "db.getDatabase RPC failed");
+                    json!({})
+                }
+            }
         } else {
             let snap = self.host.get_fallback_snapshot().await;
             let c_idx = snap
@@ -2656,7 +2656,7 @@ impl PluginAdapter {
                             "displayName": entry.display_name,
                             "version": "3.0",
                             "versionOfPlugin": entry.version,
-                            "script": entry.script,
+                            "script": &*entry.script,
                             "enabled": Self::is_entry_enabled(&entry, &cfg_map),
                             "allowedIPC": entry.header.allowed_ipc,
                             "realArg": Self::merge_plugin_args(&entry, &cfg_map),
@@ -2723,7 +2723,7 @@ impl PluginAdapter {
                             .filter(|s| !s.is_empty())
                             .unwrap_or(&next_header.version)
                             .to_string();
-                        custom.script = next_script.to_string();
+                        custom.script = next_script.into();
                         custom.header = Some(next_header.clone());
                         custom.updated_at = now_ms();
                         touched_custom = true;
@@ -2764,7 +2764,7 @@ impl PluginAdapter {
                                 name: p_name.to_string(),
                                 display_name,
                                 version,
-                                script: next_script.to_string(),
+                                script: next_script.into(),
                                 header: next_header,
                                 pc_real_arg: real_arg,
                                 pc_enabled: raw_plg.get("enabled").and_then(Value::as_bool)
@@ -3069,12 +3069,32 @@ impl PluginAdapter {
             .map_err(|e| format!("Invalid HTTP method: {e}"))?;
 
         let mut req_headers = ReqwestHeaderMap::new();
+        // Only offer encodings `decode_http_body` understands, whatever the plugin asked for.
+        let allowed_encoding = |v: &str| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|e| {
+                    let name = e.split(';').next().unwrap_or("").trim();
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "gzip" | "deflate" | "identity"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         if let Some(hmap) = opts.get("headers").and_then(Value::as_object) {
             for (k, v) in hmap {
                 if v.is_null() {
                     continue;
                 }
-                let val_str = value_to_plain_str(v);
+                let mut val_str = value_to_plain_str(v);
+                if k.eq_ignore_ascii_case("accept-encoding") {
+                    val_str = allowed_encoding(&val_str);
+                    if val_str.is_empty() {
+                        continue;
+                    }
+                }
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(&val_str),
@@ -3111,11 +3131,9 @@ impl PluginAdapter {
         let task_hint = if !plugin_name.is_empty() {
             let mut stage_out = None;
             if let Ok(mut tr) = self.tracker.lock() {
-                if let Some(ref mut frame) = tr.active_hook_frame {
-                    if frame.plugin_name == plugin_name {
-                        frame.fetch_count += 1;
-                        stage_out = Some(frame.stage.clone());
-                    }
+                if let Some(frame) = tr.hook_frame_mut(plugin_name) {
+                    frame.fetch_count += 1;
+                    stage_out = Some(frame.stage.clone());
                 }
             }
             stage_out.map(|st| infer_fetch_hook_task(&parsed, &st))
@@ -3129,8 +3147,7 @@ impl PluginAdapter {
         let mut builder = self
             .http
             .request(method.clone(), parsed.as_str())
-            .headers(req_headers)
-            .timeout(Duration::from_secs(60));
+            .headers(req_headers);
         if method != reqwest::Method::GET && method != reqwest::Method::HEAD {
             if let Some(bytes) = body_bytes {
                 builder = builder.body(bytes);
@@ -3148,6 +3165,7 @@ impl PluginAdapter {
             }
         }
         let raw_bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        let raw_bytes = decode_http_body(&mut resp_headers, raw_bytes);
 
         if !is_risu_fetch {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
@@ -3301,45 +3319,26 @@ impl PluginAdapter {
                     .get("isRisuFetch")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.track_plugin_async(plugin_name, async {
-                    self.proxy_fetch_for_plugin(plugin_name, url, &req, is_risu)
-                        .await
-                })
-                .await
+                self.proxy_fetch_for_plugin(plugin_name, url, &req, is_risu)
+                    .await
             }
-            "runLLMModel" => Ok(self
-                .track_plugin_async(plugin_name, async {
-                    let req = a.first().cloned().unwrap_or_else(|| json!({}));
-                    let req_mode = req.get("mode").and_then(Value::as_str).unwrap_or("model");
-                    let should_update = {
-                        let Ok(mut tr) = self.tracker.lock() else {
-                            return self.host.run_llm(req, plugin_name).await;
-                        };
-                        if let Some(ref mut frame) = tr.active_hook_frame {
-                            if frame.plugin_name == plugin_name {
-                                frame.llm_count += 1;
-                                Some(if req_mode == "otherAx" {
-                                    if frame.stage == "beforeRequest" {
-                                        "보조 모델(OtherAx) 분석 중"
-                                    } else {
-                                        "보조 모델(OtherAx) 후처리 중"
-                                    }
-                                } else {
-                                    "모델 파이프라인 호출 중"
-                                })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(msg) = should_update {
-                        self.update_hook_task_detail(plugin_name, msg, false);
-                    }
-                    self.host.run_llm(req, plugin_name).await
-                })
-                .await),
+            "runLLMModel" => {
+                let req = a.first().cloned().unwrap_or_else(|| json!({}));
+                let req_mode = req.get("mode").and_then(Value::as_str).unwrap_or("model");
+                let phase = self.tracker.lock().ok().and_then(|mut tr| {
+                    let frame = tr.hook_frame_mut(plugin_name)?;
+                    frame.llm_count += 1;
+                    Some(match (req_mode, frame.stage.as_str()) {
+                        ("otherAx", "beforeRequest") => "보조 모델(OtherAx) 분석 중",
+                        ("otherAx", _) => "보조 모델(OtherAx) 후처리 중",
+                        _ => "모델 파이프라인 호출 중",
+                    })
+                });
+                if let Some(msg) = phase {
+                    self.update_hook_task_detail(plugin_name, msg, false);
+                }
+                Ok(self.host.run_llm(req, plugin_name).await)
+            }
             "ipcPost" => {
                 let target = arg0_str;
                 let channel = a.get(1).map(value_to_plain_str).unwrap_or_default();
@@ -3677,7 +3676,7 @@ impl PluginAdapter {
         let mut out = user_text.to_string();
         for (name, _disp, vm) in targets {
             match vm
-                .call_js("runEditInput", json!({ "text": out }), 15_000)
+                .call_js("runEditInput", json!({ "text": out }), HOOK_TIMEOUT_MS)
                 .await
             {
                 Ok(v) => {
@@ -3721,29 +3720,35 @@ impl PluginAdapter {
             }))
             .await;
 
-        let prev_frame = {
+        let frame_id = {
             let mut tr = self.tracker.lock().unwrap();
-            tr.active_hook_frame.replace(HookFrame {
-                stage: stage.to_string(),
-                plugin_name: plugin_name.to_string(),
-                explicit: false,
-                activity_id: activity_id.clone(),
-                logs: Vec::new(),
-                fetch_count: 0,
-                llm_count: 0,
-            })
+            tr.next_id += 1;
+            let id = tr.next_id;
+            tr.hook_frames.push((
+                id,
+                HookFrame {
+                    stage: stage.to_string(),
+                    plugin_name: plugin_name.to_string(),
+                    explicit: false,
+                    activity_id: activity_id.clone(),
+                    logs: Vec::new(),
+                    fetch_count: 0,
+                    llm_count: 0,
+                },
+            ));
+            id
         };
 
         let res = f().await;
 
         let (fetch_count, llm_count, logs) = {
             let mut tr = self.tracker.lock().unwrap();
-            let cur = tr.active_hook_frame.take();
-            tr.active_hook_frame = prev_frame;
-            if let Some(cf) = cur {
-                (cf.fetch_count, cf.llm_count, cf.logs)
-            } else {
-                (0, 0, Vec::new())
+            match tr.hook_frames.iter().position(|(id, _)| *id == frame_id) {
+                Some(pos) => {
+                    let (_, f) = tr.hook_frames.remove(pos);
+                    (f.fetch_count, f.llm_count, f.logs)
+                }
+                None => (0, 0, Vec::new()),
             }
         };
         self.host.end_activity(activity_id).await;
@@ -3920,7 +3925,7 @@ impl PluginAdapter {
                                         "charName": c_name,
                                         "personaName": persona_name,
                                     }),
-                                    60_000,
+                                    HOOK_TIMEOUT_MS,
                                 )
                                 .await
                             {
@@ -3932,7 +3937,7 @@ impl PluginAdapter {
                                 .call_js(
                                     "runBeforeRequest",
                                     json!({ "messages": msgs, "mode": mode }),
-                                    120_000,
+                                    HOOK_TIMEOUT_MS,
                                 )
                                 .await
                             {
@@ -4159,7 +4164,7 @@ impl PluginAdapter {
                             .call_js(
                                 "runBodyIntercepter",
                                 json!({ "body": current, "type": body_type }),
-                                60_000,
+                                HOOK_TIMEOUT_MS,
                             )
                             .await
                         {
@@ -4371,11 +4376,11 @@ impl PluginAdapter {
                             vm.call_js(
                                 "runAfterRequest",
                                 json!({ "text": out, "mode": mode }),
-                                120_000,
+                                HOOK_TIMEOUT_MS,
                             )
                             .await
                         } else {
-                            vm.call_js("runEditOutput", json!({ "text": out }), 30_000)
+                            vm.call_js("runEditOutput", json!({ "text": out }), HOOK_TIMEOUT_MS)
                                 .await
                         };
                         match res {
@@ -4450,6 +4455,9 @@ impl PluginAdapter {
         out
     }
 
+    /// Notifies chat-output listeners of a new reply. The turn waits for them at most 5s; slower
+    /// ones (memory extraction, summaries) finish in the background with the turn's cached
+    /// character and chat still in place.
     pub async fn dispatch_chat_output(
         &self,
         char_index: isize,
@@ -4459,6 +4467,9 @@ impl PluginAdapter {
         let targets = self
             .collect_vms_with_hook(|m| m.hooks.chat_listeners.iter().any(|l| l == "output"))
             .await;
+        let Some(this) = self.self_weak.read().ok().and_then(|w| w.upgrade()) else {
+            return;
+        };
         if targets.is_empty() {
             return;
         }
@@ -4471,7 +4482,32 @@ impl PluginAdapter {
                 0
             }
         };
+        let work = self.tokio_handle.spawn(async move {
+            this.run_chat_output_listeners(targets, char_index, chat_index, message_index)
+                .await;
+            let should_end_turn = {
+                let mut reg = this.registry.write().await;
+                reg.pending_chat_outputs = reg.pending_chat_outputs.saturating_sub(1);
+                reg.pending_chat_outputs == 0
+                    && reg.turn_cache.active
+                    && reg.turn_cache.deferred_end
+                    && reg.turn_cache.turn_run_id == captured_run_id
+            };
+            if should_end_turn {
+                this.end_turn(true).await;
+                this.invalidate_read_cache().await;
+            }
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(5000), work).await;
+    }
 
+    async fn run_chat_output_listeners(
+        &self,
+        targets: Vec<(String, String, Arc<PluginVmHandle>)>,
+        char_index: isize,
+        chat_index: isize,
+        message_index: isize,
+    ) {
         let char_snap = self
             .db_get_character_from_index(char_index)
             .await
@@ -4480,71 +4516,44 @@ impl PluginAdapter {
             .db_get_chat_from_index(char_index, chat_index)
             .await
             .unwrap_or(Value::Null);
-
-        let futures: Vec<_> = targets
-            .into_iter()
-            .map(|(p_name, _disp, vm)| {
-                let cs = char_snap.clone();
-                let chs = chat_snap.clone();
-                async move {
-                    let started_at = now_ms();
-                    let err_msg = match tokio::time::timeout(
-                        Duration::from_millis(5000),
-                        vm.call_js(
-                            "runChatOutput",
-                            json!({
-                                "char": cs,
-                                "chat": chs,
-                                "characterIndex": char_index,
-                                "chatIndex": chat_index,
-                                "messageIndex": message_index,
-                            }),
-                            5000,
-                        ),
-                    )
+        let args = json!({
+            "char": char_snap,
+            "chat": chat_snap,
+            "characterIndex": char_index,
+            "chatIndex": chat_index,
+            "messageIndex": message_index,
+        });
+        futures_util::future::join_all(targets.into_iter().map(|(p_name, _disp, vm)| {
+            let args = args.clone();
+            async move {
+                let started_at = now_ms();
+                let err_msg = vm
+                    .call_js("runChatOutput", args, HOOK_TIMEOUT_MS)
                     .await
-                    {
-                        Ok(Ok(_)) => String::new(),
-                        Ok(Err(e)) => e,
-                        Err(_) => "chatOutput timed out".to_string(),
-                    };
-                    (p_name, started_at, err_msg)
+                    .err()
+                    .unwrap_or_default();
+                if !err_msg.is_empty() {
+                    tracing::warn!(plugin = %p_name, error = %err_msg, "chatOutput listener error");
                 }
-            })
-            .collect();
-
-        let results = futures_util::future::join_all(futures).await;
-        if let Ok(mut st) = self.storage.lock() {
-            let now = now_ms();
-            for (p_name, started_at, err_msg) in results {
-                let rec = st.ensure_ledger_mut(&p_name);
-                rec.output_runs += 1;
-                rec.last_output_at = now;
-                rec.last_output = Some(json!({
-                    "at": now,
-                    "durationMs": now.saturating_sub(started_at),
-                    "charIndex": char_index,
-                    "chatIndex": chat_index,
-                    "messageIndex": message_index,
-                    "error": err_msg,
-                }));
-                st.ledger_dirty = true;
+                if let Ok(mut st) = self.storage.lock() {
+                    let now = now_ms();
+                    let rec = st.ensure_ledger_mut(&p_name);
+                    rec.output_runs += 1;
+                    rec.last_output_at = now;
+                    rec.last_output = Some(json!({
+                        "at": now,
+                        "durationMs": now.saturating_sub(started_at),
+                        "charIndex": char_index,
+                        "chatIndex": chat_index,
+                        "messageIndex": message_index,
+                        "error": err_msg,
+                    }));
+                    st.ledger_dirty = true;
+                }
+                self.schedule_ledger_save();
             }
-        }
-        self.schedule_ledger_save();
-
-        let should_end_turn = {
-            let mut reg = self.registry.write().await;
-            reg.pending_chat_outputs = reg.pending_chat_outputs.saturating_sub(1);
-            reg.pending_chat_outputs == 0
-                && reg.turn_cache.active
-                && reg.turn_cache.deferred_end
-                && reg.turn_cache.turn_run_id == captured_run_id
-        };
-        if should_end_turn {
-            self.end_turn(true).await;
-            self.invalidate_read_cache().await;
-        }
+        }))
+        .await;
     }
 
     // ---- Surface, Floating Widgets & Overlays ----
@@ -4844,7 +4853,7 @@ impl PluginAdapter {
         })
     }
 
-    async fn until_container_opened<F>(&self, fut: F)
+    async fn until_container_opened<F>(&self, action: &ActionScope, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -4854,11 +4863,7 @@ impl PluginAdapter {
             tokio::select! {
                 _ = &mut task => break,
                 _ = tick.tick() => {
-                    let opened = self.tracker.lock()
-                        .ok()
-                        .and_then(|tr| tr.active_action_tracker.as_ref().map(|a| !a.opened_container_plugin.is_empty()))
-                        .unwrap_or(false);
-                    if opened {
+                    if !action.snapshot().opened_container_plugin.is_empty() {
                         break;
                     }
                 }
@@ -4958,10 +4963,7 @@ impl PluginAdapter {
             }
         }
 
-        let prev_tracker = {
-            let mut tr = self.tracker.lock().unwrap();
-            tr.active_action_tracker.replace(ActionTracker::default())
-        };
+        let action = ActionScope::begin(&self.tracker);
 
         let match_opts = json!({
             "msgIndex": opts.msg_index,
@@ -4992,7 +4994,7 @@ impl PluginAdapter {
             });
             let res_holder = Arc::new(StdMutex::new(None));
             let rh = res_holder.clone();
-            self.until_container_opened(async move {
+            self.until_container_opened(&action, async move {
                 let r = vm_c.call_js("dispatchSurfaceAction", args, 15_000).await;
                 if let Ok(mut g) = rh.lock() {
                     *g = Some(r);
@@ -5024,8 +5026,6 @@ impl PluginAdapter {
         }
 
         if dispatched_count == 0 && !plugin_errors.is_empty() {
-            let mut tr = self.tracker.lock().unwrap();
-            tr.active_action_tracker = prev_tracker;
             return Err(plugin_errors[0].clone());
         }
 
@@ -5067,31 +5067,19 @@ impl PluginAdapter {
             tokio::time::sleep(Duration::from_millis(40)).await;
             opened_overlay = check_overlays().await;
             for _ in 0..10 {
-                let (has_track, _) = {
-                    let tr = self.tracker.lock().unwrap();
-                    let a = tr.active_action_tracker.as_ref();
-                    (
-                        a.is_some_and(|t| {
-                            !t.opened_container_plugin.is_empty()
-                                || t.db_mutated
-                                || t.surface_mutated
-                        }),
-                        (),
-                    )
-                };
-                if opened_overlay.is_some() || has_track {
+                let t = action.snapshot();
+                if opened_overlay.is_some()
+                    || !t.opened_container_plugin.is_empty()
+                    || t.db_mutated
+                    || t.surface_mutated
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(35)).await;
                 opened_overlay = check_overlays().await;
             }
-            let any_hit = {
-                let tr = self.tracker.lock().unwrap();
-                tr.active_action_tracker
-                    .as_ref()
-                    .is_some_and(|t| t.db_mutated || t.surface_mutated)
-            };
-            if any_hit || opened_overlay.is_some() {
+            let t = action.snapshot();
+            if t.db_mutated || t.surface_mutated || opened_overlay.is_some() {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 if let Some(settled) = check_overlays().await {
                     opened_overlay = Some(settled);
@@ -5099,12 +5087,7 @@ impl PluginAdapter {
             }
         }
 
-        let tracker = {
-            let mut tr = self.tracker.lock().unwrap();
-            let cur = tr.active_action_tracker.take().unwrap_or_default();
-            tr.active_action_tracker = prev_tracker;
-            cur
-        };
+        let tracker = action.snapshot();
 
         let open_plugin_gui = if !tracker.opened_container_plugin.is_empty() {
             let disp = self
@@ -5151,10 +5134,7 @@ impl PluginAdapter {
             }));
         };
 
-        let prev_tracker = {
-            let mut tr = self.tracker.lock().unwrap();
-            tr.active_action_tracker.replace(ActionTracker::default())
-        };
+        let action = ActionScope::begin(&self.tracker);
 
         let match_opts = json!({
             "selector": opts.selector,
@@ -5181,7 +5161,7 @@ impl PluginAdapter {
         let res_holder = Arc::new(StdMutex::new(None));
         let rh = res_holder.clone();
         let vm_c = vm.clone();
-        self.until_container_opened(async move {
+        self.until_container_opened(&action, async move {
             let r = vm_c.call_js("dispatchRootWidgetClick", args, 15_000).await;
             if let Ok(mut g) = rh.lock() {
                 *g = Some(r);
@@ -5214,12 +5194,7 @@ impl PluginAdapter {
             .and_then(Value::as_str)
             .is_some_and(|h| h != before_overlay);
 
-        let tracker = {
-            let mut tr = self.tracker.lock().unwrap();
-            let cur = tr.active_action_tracker.take().unwrap_or_default();
-            tr.active_action_tracker = prev_tracker;
-            cur
-        };
+        let tracker = action.snapshot();
 
         let open_plugin_gui = if !tracker.opened_container_plugin.is_empty() {
             let disp = self
@@ -5258,10 +5233,7 @@ impl PluginAdapter {
             return Ok(json!({ "ok": false, "matchedLive": false }));
         };
 
-        let prev_tracker = {
-            let mut tr = self.tracker.lock().unwrap();
-            tr.active_action_tracker.replace(ActionTracker::default())
-        };
+        let action = ActionScope::begin(&self.tracker);
         let match_opts = json!({
             "selector": opts.selector,
             "countNode": opts.count_node,
@@ -5295,12 +5267,7 @@ impl PluginAdapter {
         if matched {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let tracker = {
-            let mut tr = self.tracker.lock().unwrap();
-            let cur = tr.active_action_tracker.take().unwrap_or_default();
-            tr.active_action_tracker = prev_tracker;
-            cur
-        };
+        let tracker = action.snapshot();
         Ok(json!({
             "ok": true,
             "matchedLive": matched,
@@ -5353,11 +5320,11 @@ impl PluginAdapter {
         chat_index: isize,
         auto_expand: bool,
     ) -> Value {
+        if char_index >= 0 && chat_index >= 0 {
+            let mut reg = self.registry.write().await;
+            reg.last_active_location = (char_index, chat_index);
+        }
         if auto_expand {
-            if char_index >= 0 && chat_index >= 0 {
-                let mut reg = self.registry.write().await;
-                reg.last_active_location = (char_index, chat_index);
-            }
             let vms = self.collect_vms_with_hook(|_| true).await;
             for (_name, _disp, vm) in vms {
                 let _ = vm
@@ -5426,7 +5393,7 @@ impl PluginAdapter {
                 }));
             }
 
-            if let Ok(w) = inst
+            let snap_opt: Option<FloatingWidgetCache> = match inst
                 .vm
                 .call_js(
                     "getRootFloatingWidgets",
@@ -5435,15 +5402,64 @@ impl PluginAdapter {
                 )
                 .await
             {
-                let modals = w
-                    .get("modals")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                if !modals.is_empty() {
-                    modals_by_plugin.insert(entry.name.clone(), Value::Array(modals.clone()));
+                Ok(w) => {
+                    let modals = w
+                        .get("modals")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let container_visible =
+                        w.get("containerVisible").and_then(Value::as_bool) == Some(true);
+                    let from_idle_include = w
+                        .get("fromIdleInclude")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let blocks: Vec<String> = w
+                        .get("blocks")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let styles: Vec<Value> = {
+                        let st = self.storage.lock().unwrap();
+                        w.get("styles")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| Value::String(st.externalize_vm_text(s)))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let snap = FloatingWidgetCache {
+                        blocks,
+                        styles,
+                        modals,
+                        from_idle_include,
+                        container_visible,
+                    };
+                    if let Ok(mut meta) = inst.meta.write() {
+                        meta.last_floating_snapshot = Some(snap.clone());
+                    }
+                    Some(snap)
                 }
-                if w.get("containerVisible").and_then(Value::as_bool) == Some(true) {
+                Err(_) => inst
+                    .meta
+                    .read()
+                    .ok()
+                    .and_then(|m| m.last_floating_snapshot.clone()),
+            };
+
+            if let Some(snap) = snap_opt {
+                if !snap.modals.is_empty() {
+                    modals_by_plugin.insert(entry.name.clone(), Value::Array(snap.modals.clone()));
+                }
+                if snap.container_visible {
                     let (open_seq, attached, active_entry_id) = inst
                         .meta
                         .read()
@@ -5463,33 +5479,17 @@ impl PluginAdapter {
                         "entryId": active_entry_id,
                     }));
                 }
-                if let Some(blocks) = w.get("blocks").and_then(Value::as_array) {
-                    if !blocks.is_empty() {
-                        let st = self.storage.lock().unwrap();
-                        let joined = blocks
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let styles: Vec<Value> = w
-                            .get("styles")
-                            .and_then(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(|s| Value::String(st.externalize_vm_text(s)))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        root_widgets.push(json!({
-                            "pluginName": entry.name,
-                            "displayName": entry.display_name,
-                            "styles": styles,
-                            "html": st.externalize_vm_text(&joined),
-                            "modals": modals,
-                            "fromIdleInclude": w.get("fromIdleInclude").and_then(Value::as_bool).unwrap_or(false),
-                        }));
-                    }
+                if !snap.blocks.is_empty() {
+                    let st = self.storage.lock().unwrap();
+                    let joined = snap.blocks.join("\n");
+                    root_widgets.push(json!({
+                        "pluginName": entry.name,
+                        "displayName": entry.display_name,
+                        "styles": snap.styles,
+                        "html": st.externalize_vm_text(&joined),
+                        "modals": snap.modals,
+                        "fromIdleInclude": snap.from_idle_include,
+                    }));
                 }
             }
         }
@@ -5555,62 +5555,49 @@ impl PluginAdapter {
             .unwrap_or_default();
         let raw_html = snap.get("html").and_then(Value::as_str).unwrap_or("");
         let html = st.externalize_vm_text(raw_html);
-        let root_attrs = snap.get("rootAttrs").cloned().unwrap_or(Value::Null);
+        let root_attrs = snap
+            .get("rootAttrs")
+            .map(|v| st.externalize_vm_value(v))
+            .unwrap_or(Value::Null);
         let styles_rev = Self::compute_styles_rev(&styles);
         let rev = Self::compute_live_gui_rev(&styles, &html, &root_attrs);
         let has_content = !html.trim().is_empty();
         (styles, html, root_attrs, styles_rev, rev, has_content)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Waits until the plugin's container stopped changing and the work it started for this
+    /// screen is done, then takes one snapshot. `baseline_pending` is how many host calls were
+    /// already running before the interaction (background work that should not hold it up).
     async fn settle_live_gui_dom(
         &self,
-        plugin_name: &str,
         vm: &Arc<PluginVmHandle>,
         wait_for_non_empty: bool,
         max_wait_ms: u64,
-        baseline_pending_ops: usize,
+        baseline_pending: u64,
         quiet_ms: u64,
-        poll_ms: u64,
-    ) -> Value {
-        let start = now_ms();
-        let deadline = start + max_wait_ms;
-        tokio::task::yield_now().await;
-
-        let mut last_snap = vm
-            .call_js("liveSerialize", json!({}), 3000)
-            .await
-            .unwrap_or_else(|_| json!({}));
-        let mut last_seq = last_snap.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    ) -> Result<Value, String> {
+        let deadline = now_ms() + max_wait_ms;
+        let mut last_seq = None;
         let mut last_change_at = now_ms();
-
-        loop {
-            let cur_seq = last_snap.get("seq").and_then(Value::as_u64).unwrap_or(0);
-            if cur_seq != last_seq {
-                last_seq = cur_seq;
-                last_change_at = now_ms();
-            }
-            let has_new_pending = self.pending_ops_count(plugin_name) > baseline_pending_ops;
-            let has_content = !wait_for_non_empty
-                || last_snap
-                    .get("hasContent")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+        while let Ok(probe) = vm.call_js("liveProbe", json!({}), 5000).await {
             let now = now_ms();
-            if !has_new_pending && has_content && now.saturating_sub(last_change_at) >= quiet_ms {
+            let seq = probe.get("seq").and_then(Value::as_u64);
+            if seq != last_seq {
+                last_seq = seq;
+                last_change_at = now;
+            }
+            let pending = probe.get("pending").and_then(Value::as_u64).unwrap_or(0);
+            let has_content = !wait_for_non_empty
+                || probe.get("hasContent").and_then(Value::as_bool) == Some(true);
+            let settled = pending <= baseline_pending
+                && has_content
+                && now.saturating_sub(last_change_at) >= quiet_ms;
+            if settled || now >= deadline {
                 break;
             }
-            if now >= deadline {
-                break;
-            }
-            let remaining = deadline - now;
-            tokio::time::sleep(Duration::from_millis(poll_ms.min(remaining).max(1))).await;
-            last_snap = vm
-                .call_js("liveSerialize", json!({}), 3000)
-                .await
-                .unwrap_or(last_snap);
+            tokio::time::sleep(Duration::from_millis(10.min(deadline - now))).await;
         }
-        last_snap
+        vm.call_js("liveSerialize", json!({}), 8000).await
     }
 
     pub async fn get_live_gui_viewer_srcdoc(
@@ -5704,52 +5691,25 @@ impl PluginAdapter {
             .unwrap_or_default();
 
         if attach {
-            let baseline = self.pending_ops_count(&p_name);
             if let Ok(mut meta) = inst.meta.write() {
                 meta.live_gui.attached = true;
+                meta.live_gui.had_content = false;
                 meta.live_gui.active_entry_id.clear();
                 meta.live_gui.captured_logs.clear();
                 meta.live_gui.capturing_logs = true;
             }
             let _ = inst.vm.call_js("liveAttachState", json!({}), 3000).await;
+            // Show whatever the plugin itself opened, as soon as it is visible. Work it still
+            // has running reaches the viewer through polling.
             let snap = self
-                .settle_live_gui_dom(&p_name, &inst.vm, true, 1500, baseline, 30, 15)
+                .settle_live_gui_dom(&inst.vm, true, 1500, u64::MAX, 30)
                 .await;
-            let diagnostics = if let Ok(mut meta) = inst.meta.write() {
-                meta.live_gui.capturing_logs = false;
-                meta.live_gui.captured_logs.clone()
-            } else {
-                Vec::new()
-            };
-            let (styles, html, root_attrs, styles_rev, rev, has_content) =
-                self.build_live_gui_payload(&snap);
-            let live_open = snap.get("open").and_then(Value::as_bool).unwrap_or(false);
-            let open_seq = snap.get("openSeq").and_then(Value::as_u64).unwrap_or(0);
-            if let Ok(mut meta) = inst.meta.write() {
-                meta.live_gui.open = live_open;
-                meta.live_gui.open_seq = open_seq;
-                meta.live_gui.last_styles_rev = styles_rev;
-                meta.live_gui.last_rev = rev.clone();
-            }
-            return Ok(json!({
-                "ok": true,
-                "pluginName": p_name,
-                "displayName": display_name,
-                "attached": true,
-                "entryId": "",
-                "entryName": "",
-                "uiItems": ui_items,
-                "styles": styles,
-                "html": html,
-                "rootAttrs": root_attrs,
-                "diagnostics": diagnostics,
-                "rev": rev,
-                "openSeq": open_seq,
-                "hasContent": has_content,
-                "closed": !live_open && !has_content,
-                "error": "",
-                "hostRequests": self.drain_meta_host_requests(&p_name),
-            }));
+            return Ok(self.finish_live_gui_open(
+                &inst,
+                snap,
+                json!({ "attached": true, "entryId": "", "entryName": "" }),
+                String::new(),
+            ));
         }
 
         self.invalidate_read_cache().await;
@@ -5774,18 +5734,17 @@ impl PluginAdapter {
                 "rootAttrs": Value::Null,
                 "diagnostics": [],
                 "rev": Self::compute_live_gui_rev(&[], "", &Value::Null),
+                "stylesRev": Self::compute_styles_rev(&[]),
                 "hasContent": false,
                 "closed": true,
             }));
         };
 
-        let baseline = self.pending_ops_count(&p_name);
         if let Ok(mut meta) = inst.meta.write() {
             meta.live_gui.open = true;
             meta.live_gui.attached = false;
+            meta.live_gui.had_content = false;
             meta.live_gui.active_entry_id = pick.id.clone();
-            meta.live_gui.last_styles_rev.clear();
-            meta.live_gui.last_rev.clear();
             meta.live_gui.captured_logs.clear();
             meta.live_gui.capturing_logs = true;
         }
@@ -5795,162 +5754,245 @@ impl PluginAdapter {
             .call_js(
                 "liveSnapshotPreOpenAndRunEntry",
                 json!({ "entryId": pick.id }),
-                9000,
+                12_000,
             )
             .await;
-        let mut run_error = String::new();
-        match run_res {
-            Ok(v) => {
-                if let Some(e) = v.get("runError").and_then(Value::as_str) {
-                    run_error = e.to_string();
-                }
-            }
-            Err(e) => run_error = e,
-        }
-
+        let baseline = Self::pending_before(&run_res);
+        let run_error = match run_res {
+            Ok(v) => v
+                .get("runError")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            Err(e) => e,
+        };
         let snap = self
-            .settle_live_gui_dom(&p_name, &inst.vm, true, 3500, baseline, 25, 15)
+            .settle_live_gui_dom(&inst.vm, true, 3500, baseline, 25)
             .await;
-        let diagnostics = if let Ok(mut meta) = inst.meta.write() {
-            meta.live_gui.capturing_logs = false;
-            meta.live_gui.captured_logs.clone()
-        } else {
-            Vec::new()
+        Ok(self.finish_live_gui_open(
+            &inst,
+            snap,
+            json!({ "attached": false, "entryId": pick.id, "entryName": pick.name }),
+            run_error,
+        ))
+    }
+
+    fn pending_before(res: &Result<Value, String>) -> u64 {
+        res.as_ref()
+            .ok()
+            .and_then(|v| v.get("pendingBefore"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    }
+
+    fn stop_live_gui_log_capture(inst: &ActiveHostEntry) -> Vec<String> {
+        match inst.meta.write() {
+            Ok(mut meta) => {
+                meta.live_gui.capturing_logs = false;
+                meta.live_gui.captured_logs.clone()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn finish_live_gui_open(
+        &self,
+        inst: &ActiveHostEntry,
+        snap: Result<Value, String>,
+        target: Value,
+        run_error: String,
+    ) -> Value {
+        let diagnostics = Self::stop_live_gui_log_capture(inst);
+        let (snap, error) = match snap {
+            Ok(s) => (s, run_error),
+            // The VM is busy: the viewer opens empty and catches up by polling.
+            Err(e) if run_error.is_empty() => (json!({ "open": true }), e),
+            Err(_) => (json!({ "open": true }), run_error),
         };
         let (styles, html, root_attrs, styles_rev, rev, has_content) =
             self.build_live_gui_payload(&snap);
         let live_open = snap.get("open").and_then(Value::as_bool).unwrap_or(true);
         let open_seq = snap.get("openSeq").and_then(Value::as_u64).unwrap_or(0);
-        if let Ok(mut meta) = inst.meta.write() {
-            meta.live_gui.open = live_open;
-            meta.live_gui.open_seq = open_seq;
-            meta.live_gui.last_styles_rev = styles_rev;
-            meta.live_gui.last_rev = rev.clone();
-        }
-        Ok(json!({
+        let ui_items = match inst.meta.write() {
+            Ok(mut meta) => {
+                meta.live_gui.open = live_open;
+                meta.live_gui.open_seq = meta.live_gui.open_seq.max(open_seq);
+                meta.live_gui.had_content = has_content;
+                meta.ui_items.clone()
+            }
+            Err(_) => Vec::new(),
+        };
+        let mut out = json!({
             "ok": true,
-            "pluginName": p_name,
-            "displayName": display_name,
-            "attached": false,
-            "entryId": pick.id,
-            "entryName": pick.name,
+            "pluginName": inst.entry.name,
+            "displayName": inst.entry.display_name,
             "uiItems": ui_items,
             "styles": styles,
             "html": html,
             "rootAttrs": root_attrs,
             "diagnostics": diagnostics,
             "rev": rev,
+            "stylesRev": styles_rev,
+            "snapSeq": snap.get("snapSeq"),
             "openSeq": open_seq,
             "hasContent": has_content,
             "closed": !live_open && !has_content,
-            "error": run_error,
-            "hostRequests": self.drain_meta_host_requests(&p_name),
-        }))
+            "hiddenByPlugin": !live_open,
+            "error": error,
+            "hostRequests": self.drain_meta_host_requests(&inst.entry.name),
+        });
+        if let (Some(obj), Value::Object(target)) = (out.as_object_mut(), target) {
+            obj.extend(target);
+        }
+        out
     }
 
+    /// Response to an event or poll, relative to what the viewer says it is showing. Viewers
+    /// that do not say get the full screen.
     fn build_live_gui_delta(
         &self,
         inst: &ActiveHostEntry,
         snap: &Value,
-        extra: Map<String, Value>,
+        view: &LiveGuiClientView,
+        mut extra: Map<String, Value>,
     ) -> Value {
         let (styles, html, root_attrs, styles_rev, rev, has_content) =
             self.build_live_gui_payload(snap);
-        let (prev_rev, prev_styles_rev, live_open) = inst
+        let pending = snap.get("pending").and_then(Value::as_u64).unwrap_or(0);
+        let (live_open, had_content) = match inst.meta.write() {
+            Ok(mut meta) => {
+                let live = &mut meta.live_gui;
+                live.open = snap
+                    .get("open")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(live.open);
+                live.had_content |= has_content;
+                (live.open, live.had_content)
+            }
+            Err(_) => (true, has_content),
+        };
+        let closed = !live_open || (had_content && !has_content && pending == 0);
+        let unchanged = view.rev == rev;
+        let styles_unchanged = unchanged || view.styles_rev == styles_rev;
+        extra.insert("ok".into(), json!(true));
+        extra.insert("unchanged".into(), json!(unchanged));
+        extra.insert("stylesUnchanged".into(), json!(styles_unchanged));
+        if !styles_unchanged {
+            extra.insert("styles".into(), Value::Array(styles));
+        }
+        if !unchanged {
+            extra.insert("html".into(), Value::String(html));
+            extra.insert("rootAttrs".into(), root_attrs);
+        }
+        extra.insert("rev".into(), Value::String(rev));
+        extra.insert("stylesRev".into(), Value::String(styles_rev));
+        extra.insert(
+            "snapSeq".into(),
+            snap.get("snapSeq").cloned().unwrap_or(Value::Null),
+        );
+        extra.insert("hasContent".into(), json!(has_content));
+        extra.insert("closed".into(), json!(closed));
+        // The plugin called hideContainer() itself, as opposed to merely being empty.
+        extra.insert("hiddenByPlugin".into(), json!(!live_open));
+        extra.insert(
+            "hostRequests".into(),
+            Value::Array(self.drain_meta_host_requests(&inst.entry.name)),
+        );
+        Value::Object(extra)
+    }
+
+    /// The VM did not answer in time: keep the viewer as it is and let it poll again.
+    fn live_gui_busy_response(
+        &self,
+        inst: &ActiveHostEntry,
+        view: &LiveGuiClientView,
+        mut extra: Map<String, Value>,
+    ) -> Value {
+        let (live_open, had_content, open_seq) = inst
             .meta
             .read()
-            .map(|m| {
-                (
-                    m.live_gui.last_rev.clone(),
-                    m.live_gui.last_styles_rev.clone(),
-                    m.live_gui.open,
-                )
-            })
-            .unwrap_or_default();
-        let snap_open = snap
-            .get("open")
-            .and_then(Value::as_bool)
-            .unwrap_or(live_open);
-        let closed = !snap_open || !has_content;
-        if !prev_rev.is_empty() && prev_rev == rev && !closed {
-            let mut out = extra;
-            out.insert("ok".into(), Value::Bool(true));
-            out.insert("unchanged".into(), Value::Bool(true));
-            out.insert("stylesUnchanged".into(), Value::Bool(true));
-            out.insert("rev".into(), Value::String(rev));
-            out.insert("hasContent".into(), Value::Bool(has_content));
-            out.insert("closed".into(), Value::Bool(closed));
-            return Value::Object(out);
+            .map(|m| (m.live_gui.open, m.live_gui.had_content, m.live_gui.open_seq))
+            .unwrap_or((false, false, 0));
+        extra.insert("ok".into(), json!(true));
+        extra.insert("unchanged".into(), json!(true));
+        extra.insert("stylesUnchanged".into(), json!(true));
+        extra.insert("busy".into(), json!(true));
+        extra.insert("rev".into(), json!(view.rev));
+        extra.insert("stylesRev".into(), json!(view.styles_rev));
+        extra.insert("hasContent".into(), json!(had_content));
+        extra.insert("closed".into(), json!(!live_open));
+        extra.insert("hiddenByPlugin".into(), json!(!live_open));
+        extra.insert("openSeq".into(), json!(open_seq));
+        extra.insert(
+            "hostRequests".into(),
+            Value::Array(self.drain_meta_host_requests(&inst.entry.name)),
+        );
+        Value::Object(extra)
+    }
+
+    async fn find_active_host(&self, plugin_name: &str) -> Result<ActiveHostEntry, String> {
+        let p_name = plugin_name.trim();
+        let reg = self.registry.read().await;
+        reg.active_hosts.get(p_name).cloned().ok_or_else(|| {
+            format!("플러그인 '{p_name}'이(가) 백엔드 어댑터에 활성화되어 있지 않습니다.")
+        })
+    }
+
+    /// Shared tail of event and file dispatch: settle, snapshot, answer.
+    async fn respond_after_live_gui_dispatch(
+        &self,
+        inst: &ActiveHostEntry,
+        dispatched: Result<Value, String>,
+        max_wait_ms: u64,
+        view: &LiveGuiClientView,
+    ) -> Value {
+        let baseline = Self::pending_before(&dispatched);
+        let snap = self
+            .settle_live_gui_dom(&inst.vm, false, max_wait_ms, baseline, 18)
+            .await;
+        let mut extra = Map::new();
+        let error = match &dispatched {
+            Ok(v) => {
+                extra.insert(
+                    "matched".into(),
+                    json!(v.get("matched").and_then(Value::as_bool) == Some(true)),
+                );
+                v.get("error").and_then(Value::as_str).unwrap_or("")
+            }
+            Err(e) => {
+                extra.insert("matched".into(), json!(false));
+                e.as_str()
+            }
+        };
+        if !error.is_empty() {
+            tracing::warn!(plugin = %inst.entry.name, %error, "live GUI event failed");
+            extra.insert("error".into(), json!(error));
         }
-        let styles_unchanged = !prev_styles_rev.is_empty() && prev_styles_rev == styles_rev;
-        if let Ok(mut meta) = inst.meta.write() {
-            meta.live_gui.last_styles_rev = styles_rev;
-            meta.live_gui.last_rev = rev.clone();
+        extra.insert(
+            "diagnostics".into(),
+            json!(Self::stop_live_gui_log_capture(inst)),
+        );
+        match snap {
+            Ok(s) => self.build_live_gui_delta(inst, &s, view, extra),
+            Err(_) => self.live_gui_busy_response(inst, view, extra),
         }
-        let mut out = extra;
-        out.insert("ok".into(), Value::Bool(true));
-        out.insert("unchanged".into(), Value::Bool(false));
-        out.insert("stylesUnchanged".into(), Value::Bool(styles_unchanged));
-        if !styles_unchanged {
-            out.insert("styles".into(), Value::Array(styles));
-        }
-        out.insert("html".into(), Value::String(html));
-        out.insert("rootAttrs".into(), root_attrs);
-        out.insert("rev".into(), Value::String(rev));
-        out.insert("hasContent".into(), Value::Bool(has_content));
-        out.insert("closed".into(), Value::Bool(closed));
-        Value::Object(out)
     }
 
     pub async fn dispatch_live_backend_gui_event(
         &self,
         opts: LiveGuiEventOptions,
+        view: &LiveGuiClientView,
     ) -> Result<Value, String> {
-        let p_name = opts.plugin_name.trim().to_string();
-        let inst = {
-            let reg = self.registry.read().await;
-            reg.active_hosts.get(&p_name).cloned()
-        }
-        .ok_or_else(|| {
-            format!("플러그인 '{p_name}'이(가) 백엔드 어댑터에 활성화되어 있지 않습니다.")
-        })?;
-
-        let baseline = self.pending_ops_count(&p_name);
+        let inst = self.find_active_host(&opts.plugin_name).await?;
         if let Ok(mut meta) = inst.meta.write() {
             meta.live_gui.captured_logs.clear();
             meta.live_gui.capturing_logs = true;
         }
-        let res = inst
-            .vm
-            .call_js(
-                "liveDispatchEvent",
-                serde_json::to_value(&opts).unwrap(),
-                15_000,
-            )
-            .await;
-        let matched = res
-            .as_ref()
-            .ok()
-            .and_then(|v| v.get("matched"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let snap = self
-            .settle_live_gui_dom(&p_name, &inst.vm, false, 900, baseline, 18, 10)
-            .await;
-        let diagnostics = if let Ok(mut meta) = inst.meta.write() {
-            meta.live_gui.capturing_logs = false;
-            meta.live_gui.captured_logs.clone()
-        } else {
-            Vec::new()
-        };
-        let mut extra = Map::new();
-        extra.insert("matched".into(), Value::Bool(matched));
-        extra.insert("diagnostics".into(), json!(diagnostics));
-        extra.insert(
-            "hostRequests".into(),
-            Value::Array(self.drain_meta_host_requests(&p_name)),
-        );
-        Ok(self.build_live_gui_delta(&inst, &snap, extra))
+        let args = serde_json::to_value(&opts).map_err(|e| e.to_string())?;
+        let res = inst.vm.call_js("liveDispatchEvent", args, 8000).await;
+        Ok(self
+            .respond_after_live_gui_dispatch(&inst, res, 900, view)
+            .await)
     }
 
     pub async fn set_live_gui_files(
@@ -5958,22 +6000,13 @@ impl PluginAdapter {
         plugin_name: &str,
         node_id: u64,
         files: Vec<LiveGuiFileInput>,
+        view: &LiveGuiClientView,
     ) -> Result<Value, String> {
-        let p_name = plugin_name.trim().to_string();
-        let inst = {
-            let reg = self.registry.read().await;
-            reg.active_hosts.get(&p_name).cloned()
-        }
-        .ok_or_else(|| {
-            format!("플러그인 '{p_name}'이(가) 백엔드 어댑터에 활성화되어 있지 않습니다.")
-        })?;
+        let inst = self.find_active_host(plugin_name).await?;
 
         let mut total_bytes = 0usize;
         for f in files.iter().take(LIVE_GUI_FILES_MAX_COUNT) {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(f.data_b64.as_bytes())
-                .unwrap_or_default();
-            total_bytes += decoded.len();
+            total_bytes += f.data_b64.len() / 4 * 3;
             if total_bytes > LIVE_GUI_FILES_MAX_BYTES {
                 return Err(format!(
                     "선택한 파일이 너무 큽니다 (최대 {}MB).",
@@ -5995,12 +6028,11 @@ impl PluginAdapter {
             })
             .collect();
 
-        let baseline = self.pending_ops_count(&p_name);
         if let Ok(mut meta) = inst.meta.write() {
             meta.live_gui.captured_logs.clear();
             meta.live_gui.capturing_logs = true;
         }
-        let dispatch_res = inst
+        let res = inst
             .vm
             .call_js(
                 "liveDispatchFiles",
@@ -6008,59 +6040,30 @@ impl PluginAdapter {
                 15_000,
             )
             .await;
-        let matched = dispatch_res
-            .as_ref()
-            .ok()
-            .and_then(|v| v.get("matched"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let snap = if matched {
-            self.settle_live_gui_dom(&p_name, &inst.vm, false, 1500, baseline, 18, 10)
-                .await
-        } else {
-            inst.vm
-                .call_js("liveSerialize", json!({}), 3000)
-                .await
-                .unwrap_or_else(|_| json!({}))
-        };
-        let diagnostics = if let Ok(mut meta) = inst.meta.write() {
-            meta.live_gui.capturing_logs = false;
-            meta.live_gui.captured_logs.clone()
-        } else {
-            Vec::new()
-        };
-        let mut extra = Map::new();
-        extra.insert("matched".into(), Value::Bool(matched));
-        extra.insert("diagnostics".into(), json!(diagnostics));
-        extra.insert(
-            "hostRequests".into(),
-            Value::Array(self.drain_meta_host_requests(&p_name)),
-        );
-        Ok(self.build_live_gui_delta(&inst, &snap, extra))
+        Ok(self
+            .respond_after_live_gui_dispatch(&inst, res, 1500, view)
+            .await)
     }
 
-    pub async fn poll_live_backend_gui(&self, plugin_name: &str) -> Value {
-        let p_name = plugin_name.trim().to_string();
-        let inst_opt = {
-            let reg = self.registry.read().await;
-            reg.active_hosts.get(&p_name).cloned()
-        };
-        let Some(inst) = inst_opt else {
+    pub async fn poll_live_backend_gui(
+        &self,
+        plugin_name: &str,
+        view: &LiveGuiClientView,
+    ) -> Value {
+        let Ok(inst) = self.find_active_host(plugin_name).await else {
             return json!({ "ok": false, "closed": true });
         };
-        let snap = inst
-            .vm
-            .call_js("liveSerialize", json!({}), 3000)
-            .await
-            .unwrap_or_else(|_| json!({}));
-        let open_seq = snap.get("openSeq").and_then(Value::as_u64).unwrap_or(0);
-        let mut extra = Map::new();
-        extra.insert("openSeq".into(), json!(open_seq));
-        extra.insert(
-            "hostRequests".into(),
-            Value::Array(self.drain_meta_host_requests(&p_name)),
-        );
-        self.build_live_gui_delta(&inst, &snap, extra)
+        match inst.vm.call_js("liveSerialize", json!({}), 5000).await {
+            Ok(snap) => {
+                let mut extra = Map::new();
+                extra.insert(
+                    "openSeq".into(),
+                    json!(snap.get("openSeq").and_then(Value::as_u64).unwrap_or(0)),
+                );
+                self.build_live_gui_delta(&inst, &snap, view, extra)
+            }
+            Err(_) => self.live_gui_busy_response(&inst, view, Map::new()),
+        }
     }
 
     pub async fn close_live_backend_gui(&self, plugin_name: &str) -> Value {
@@ -6080,22 +6083,18 @@ impl PluginAdapter {
 
         if attached {
             if open {
-                let _ = inst
-                    .vm
-                    .call_js("liveCloseAttachedEscape", json!({}), 3000)
-                    .await;
-                let _ = self
-                    .settle_live_gui_dom(&p_name, &inst.vm, false, 300, 0, 20, 15)
-                    .await;
-                let still_open = inst.meta.read().map(|m| m.live_gui.open).unwrap_or(false);
-                if still_open {
-                    let _ = inst
-                        .vm
-                        .call_js("liveCloseAttachedClick", json!({}), 3000)
-                        .await;
+                // Ask the plugin to close itself: Escape first, then its own close button.
+                for (step, max_wait_ms) in [
+                    ("liveCloseAttachedEscape", 300),
+                    ("liveCloseAttachedClick", 400),
+                ] {
+                    let _ = inst.vm.call_js(step, json!({}), 3000).await;
                     let _ = self
-                        .settle_live_gui_dom(&p_name, &inst.vm, false, 400, 0, 20, 15)
+                        .settle_live_gui_dom(&inst.vm, false, max_wait_ms, 0, 20)
                         .await;
+                    if !inst.meta.read().map(|m| m.live_gui.open).unwrap_or(false) {
+                        break;
+                    }
                 }
             }
             let _ = inst
@@ -6105,9 +6104,8 @@ impl PluginAdapter {
             if let Ok(mut meta) = inst.meta.write() {
                 meta.live_gui.open = false;
                 meta.live_gui.attached = false;
+                meta.live_gui.had_content = false;
                 meta.live_gui.active_entry_id.clear();
-                meta.live_gui.last_styles_rev.clear();
-                meta.live_gui.last_rev.clear();
             }
             return json!({ "ok": true, "attached": true });
         }
@@ -6119,9 +6117,8 @@ impl PluginAdapter {
         if let Ok(mut meta) = inst.meta.write() {
             meta.live_gui.open = false;
             meta.live_gui.attached = false;
+            meta.live_gui.had_content = false;
             meta.live_gui.active_entry_id.clear();
-            meta.live_gui.last_styles_rev.clear();
-            meta.live_gui.last_rev.clear();
         }
         json!({ "ok": true })
     }
@@ -6928,16 +6925,56 @@ impl PluginAdapter {
     }
 
     pub async fn dispose(&self) {
-        if let Ok(mut st) = self.storage.lock() {
-            st.save_storage_now();
-            st.save_ledger_now();
-        }
+        // Saved before unloading in case a plugin hangs, and again for what unload handlers wrote.
+        let save = || {
+            if let Ok(mut st) = self.storage.lock() {
+                st.save_storage_now();
+                st.save_ledger_now();
+            }
+        };
+        save();
         let names: Vec<String> = self.registry.read().await.active_order.clone();
         for name in names {
             self.unload_plugin(&name).await;
         }
+        save();
         let _ = self.display_seq.load(Ordering::Relaxed);
     }
+}
+
+/// Undoes `Content-Encoding` the way `fetch` does in a browser or Node.
+fn decode_http_body(headers: &mut Map<String, Value>, body: Vec<u8>) -> Vec<u8> {
+    use std::io::Read;
+    let encoding = headers
+        .get("content-encoding")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mut out = Vec::new();
+    let decoded = match encoding.as_str() {
+        "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(&body[..])
+            .read_to_end(&mut out)
+            .is_ok(),
+        "deflate" => {
+            flate2::read::ZlibDecoder::new(&body[..])
+                .read_to_end(&mut out)
+                .is_ok()
+                || {
+                    out.clear();
+                    flate2::read::DeflateDecoder::new(&body[..])
+                        .read_to_end(&mut out)
+                        .is_ok()
+                }
+        }
+        _ => false,
+    };
+    if !decoded {
+        return body;
+    }
+    headers.remove("content-encoding");
+    headers.remove("content-length");
+    out
 }
 
 fn decode_binary_arg(v: &Value) -> Vec<u8> {

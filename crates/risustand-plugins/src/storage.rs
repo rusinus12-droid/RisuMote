@@ -7,22 +7,62 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_util::future::{FutureExt, Shared};
 use rand::RngCore;
 use risustand_core::atomic_fs::write_atomic_private;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::header::{parse_plugin_header, sanitize_download_filename};
-use crate::types::{CustomPluginEntry, VmBlobEntry, VmDownloadEntry};
+use crate::types::{BoxFuture, CustomPluginEntry, VmBlobEntry, VmDownloadEntry};
 
 pub const READ_CACHE_TTL_MS: u64 = 800;
 pub const READ_CACHE_MAX_ENTRIES: usize = 512;
 pub const GUI_OVERLAY_MAX_INSTANCES: usize = 32;
-pub const VM_OBJECT_URL_MAX: usize = 256;
+pub const VM_OBJECT_URL_MAX: usize = 2048;
+pub const VM_OBJECT_URL_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const VM_OBJECT_URL_REVOKED_GRACE_MS: u64 = 120_000;
+const TRANSPARENT_GIF_DATA_URI: &str =
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 pub const VM_DOWNLOAD_MAX: usize = 16;
 pub const VM_DOWNLOAD_TTL_MS: u64 = 5 * 60 * 1000;
 pub const VM_DOWNLOAD_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const VM_MOCK_ORIGIN: &str = "https://risuai.local";
+
+fn replace_unresolved_vm_blob_tokens(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let next_pos = match (rest.find("blob:risustand:"), rest.find("blob:nodedata:")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        let Some(pos) = next_pos else {
+            break;
+        };
+        result.push_str(&rest[..pos]);
+        let after_pos = &rest[pos..];
+        let prefix_len = if after_pos.starts_with("blob:risustand:") {
+            "blob:risustand:".len()
+        } else {
+            "blob:nodedata:".len()
+        };
+        let tail = &after_pos[prefix_len..];
+        let id_len = tail
+            .find(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+            .unwrap_or(tail.len());
+        if id_len > 0 {
+            result.push_str(TRANSPARENT_GIF_DATA_URI);
+            rest = &tail[id_len..];
+        } else {
+            result.push_str(&after_pos[..prefix_len]);
+            rest = tail;
+        }
+    }
+    result.push_str(rest);
+    result
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -145,6 +185,9 @@ pub struct ReadCacheEntry {
     pub val: Value,
 }
 
+/// A host read several callers may be waiting on.
+pub type SharedRead = Shared<BoxFuture<'static, Result<Value, String>>>;
+
 pub struct PluginStorageState {
     pub plugins_path: Option<PathBuf>,
     pub storage_path: Option<PathBuf>,
@@ -162,6 +205,8 @@ pub struct PluginStorageState {
 
     pub rpc_read_cache: HashMap<String, ReadCacheEntry>,
     pub rpc_read_order: VecDeque<String>,
+    rpc_read_inflight: HashMap<String, (u64, SharedRead)>,
+    rpc_read_token: u64,
 
     pub gui_overlays: HashMap<String, HashMap<String, GuiOverlayEntry>>,
     pub gui_overlay_order: VecDeque<String>,
@@ -169,6 +214,7 @@ pub struct PluginStorageState {
     pub vm_object_urls: HashMap<String, String>, // blob_url -> id
     pub vm_object_url_ids: HashMap<String, VmBlobEntry>, // id -> entry
     pub vm_object_url_order: VecDeque<String>,   // blob_url order
+    pub vm_object_url_revoked: HashMap<String, u64>, // blob_url -> revoked_at_ms
 
     pub vm_downloads: HashMap<String, VmDownloadEntry>,
     pub vm_download_order: VecDeque<String>,
@@ -209,11 +255,14 @@ impl PluginStorageState {
             dirty_store_order: VecDeque::new(),
             rpc_read_cache: HashMap::new(),
             rpc_read_order: VecDeque::new(),
+            rpc_read_inflight: HashMap::new(),
+            rpc_read_token: 0,
             gui_overlays: HashMap::new(),
             gui_overlay_order: VecDeque::new(),
             vm_object_urls: HashMap::new(),
             vm_object_url_ids: HashMap::new(),
             vm_object_url_order: VecDeque::new(),
+            vm_object_url_revoked: HashMap::new(),
             vm_downloads: HashMap::new(),
             vm_download_order: VecDeque::new(),
             fallback_asset_store: HashMap::new(),
@@ -581,13 +630,46 @@ impl PluginStorageState {
         if prefix.is_empty() {
             self.rpc_read_cache.clear();
             self.rpc_read_order.clear();
+            self.rpc_read_inflight.clear();
             return;
         }
         self.rpc_read_cache.retain(|k, _| !k.starts_with(prefix));
         self.rpc_read_order.retain(|k| !k.starts_with(prefix));
+        self.rpc_read_inflight.retain(|k, _| !k.starts_with(prefix));
+    }
+
+    /// Joins the read already in flight for `key`, or starts one.
+    pub fn join_or_start_read(
+        &mut self,
+        key: &str,
+        start: impl FnOnce() -> BoxFuture<'static, Result<Value, String>>,
+    ) -> (u64, SharedRead) {
+        if let Some((token, read)) = self.rpc_read_inflight.get(key) {
+            return (*token, read.clone());
+        }
+        self.rpc_read_token += 1;
+        let read = start().shared();
+        self.rpc_read_inflight
+            .insert(key.to_string(), (self.rpc_read_token, read.clone()));
+        (self.rpc_read_token, read)
+    }
+
+    /// True if the value read under `token` is still current, i.e. nothing was written to (or
+    /// invalidated) `key` while the read was on its way. Only then may it be cached: caching it
+    /// otherwise would hand plugins the value from before their own write.
+    pub fn finish_read(&mut self, key: &str, token: u64) -> bool {
+        let current = self
+            .rpc_read_inflight
+            .get(key)
+            .is_some_and(|(t, _)| *t == token);
+        if current {
+            self.rpc_read_inflight.remove(key);
+        }
+        current
     }
 
     pub fn delete_read_cache_key(&mut self, key: &str) {
+        self.rpc_read_inflight.remove(key);
         self.rpc_read_cache.remove(key);
         self.rpc_read_order.retain(|k| k != key);
     }
@@ -747,6 +829,48 @@ impl PluginStorageState {
         set.into_iter().collect()
     }
 
+    fn purge_vm_object_url(&mut self, blob_url: &str) -> usize {
+        self.vm_object_url_revoked.remove(blob_url);
+        self.vm_object_url_order.retain(|u| u != blob_url);
+        if let Some(id) = self.vm_object_urls.remove(blob_url) {
+            if let Some(entry) = self.vm_object_url_ids.remove(&id) {
+                return entry.bytes.len();
+            }
+        }
+        0
+    }
+
+    fn prune_vm_object_urls(&mut self) {
+        let now = now_ms();
+        let expired: Vec<String> = self
+            .vm_object_url_revoked
+            .iter()
+            .filter(|(_, revoked_at)| {
+                now.saturating_sub(**revoked_at) >= VM_OBJECT_URL_REVOKED_GRACE_MS
+            })
+            .map(|(url, _)| url.clone())
+            .collect();
+        for url in expired {
+            self.purge_vm_object_url(&url);
+        }
+
+        let mut total_bytes: usize = self.vm_object_url_ids.values().map(|e| e.bytes.len()).sum();
+        while self.vm_object_urls.len() >= VM_OBJECT_URL_MAX
+            || total_bytes > VM_OBJECT_URL_MAX_BYTES
+        {
+            let target_url = self
+                .vm_object_url_order
+                .iter()
+                .find(|u| self.vm_object_url_revoked.contains_key(*u))
+                .cloned()
+                .or_else(|| self.vm_object_url_order.front().cloned());
+            let Some(victim) = target_url else {
+                break;
+            };
+            total_bytes = total_bytes.saturating_sub(self.purge_vm_object_url(&victim));
+        }
+    }
+
     // ---- VM Object URLs & Downloads ----
     pub fn create_vm_object_url(
         &mut self,
@@ -756,15 +880,7 @@ impl PluginStorageState {
     ) -> String {
         let blob_url = format!("blob:risustand:{}", new_uuid_v4());
         let id = random_hex_16();
-        while self.vm_object_urls.len() >= VM_OBJECT_URL_MAX {
-            if let Some(old_url) = self.vm_object_url_order.pop_front() {
-                if let Some(old_id) = self.vm_object_urls.remove(&old_url) {
-                    self.vm_object_url_ids.remove(&old_id);
-                }
-            } else {
-                break;
-            }
-        }
+        self.prune_vm_object_urls();
         self.vm_object_url_order.push_back(blob_url.clone());
         self.vm_object_urls.insert(blob_url.clone(), id.clone());
         self.vm_object_url_ids.insert(
@@ -780,9 +896,9 @@ impl PluginStorageState {
     }
 
     pub fn revoke_vm_object_url(&mut self, blob_url: &str) {
-        if let Some(id) = self.vm_object_urls.remove(blob_url) {
-            self.vm_object_url_ids.remove(&id);
-            self.vm_object_url_order.retain(|u| u != blob_url);
+        if self.vm_object_urls.contains_key(blob_url) {
+            self.vm_object_url_revoked
+                .insert(blob_url.to_string(), now_ms());
         }
     }
 
@@ -798,7 +914,7 @@ impl PluginStorageState {
             })
             .collect();
         for url in urls_to_remove {
-            self.revoke_vm_object_url(&url);
+            self.purge_vm_object_url(&url);
         }
         let dl_to_remove: Vec<String> = self
             .vm_downloads
@@ -928,11 +1044,31 @@ impl PluginStorageState {
                     out = out.replace(blob_url, &format!("/api/plugins/vm-blob/{id}"));
                 }
             }
+            if out.contains("blob:risustand:") || out.contains("blob:nodedata:") {
+                out = replace_unresolved_vm_blob_tokens(&out);
+            }
         }
         if out.contains(VM_MOCK_ORIGIN) {
             out = out.replace(&format!("{VM_MOCK_ORIGIN}/"), "/");
         }
         out
+    }
+
+    pub fn externalize_vm_value(&self, val: &Value) -> Value {
+        match val {
+            Value::String(s) => Value::String(self.externalize_vm_text(s)),
+            Value::Array(arr) => {
+                Value::Array(arr.iter().map(|v| self.externalize_vm_value(v)).collect())
+            }
+            Value::Object(map) => {
+                let mut out = Map::with_capacity(map.len());
+                for (k, v) in map {
+                    out.insert(k.clone(), self.externalize_vm_value(v));
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
     }
 
     pub fn externalize_vm_text_map(&self, obj: &Value) -> Value {

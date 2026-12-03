@@ -117,18 +117,26 @@ pub fn extract_request_token(x_token: Option<&str>, authorization: Option<&str>)
     String::new()
 }
 
-pub fn extract_cookie_value(cookie_header: Option<&str>, name: &str) -> String {
+pub fn extract_cookie_values(cookie_header: Option<&str>, name: &str) -> Vec<String> {
     let Some(raw) = cookie_header else {
-        return String::new();
+        return Vec::new();
     };
+    let mut values = Vec::new();
     for part in raw.split(';') {
         if let Some((k, v)) = part.split_once('=') {
             if k.trim() == name {
-                return v.trim().to_string();
+                values.push(v.trim().to_string());
             }
         }
     }
-    String::new()
+    values
+}
+
+pub fn extract_cookie_value(cookie_header: Option<&str>, name: &str) -> String {
+    extract_cookie_values(cookie_header, name)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -262,5 +270,16 @@ mod tests {
         assert!(limiter.record_failure_at("10.0.0.2", t0));
         assert!(limiter.is_blocked_at("10.0.0.2", t0));
         assert!(!limiter.is_blocked_at("10.0.0.2", t0 + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn extract_cookie_values_returns_all_duplicates() {
+        let header = Some("rs_asset_sid=old; other=1; rs_asset_sid=new");
+        assert_eq!(
+            extract_cookie_values(header, "rs_asset_sid"),
+            vec!["old".to_string(), "new".to_string()]
+        );
+        assert_eq!(extract_cookie_value(header, "rs_asset_sid"), "old");
+        assert!(extract_cookie_values(None, "rs_asset_sid").is_empty());
     }
 }

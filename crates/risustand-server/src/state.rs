@@ -284,9 +284,15 @@ impl RpcBroker {
             rx
         };
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-            Ok(Ok(calls)) => calls,
-            _ => Vec::new(),
+        let mut rx = rx;
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut rx).await {
+            Ok(calls) => calls.unwrap_or_default(),
+            Err(_) => {
+                // Calls handed over in the instant the wait ran out must still reach the PC, or
+                // they would sit unanswered until their own timeout.
+                rx.close();
+                rx.try_recv().unwrap_or_default()
+            }
         }
     }
 
@@ -1082,6 +1088,17 @@ impl GenerationTracker for ActivityGenerationTracker {
     }
 }
 
+/// Coalesces chat display rebuilds (see `module_routes::schedule_surface_refresh`).
+#[derive(Default)]
+pub struct SurfaceRefreshState {
+    /// A rebuild is already waiting to start and will cover changes made until then.
+    pub pending: std::sync::atomic::AtomicBool,
+    /// Something outside the rebuild changed the snapshot, so clients must be told regardless.
+    pub force_bump: std::sync::atomic::AtomicBool,
+    /// Held while a rebuild runs, so an older result never overwrites a newer one.
+    pub running: tokio::sync::Mutex<()>,
+}
+
 pub struct AppState {
     pub root_dir: PathBuf,
     pub thumbs_dir: PathBuf,
@@ -1097,6 +1114,7 @@ pub struct AppState {
     pub rpc: Arc<RpcBroker>,
     pub assets: RwLock<AssetManager>,
     pub snapshot_notify: Notify,
+    pub surface_refresh: SurfaceRefreshState,
     pub direct_run_done: Notify,
     pub direct_run: RwLock<Option<DirectRunHandle>>,
     pub presets: RwLock<PresetStore>,
@@ -1171,6 +1189,7 @@ impl AppState {
                 rpc: Arc::new(RpcBroker::new()),
                 assets: RwLock::new(AssetManager::default()),
                 snapshot_notify: Notify::new(),
+                surface_refresh: SurfaceRefreshState::default(),
                 direct_run_done: Notify::new(),
                 direct_run: RwLock::new(None),
                 presets: RwLock::new(preset_store),

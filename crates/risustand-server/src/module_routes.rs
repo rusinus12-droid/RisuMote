@@ -828,19 +828,54 @@ pub async fn rebuild_displayed_snapshot(state: &Arc<AppState>, expected_seq: u64
 }
 
 pub async fn refresh_display_snapshot(state: &Arc<AppState>) {
-    let seq = {
+    let _running = state.surface_refresh.running.lock().await;
+    rebuild_and_bump(state, true).await;
+}
+
+async fn rebuild_and_bump(state: &Arc<AppState>, always_bump: bool) {
+    let (seq, before) = {
         let rt = state.runtime.read().await;
         if rt.base_snapshot.is_none() {
             return;
         }
-        rt.base_snapshot_seq
+        let before = (!always_bump).then(|| rt.snapshot.clone());
+        (rt.base_snapshot_seq, before)
     };
     let _ = rebuild_displayed_snapshot(state, seq).await;
     {
         let mut rt = state.runtime.write().await;
+        if before.is_some_and(|b| b == rt.snapshot) {
+            return;
+        }
         rt.snapshot_version += 1;
     }
     state.snapshot_notify.notify_waiters();
+}
+
+/// Rebuilds the displayed chat soon, because plugins changed something it is built from.
+///
+/// Plugins report every DOM or database change separately, and rebuilding syncs the chat back
+/// into every plugin VM, which usually makes surface plugins touch their DOM again. So requests
+/// are merged over `delay_ms` and run one at a time; a rebuild that changed nothing is not
+/// announced to clients (each announcement makes them re-render the whole chat).
+pub fn schedule_surface_refresh(state: &Arc<AppState>, delay_ms: u64, db_changed: bool) {
+    use std::sync::atomic::Ordering;
+    let sched = &state.surface_refresh;
+    if db_changed {
+        sched.force_bump.store(true, Ordering::SeqCst);
+    }
+    if sched.pending.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let st = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        let sched = &st.surface_refresh;
+        let _running = sched.running.lock().await;
+        sched.pending.store(false, Ordering::SeqCst);
+        let force = sched.force_bump.swap(false, Ordering::SeqCst);
+        rebuild_and_bump(&st, force).await;
+    });
 }
 
 fn parse_optional_isize(v: Option<&Value>) -> Option<isize> {

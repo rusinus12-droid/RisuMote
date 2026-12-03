@@ -184,12 +184,26 @@ async fn poll_state_delta_lore_strip_assets_and_commands() {
         .await
         .unwrap();
     assert_eq!(st_resp.status(), 200);
-    let set_cookie = st_resp
+    let set_cookies: Vec<String> = st_resp
         .headers()
-        .get("set-cookie")
-        .and_then(|v| v.to_str().ok())
-        .unwrap()
-        .to_string();
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::to_string)
+        .collect();
+    assert!(
+        set_cookies
+            .iter()
+            .any(|c| c.contains("rs_asset_sid=") && c.contains("Path=/api;")),
+        "expected Path=/api rs_asset_sid Set-Cookie, got {set_cookies:?}"
+    );
+    assert!(
+        set_cookies.iter().any(|c| c.contains("rs_asset_sid=;")
+            && c.contains("Path=/api/asset")
+            && c.contains("Max-Age=0")),
+        "expected legacy Path=/api/asset expiration Set-Cookie, got {set_cookies:?}"
+    );
+    let set_cookie = set_cookies.first().cloned().unwrap();
     let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
 
     let st_json: Value = st_resp.json().await.unwrap();
@@ -205,13 +219,32 @@ async fn poll_state_delta_lore_strip_assets_and_commands() {
     // Fetch externalized asset using rs_asset_sid cookie
     let asset_resp = client
         .get(format!("{base}{asset_url}"))
-        .header("Cookie", cookie_pair)
+        .header("Cookie", &cookie_pair)
         .send()
         .await
         .unwrap();
     assert_eq!(asset_resp.status(), 200);
     assert_eq!(
         asset_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+
+    // Fetch externalized asset when a stale legacy cookie appears first in Cookie header
+    let asset_shadow_resp = client
+        .get(format!("{base}{asset_url}"))
+        .header(
+            "Cookie",
+            format!("rs_asset_sid=stale_old_token; {cookie_pair}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_shadow_resp.status(), 200);
+    assert_eq!(
+        asset_shadow_resp
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok()),

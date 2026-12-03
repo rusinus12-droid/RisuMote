@@ -1467,3 +1467,75 @@ async fn plugin_runvar_surface_styles_and_ooc_plugin_hooks() {
     h_srv.abort();
     h_mock.abort();
 }
+
+/// A surface plugin that keeps repainting a chat row to the same result (progress labels, status
+/// badges) must not make clients re-render the chat, and real changes must arrive merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn surface_mutations_are_coalesced_into_snapshot_bumps() {
+    let dir = temp_test_dir("rs_p6_surface");
+    let _cleanup = DirCleanup(dir.clone());
+    let token = "tok-p6-surface";
+    let (base, state, h_srv) = spawn_relay(&dir, token, RelayConfig::default()).await;
+    let cli = Client::new();
+    poll_pc(&cli, &base, token).await;
+
+    let script = r#"
+//@name repainter
+//@api 3.0
+(async () => {
+  const doc = await risuai.getRootDocument();
+  const obs = await risuai.createMutationObserver(() => {});
+  await obs.observe(doc.body, { childList: true, subtree: true });
+  let label = null;
+  let text = 'idle';
+  setInterval(async () => {
+    if (!label) {
+      const row = await doc.querySelector('.risu-chat');
+      if (!row) return;
+      label = await doc.createElement('div');
+      await label.setClassName('x-risu-am-illustration-footer');
+      await row.appendChild(label);
+    }
+    await label.setTextContent('busy');
+    await label.setTextContent(text);
+  }, 20);
+  risuai.addRisuScriptHandler('input', (t) => { text = t; return t; });
+})();
+"#;
+    let up: Value = cli
+        .post(format!("{base}/api/plugins/upload"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "filename": "repainter.js", "script": script, "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up["ok"], true);
+    poll_pc(&cli, &base, token).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    let before = state.runtime.read().await.snapshot_version;
+    tokio::time::sleep(Duration::from_millis(1200)).await; // ~60 repaints without a visible change
+    let after = state.runtime.read().await.snapshot_version;
+    assert!(
+        after - before <= 3,
+        "unchanged chat was announced {} times",
+        after - before
+    );
+
+    state.plugins.run_edit_input("finished-label").await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let rt = state.runtime.read().await;
+    assert!(rt.snapshot_version > after);
+    assert!(
+        rt.snapshot.to_string().contains("finished-label"),
+        "visible change did not reach the snapshot: {}",
+        rt.snapshot
+    );
+    drop(rt);
+
+    state.plugins.dispose().await;
+    h_srv.abort();
+}

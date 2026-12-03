@@ -1041,9 +1041,47 @@
     display:flex; align-items:center; justify-content:center; padding:12px;
   }
   .plg-gui-dialog {
-    width:min(1120px, 96vw); height:min(90dvh, 880px); background:var(--elev); color:var(--text);
+    position:relative;
+    width:min(1480px, 95vw); height:min(92dvh, 960px);
+    min-width:min(420px, 96vw); min-height:min(360px, 88dvh);
+    max-width:98vw; max-height:98dvh;
+    background:var(--elev); color:var(--text);
     border:1px solid var(--border); border-radius:18px; box-shadow:var(--shadow);
     display:flex; flex-direction:column; overflow:hidden;
+  }
+  .plg-gui-dialog.is-maximized {
+    width:98vw !important; height:97dvh !important; border-radius:10px;
+  }
+  .plg-gui-dialog.is-resizing #pluginGuiFrame,
+  .plg-gui-dialog.is-resizing #pluginGuiLiveFrame {
+    pointer-events:none;
+  }
+  .plg-gui-resize-e {
+    position:absolute; top:48px; right:0; width:8px; bottom:16px;
+    cursor:ew-resize; z-index:4; touch-action:none;
+  }
+  .plg-gui-resize-s {
+    position:absolute; left:16px; right:16px; bottom:0; height:8px;
+    cursor:ns-resize; z-index:4; touch-action:none;
+  }
+  .plg-gui-resize-se {
+    position:absolute; right:0; bottom:0; width:18px; height:18px;
+    cursor:nwse-resize; z-index:5; touch-action:none;
+    display:flex; align-items:flex-end; justify-content:flex-end; padding:4px;
+  }
+  .plg-gui-resize-se::after {
+    content:''; width:8px; height:8px;
+    border-right:2px solid var(--sub); border-bottom:2px solid var(--sub);
+    border-radius:0 0 2px 0; opacity:0.55; transition:opacity 0.15s;
+  }
+  .plg-gui-resize-e:hover, .plg-gui-resize-s:hover {
+    background:color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  .plg-gui-resize-se:hover::after { opacity:1; border-color:var(--accent); }
+  .plg-gui-dialog.is-maximized .plg-gui-resize-e,
+  .plg-gui-dialog.is-maximized .plg-gui-resize-s,
+  .plg-gui-dialog.is-maximized .plg-gui-resize-se {
+    display:none;
   }
   .plg-gui-head {
     display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;
@@ -1108,7 +1146,8 @@
   }
   @media (max-width: 640px) {
     #pluginGuiModal { padding:6px; }
-    .plg-gui-dialog { width:100%; height:94dvh; border-radius:14px; }
+    .plg-gui-dialog { width:100% !important; height:94dvh !important; border-radius:14px; }
+    .plg-gui-resize-e, .plg-gui-resize-s, .plg-gui-resize-se { display:none; }
   }
   /* Plugin container (RisuAI showContainer('fullscreen')) mirrored from the backend VM */
   #pluginContainerModal {
@@ -3049,6 +3088,9 @@
   let lastChatFloatingSig = '';
   let chatFloatingPrimeKey = '';
   let chatFloatingPriming = false;
+  let chatFloatingPrimeAttempts = 0;
+  let chatFloatingPrimeRetryAt = 0;
+  let chatFloatingPrimeTimer = null;
   // ===== RisuStand Floating Mini-Bar state (initialized before initial applyUiPrefs()) =====
   let rsMiniBarMinimized = localStorage.getItem('rs_minibar_min') !== '0';
   let rsMiniBarAutoTimer = null;
@@ -5039,7 +5081,7 @@
     const showLastAutoSynced = Boolean(lastAutoSynced && lastAutoSynced.at && (Date.now() - Number(lastAutoSynced.at)) < 3600000);
     const snap = (st && st.snapshot) || {};
     const curChaId = String((snap.charContext && snap.charContext.charId) || '');
-    const unpersistedSig = walFailedUnpersisted.map((u) => u.chaId + ':' + u.messageCount).join(',');
+    const unpersistedSig = walFailedUnpersisted.map((u) => u.chaId + ':' + (u.chatId || '') + ':' + u.messageCount).join(',');
     const sig = JSON.stringify([visibleRollbacks, unpersisted, arayaRec, showLastAutoSynced ? lastAutoSynced.at : 0, curChaId, unpersistedBannerSnoozeSig, snap.charIndex]);
     if (sig === lastChatPersistenceSig) return;
     lastChatPersistenceSig = sig;
@@ -5055,9 +5097,12 @@
       } else {
         const rows = [];
         for (const rb of visibleRollbacks) {
+          const bannerLabel = rb.missingChat
+            ? '<b>🚨 분기/채팅방 유실 감지:</b> ' + esc(rb.charName || '봇') + ' (' + esc(rb.chatName || '') + ') — PC 목록에 없음 / 백업 ' + rb.journalMsgCount + '개'
+            : '<b>🚨 채팅 롤백 감지:</b> ' + esc(rb.charName || '봇') + ' (' + esc(rb.chatName || '') + ') — PC ' + rb.pcMsgCount + '개 vs 백업 ' + rb.journalMsgCount + '개 (누락 ' + rb.missingMessages + '개)';
           rows.push(
             '<div class="rs-sync-banner-row">' +
-              '<div class="rs-sync-banner-msg"><b>🚨 채팅 롤백 감지:</b> ' + esc(rb.charName || '봇') + ' (' + esc(rb.chatName || '') + ') — PC ' + rb.pcMsgCount + '개 vs 백업 ' + rb.journalMsgCount + '개 (누락 ' + rb.missingMessages + '개)</div>' +
+              '<div class="rs-sync-banner-msg">' + bannerLabel + '</div>' +
               '<div class="rs-sync-banner-actions">' +
                 '<button type="button" class="btn sm" data-cp-restore="' + esc(rb.key) + '">백업 복구</button>' +
                 '<button type="button" class="pill" style="min-height:28px; padding:0 9px; font-size:11.5px;" data-cp-dismiss="' + esc(rb.key) + '">무시</button>' +
@@ -5109,9 +5154,15 @@
         );
       }
       for (const rb of visibleRollbacks) {
+        const itemTitle = rb.missingChat
+          ? '<b>🚨 분기/채팅방 유실: ' + esc(rb.charName || '봇') + '</b> · ' + esc(rb.chatName || '')
+          : '<b>🚨 롤백: ' + esc(rb.charName || '봇') + '</b> · ' + esc(rb.chatName || '');
+        const itemSub = rb.missingChat
+          ? 'PC 채팅 목록에 없음 / 백업 저널 ' + rb.journalMsgCount + '개 (복구 시 새 채팅방으로 재등록)'
+          : 'PC ' + rb.pcMsgCount + '개 / 백업 저널 ' + rb.journalMsgCount + '개 (누락 ' + rb.missingMessages + '개)';
         items.push(
           '<div class="rs-sync-item is-danger">' +
-            '<div style="min-width:0; flex:1 1 200px;"><b>🚨 롤백: ' + esc(rb.charName || '봇') + '</b> · ' + esc(rb.chatName || '') + '<br><span style="color:var(--sub); font-size:11.5px;">PC ' + rb.pcMsgCount + '개 / 백업 저널 ' + rb.journalMsgCount + '개 (누락 ' + rb.missingMessages + '개)</span></div>' +
+            '<div style="min-width:0; flex:1 1 200px;">' + itemTitle + '<br><span style="color:var(--sub); font-size:11.5px;">' + itemSub + '</span></div>' +
             '<div style="display:flex; gap:6px;">' +
               '<button type="button" class="btn sm" data-cp-restore="' + esc(rb.key) + '">🔄 백업 복구</button>' +
               '<button type="button" class="btn sec sm" data-cp-dismiss="' + esc(rb.key) + '">무시</button>' +
@@ -5150,29 +5201,41 @@
     }
   }
 
+  function mergeNextPluginFloatingUi(nextFloating) {
+    if (!nextFloating || typeof nextFloating !== 'object') {
+      return latestPluginFloatingUi;
+    }
+    const modalOpenNow = typeof isPluginFloatingModalOpen === 'function' && isPluginFloatingModalOpen();
+    const prevWidgets = (latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.rootWidgets))
+      ? latestPluginFloatingUi.rootWidgets
+      : [];
+    const nextWidgets = Array.isArray(nextFloating.rootWidgets) ? nextFloating.rootWidgets : [];
+    const nextBtns = Array.isArray(nextFloating.buttons) ? nextFloating.buttons : [];
+    const preservedIdleWidgets = (!nextWidgets.length && prevWidgets.length && nextBtns.length && (modalOpenNow || uiPref.floatingOnChat))
+      ? prevWidgets.filter((w) => w && w.fromIdleInclude)
+      : [];
+    if (preservedIdleWidgets.length) {
+      return {
+        ...nextFloating,
+        rootWidgets: preservedIdleWidgets,
+        rev: (latestPluginFloatingUi && latestPluginFloatingUi.rev) || nextFloating.rev,
+      };
+    }
+    return nextFloating;
+  }
+
   function applyState(st) {
     lastState = st;
     if (st.runtimeActivity) renderHdrActivity(st.runtimeActivity);
     if (st.pluginFloatingUi) {
-      const nextFloating = st.pluginFloatingUi;
       const modalOpenNow = typeof isPluginFloatingModalOpen === 'function' && isPluginFloatingModalOpen();
-      const prevWidgets = (latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.rootWidgets)) ? latestPluginFloatingUi.rootWidgets : [];
-      const nextWidgets = Array.isArray(nextFloating.rootWidgets) ? nextFloating.rootWidgets : [];
-      const nextBtns = Array.isArray(nextFloating.buttons) ? nextFloating.buttons : [];
-      const preservedIdleWidgets = (!nextWidgets.length && prevWidgets.length && nextBtns.length && (modalOpenNow || uiPref.floatingOnChat))
-        ? prevWidgets.filter((w) => w && w.fromIdleInclude)
-        : [];
-      if (preservedIdleWidgets.length) {
-        latestPluginFloatingUi = { ...nextFloating, rootWidgets: preservedIdleWidgets, rev: (latestPluginFloatingUi && latestPluginFloatingUi.rev) || nextFloating.rev };
-      } else {
-        latestPluginFloatingUi = nextFloating;
-      }
+      latestPluginFloatingUi = mergeNextPluginFloatingUi(st.pluginFloatingUi);
       if (typeof renderRsMiniBar === 'function') renderRsMiniBar(false);
       if (modalOpenNow) {
         renderPluginFloatingModal(false);
       }
       if (typeof renderChatFloatingControls === 'function') renderChatFloatingControls(false);
-      if (typeof syncPluginContainers === 'function') syncPluginContainers(nextFloating.containers);
+      if (typeof syncPluginContainers === 'function') syncPluginContainers(st.pluginFloatingUi.containers);
     }
     const snap = st.snapshot || {};
     if (pendingTargetSwitch) {
@@ -7250,8 +7313,9 @@
         }),
       });
       if (res && res.pluginFloatingUi) {
-        latestPluginFloatingUi = res.pluginFloatingUi;
+        latestPluginFloatingUi = mergeNextPluginFloatingUi(res.pluginFloatingUi);
         renderRsMiniBar(false);
+        renderChatFloatingControls(true);
       }
       processLiveGuiHostRequests(res && res.hostRequests);
       if (res && res.snapshot && lastState) {
@@ -12857,6 +12921,9 @@
     selectedRecallIdx: 0,
     selectedRecallId: 0,
     bannerDismissed: false,
+    lastOpenError: '',
+    liveView: { rev: '', stylesRev: '', snapSeq: 0 },
+    liveShown: false, // the plugin's container has been visible since this view was opened
   };
 
   function renderBackendPluginsList() {
@@ -13249,9 +13316,38 @@
     }
   }
 
+  // What a live GUI viewer currently has on screen. Sent with every poll and event so the server
+  // answers relative to it: a response that got lost, aborted or overtaken on the way is then
+  // repaired by the next one instead of leaving a stale screen behind.
+  function newLiveGuiView() {
+    return { rev: '', stylesRev: '', snapSeq: 0 };
+  }
+
+  // False for a response that is older than one already handled.
+  function takeLiveGuiResponse(view, res) {
+    const seq = Number(res && res.snapSeq) || 0;
+    if (seq && seq < view.snapSeq) return false;
+    if (seq) view.snapSeq = seq;
+    return true;
+  }
+
+  function noteLiveGuiRendered(view, res) {
+    const stylesMatch = !res.stylesUnchanged || res.stylesRev === view.stylesRev;
+    if (!res.stylesUnchanged) view.stylesRev = res.stylesRev || '';
+    view.rev = stylesMatch ? (res.rev || '') : '';
+  }
+
+  function liveGuiViewFor(pluginName) {
+    if (pluginContainerState.open && pluginContainerState.pluginName === pluginName) return pluginContainerState.view;
+    return pluginGuiState.liveView;
+  }
+
   function buildLiveGuiEventBody(pluginName, ld) {
+    const view = liveGuiViewFor(pluginName);
     return {
       pluginName,
+      rev: view.rev,
+      stylesRev: view.stylesRev,
       nodeId: ld.nodeId || 0,
       eventType: ld.eventType || 'click',
       value: ld.value,
@@ -13396,7 +13492,7 @@
       }
       const res = await api('/api/plugins/live-gui-files', {
         method: 'POST',
-        body: JSON.stringify({ pluginName, nodeId, files: payload }),
+        body: JSON.stringify({ pluginName, nodeId, files: payload, rev: liveGuiViewFor(pluginName).rev, stylesRev: liveGuiViewFor(pluginName).stylesRev }),
       });
       applyLiveGuiResponseFor(pluginName, res);
     } catch (e) {
@@ -13481,6 +13577,7 @@
     eventsInFlight: 0,
     lastSeenSeq: Object.create(null),
     seqInit: false,
+    view: newLiveGuiView(),
   };
   const pluginContainerViewerCache = new Map(); // 'plugin|theme' -> { srcdoc }
 
@@ -13502,6 +13599,7 @@
   function applyPluginContainerResponse(pluginName, res) {
     if (res && Array.isArray(res.hostRequests) && res.hostRequests.length) processLiveGuiHostRequests(res.hostRequests);
     if (!pluginContainerState.open || pluginContainerState.pluginName !== pluginName || !res) return;
+    if (!takeLiveGuiResponse(pluginContainerState.view, res)) return;
     if (res.closed) {
       // The plugin hid its own container (e.g. its close button called hideContainer()).
       closePluginContainerView();
@@ -13509,6 +13607,7 @@
     }
     if (res.unchanged) return;
     postToPluginContainerFrame(res, '');
+    noteLiveGuiRendered(pluginContainerState.view, res);
   }
 
   function stopPluginContainerPoll() {
@@ -13522,11 +13621,12 @@
       if (!pluginContainerState.open || pluginContainerState.pollBusy || pluginContainerState.eventsInFlight > 0) return;
       if (document.visibilityState === 'hidden') return;
       const pluginName = pluginContainerState.pluginName;
+      const view = pluginContainerState.view;
       pluginContainerState.pollBusy = true;
       try {
         const res = await api('/api/plugins/live-gui-poll', {
           method: 'POST',
-          body: JSON.stringify({ pluginName }),
+          body: JSON.stringify({ pluginName, rev: view.rev, stylesRev: view.stylesRev }),
         });
         if (pluginContainerState.eventsInFlight === 0) applyPluginContainerResponse(pluginName, res);
       } catch (_) {
@@ -13546,6 +13646,7 @@
     pluginContainerState.pluginName = pluginName;
     pluginContainerState.lastSeenSeq[pluginName] = Math.max(pluginContainerState.lastSeenSeq[pluginName] || 0, 0);
     if (!reuseFrame) {
+      pluginContainerState.view = newLiveGuiView();
       const plg = backendPluginsCache.find((p) => p && p.name === pluginName);
       const label = (plg && plg.displayName) || pluginName;
       modal.innerHTML =
@@ -13599,7 +13700,10 @@
         console.warn('[PluginContainer:' + pluginName + ']', openRes.diagnostics);
       }
       processLiveGuiHostRequests(openRes && openRes.hostRequests);
-      postToPluginContainerFrame(openRes, openRes && openRes.hasContent ? '' : '플러그인 화면을 준비하는 중입니다...');
+      if (openRes && takeLiveGuiResponse(pluginContainerState.view, openRes)) {
+        postToPluginContainerFrame(openRes, openRes.hasContent ? '' : '플러그인 화면을 준비하는 중입니다...');
+        noteLiveGuiRendered(pluginContainerState.view, openRes);
+      }
       startPluginContainerPoll();
     } catch (e) {
       toast('플러그인 화면 열기 실패: ' + (e && e.message ? e.message : '오류'));
@@ -13627,7 +13731,7 @@
       body: JSON.stringify({ pluginName }),
     }).then((res) => {
       if (res && res.pluginFloatingUi) {
-        latestPluginFloatingUi = res.pluginFloatingUi;
+        latestPluginFloatingUi = mergeNextPluginFloatingUi(res.pluginFloatingUi);
         if (typeof renderRsMiniBar === 'function') renderRsMiniBar(false);
         if (typeof renderChatFloatingControls === 'function') renderChatFloatingControls(true);
       }
@@ -13723,7 +13827,7 @@
         body: JSON.stringify({ pluginName: closingPlugin }),
       }).then((res) => {
         if (res && res.pluginFloatingUi) {
-          latestPluginFloatingUi = res.pluginFloatingUi;
+          latestPluginFloatingUi = mergeNextPluginFloatingUi(res.pluginFloatingUi);
           if (typeof renderRsMiniBar === 'function') renderRsMiniBar(false);
           if (typeof renderChatFloatingControls === 'function') renderChatFloatingControls(true);
         }
@@ -13742,10 +13846,12 @@
     pluginGuiState.viewMode = 'gui';
     pluginGuiState.liveOpened = false;
     pluginGuiState.liveViewerPlugin = '';
+    pluginGuiState.liveShown = false;
     pluginGuiState.recallData = null;
     pluginGuiState.selectedRecallIdx = 0;
     pluginGuiState.selectedRecallId = 0;
     pluginGuiState.bannerDismissed = false;
+    pluginGuiState.lastOpenError = '';
     liveGuiReadyResolver = null;
     const modal = document.getElementById('pluginGuiModal');
     if (modal) {
@@ -13793,20 +13899,45 @@
     barEl.style.display = 'flex';
   }
 
+  function extractLiveGuiErrorDiag(res) {
+    if (!res || typeof res !== 'object') return '';
+    if (res.error && String(res.error).trim()) return String(res.error).trim();
+    const diags = Array.isArray(res.diagnostics) ? res.diagnostics : [];
+    for (const d of diags) {
+      const s = String(d || '').trim();
+      if (s.startsWith('[error]')) return s;
+    }
+    return '';
+  }
+
   function applyPluginGuiLiveResponse(pluginName, res) {
     if (!res) return;
     if (Array.isArray(res.hostRequests) && res.hostRequests.length) processLiveGuiHostRequests(res.hostRequests);
-    if (res.unchanged && !res.closed) return;
+    if (res.hasContent) {
+      pluginGuiState.lastOpenError = '';
+    } else {
+      const errDiag = extractLiveGuiErrorDiag(res);
+      if (errDiag) pluginGuiState.lastOpenError = '라이브 GUI 오류: ' + errDiag;
+    }
     if (!pluginGuiState.open || pluginGuiState.pluginName !== pluginName || pluginGuiState.viewMode !== 'live') return;
+    if (!takeLiveGuiResponse(pluginGuiState.liveView, res)) return;
+    if (res.hiddenByPlugin === false) pluginGuiState.liveShown = true;
+    if (res.hiddenByPlugin && pluginGuiState.liveShown) {
+      // The plugin's own close button called hideContainer(): RisuAI's screen would be gone too.
+      closePluginGuiModal();
+      return;
+    }
+    if (res.unchanged) return;
     const liveFrame = document.getElementById('pluginGuiLiveFrame');
     if (!liveFrame || !liveFrame.contentWindow) return;
+    noteLiveGuiRendered(pluginGuiState.liveView, res);
     liveFrame.contentWindow.postMessage({
       __rsLiveGuiRender: 1,
       styles: res.styles || [],
       stylesUnchanged: Boolean(res.stylesUnchanged),
       html: res.html || '',
       rootAttrs: res.rootAttrs || null,
-      emptyMessage: res.closed ? '플러그인 GUI가 닫혔습니다.' : '',
+      emptyMessage: (res.closed && !res.html) ? (pluginGuiState.lastOpenError || '플러그인 GUI가 닫혔습니다.') : '',
     }, '*');
   }
 
@@ -13824,11 +13955,12 @@
       if (pluginGuiState.livePollBusy || pluginGuiState.liveEventsInFlight > 0) return;
       if (document.visibilityState === 'hidden') return;
       const pluginName = pluginGuiState.pluginName;
+      const view = pluginGuiState.liveView;
       pluginGuiState.livePollBusy = true;
       try {
         const res = await api('/api/plugins/live-gui-poll', {
           method: 'POST',
-          body: JSON.stringify({ pluginName }),
+          body: JSON.stringify({ pluginName, rev: view.rev, stylesRev: view.stylesRev }),
         });
         if (pluginGuiState.liveEventsInFlight === 0) applyPluginGuiLiveResponse(pluginName, res);
       } catch (_) {
@@ -13863,12 +13995,14 @@
             setTimeout(resolve, 1200);
           });
           liveFrame.srcdoc = viewerRes.srcdoc;
+          pluginGuiState.liveView = newLiveGuiView();
           pluginGuiState.liveViewerPlugin = pluginName;
           await readyProm;
           liveGuiReadyResolver = null;
         }
       }
       if (!pluginGuiState.open || pluginGuiState.pluginName !== pluginName) return;
+      pluginGuiState.lastOpenError = '';
       const openRes = await api('/api/plugins/live-gui-open', {
         method: 'POST',
         body: JSON.stringify({ pluginName, entryId: entryId || '' }),
@@ -13882,20 +14016,29 @@
       }
       renderPluginGuiEntriesBar();
       if (openRes && Array.isArray(openRes.diagnostics) && openRes.diagnostics.length) {
-        console.warn('[LiveGUI:' + pluginName + ']', openRes.diagnostics);
+        console.warn('[LiveGUI:' + pluginName + ']', openRes.diagnostics.join('\n'), openRes.diagnostics);
+      }
+      const openErr = !(openRes && openRes.html) ? extractLiveGuiErrorDiag(openRes) : '';
+      if (openErr) {
+        pluginGuiState.lastOpenError = '라이브 GUI 오류: ' + openErr;
       }
       processLiveGuiHostRequests(openRes && openRes.hostRequests);
+      pluginGuiState.liveShown = Boolean(openRes && openRes.hiddenByPlugin === false);
       startPluginGuiLivePoll();
-      if (liveFrame.contentWindow) {
+      if (liveFrame.contentWindow && openRes && takeLiveGuiResponse(pluginGuiState.liveView, openRes)) {
+        noteLiveGuiRendered(pluginGuiState.liveView, openRes);
+        const defaultEmptyMsg = (openRes && openRes.closed)
+          ? '이 메뉴에서는 백엔드 VM DOM 화면이 열리지 않았습니다. (상단 버튼으로 다른 메뉴를 선택하거나 브라우저 GUI로 전환해 주세요)'
+          : '백엔드 VM 라이브 GUI를 불러오는 중...';
         liveFrame.contentWindow.postMessage({
           __rsLiveGuiRender: 1,
           styles: (openRes && openRes.styles) || [],
           stylesUnchanged: false,
           html: (openRes && openRes.html) || '',
           rootAttrs: (openRes && openRes.rootAttrs) || null,
-          emptyMessage: (openRes && openRes.error)
-            ? ('라이브 GUI 오류: ' + openRes.error)
-            : '이 메뉴에서는 백엔드 VM DOM 화면이 열리지 않았습니다. (상단 버튼으로 다른 메뉴를 선택하거나 브라우저 GUI로 전환해 주세요)',
+          emptyMessage: openErr
+            ? ('라이브 GUI 오류: ' + openErr)
+            : defaultEmptyMsg,
         }, '*');
       }
       return true;
@@ -13947,6 +14090,128 @@
     }
   }
 
+  const PLG_GUI_SIZE_STORAGE_KEY = 'rs_plg_gui_size_v1';
+
+  function loadPluginGuiSizePref() {
+    try {
+      const raw = localStorage.getItem(PLG_GUI_SIZE_STORAGE_KEY);
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (p && typeof p === 'object') {
+          return {
+            width: Number(p.width) || 0,
+            height: Number(p.height) || 0,
+            maximized: Boolean(p.maximized),
+          };
+        }
+      }
+    } catch (_) {}
+    return { width: 0, height: 0, maximized: false };
+  }
+
+  function savePluginGuiSizePref(pref) {
+    try {
+      localStorage.setItem(PLG_GUI_SIZE_STORAGE_KEY, JSON.stringify({
+        width: Number(pref && pref.width) || 0,
+        height: Number(pref && pref.height) || 0,
+        maximized: Boolean(pref && pref.maximized),
+      }));
+    } catch (_) {}
+  }
+
+  function applyPluginGuiDialogSize(dialogEl) {
+    if (!dialogEl) return;
+    const pref = loadPluginGuiSizePref();
+    dialogEl.classList.toggle('is-maximized', Boolean(pref.maximized));
+    const maxBtn = document.getElementById('pluginGuiMaximizeBtn');
+    if (maxBtn) {
+      maxBtn.textContent = pref.maximized ? '⤡ 복원' : '⤢ 최대화';
+      maxBtn.title = pref.maximized ? '원래 창 크기로 복원' : '창 최대화';
+    }
+    if (pref.maximized) {
+      dialogEl.style.width = '';
+      dialogEl.style.height = '';
+      return;
+    }
+    if (pref.width > 0) {
+      const minW = Math.min(420, Math.round(window.innerWidth * 0.96));
+      const maxW = Math.round(window.innerWidth * 0.98);
+      dialogEl.style.width = Math.max(minW, Math.min(maxW, Math.round(pref.width))) + 'px';
+    } else {
+      dialogEl.style.width = '';
+    }
+    if (pref.height > 0) {
+      const minH = Math.min(360, Math.round(window.innerHeight * 0.88));
+      const maxH = Math.round(window.innerHeight * 0.98);
+      dialogEl.style.height = Math.max(minH, Math.min(maxH, Math.round(pref.height))) + 'px';
+    } else {
+      dialogEl.style.height = '';
+    }
+  }
+
+  function wirePluginGuiResize(dialogEl) {
+    if (!dialogEl) return;
+    const handles = dialogEl.querySelectorAll('[data-plg-gui-resize]');
+    for (const handle of handles) {
+      const dir = handle.getAttribute('data-plg-gui-resize') || '';
+      if (!dir) continue;
+      handle.addEventListener('pointerdown', (ev) => {
+        if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+        if (dialogEl.classList.contains('is-maximized')) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const rect = dialogEl.getBoundingClientRect();
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const startW = rect.width;
+        const startH = rect.height;
+        const resizeW = dir === 'e' || dir === 'se';
+        const resizeH = dir === 's' || dir === 'se';
+        dialogEl.classList.add('is-resizing');
+        try { handle.setPointerCapture(ev.pointerId); } catch (_) {}
+
+        const onMove = (mv) => {
+          const minW = Math.min(420, Math.round(window.innerWidth * 0.96));
+          const maxW = Math.round(window.innerWidth * 0.98);
+          const minH = Math.min(360, Math.round(window.innerHeight * 0.88));
+          const maxH = Math.round(window.innerHeight * 0.98);
+          if (resizeW) {
+            const nextW = Math.max(minW, Math.min(maxW, Math.round(startW + (mv.clientX - startX) * 2)));
+            dialogEl.style.width = nextW + 'px';
+          }
+          if (resizeH) {
+            const nextH = Math.max(minH, Math.min(maxH, Math.round(startH + (mv.clientY - startY) * 2)));
+            dialogEl.style.height = nextH + 'px';
+          }
+        };
+        const onEnd = () => {
+          dialogEl.classList.remove('is-resizing');
+          handle.removeEventListener('pointermove', onMove);
+          handle.removeEventListener('pointerup', onEnd);
+          handle.removeEventListener('pointercancel', onEnd);
+          const finalRect = dialogEl.getBoundingClientRect();
+          const curPref = loadPluginGuiSizePref();
+          savePluginGuiSizePref({
+            width: resizeW ? Math.round(finalRect.width) : curPref.width,
+            height: resizeH ? Math.round(finalRect.height) : curPref.height,
+            maximized: false,
+          });
+        };
+        handle.addEventListener('pointermove', onMove);
+        handle.addEventListener('pointerup', onEnd);
+        handle.addEventListener('pointercancel', onEnd);
+      });
+      if (dir === 'se') {
+        handle.addEventListener('dblclick', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          savePluginGuiSizePref({ width: 0, height: 0, maximized: false });
+          applyPluginGuiDialogSize(dialogEl);
+        });
+      }
+    }
+  }
+
   // Opens a plugin's GUI. By default this is the live GUI: the screen of the plugin copy that
   // actually runs in the backend VM (real-time results, one source of truth for its data).
   // opts.view === 'gui' opens the browser GUI (a separate copy booted in this page) instead.
@@ -13972,6 +14237,7 @@
     pluginGuiState.selectedRecallIdx = 0;
     pluginGuiState.selectedRecallId = 0;
     pluginGuiState.bannerDismissed = false;
+    pluginGuiState.lastOpenError = '';
     pluginGuiState.lastNotifyKey = String((lastState && lastState.snapshotVersion) || 0) + ':' + ((lastState && (lastState.generating || lastState.directGenerating)) ? '1' : '0');
 
     modal.innerHTML =
@@ -13982,6 +14248,7 @@
             '<button type="button" class="pill" id="pluginGuiLiveToggleBtn" data-plg-gui-live-toggle="1">⚡ 라이브 GUI</button>' +
             '<button type="button" class="pill" id="pluginGuiRecallToggleBtn" data-plg-gui-recall-toggle="1">🧠 백엔드 회상 기록</button>' +
             '<button type="button" class="pill" data-plg-gui-reload="1">↻ 새로고침</button>' +
+            '<button type="button" class="pill" id="pluginGuiMaximizeBtn" data-plg-gui-maximize="1" title="창 최대화/원래 크기">⤢ 최대화</button>' +
             '<button type="button" class="pill" data-plg-gui-close="1">✕ 닫기</button>' +
           '</div>' +
         '</div>' +
@@ -13990,8 +14257,14 @@
         '<iframe id="pluginGuiFrame" sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"></iframe>' +
         '<iframe id="pluginGuiLiveFrame" sandbox="allow-scripts allow-forms allow-modals allow-popups" style="display:none;"></iframe>' +
         '<div id="pluginGuiRecallPane" class="plg-gui-recall-pane" style="display:none;"></div>' +
+        '<div class="plg-gui-resize-e" data-plg-gui-resize="e" title="가로 크기 조절"></div>' +
+        '<div class="plg-gui-resize-s" data-plg-gui-resize="s" title="세로 크기 조절"></div>' +
+        '<div class="plg-gui-resize-se" data-plg-gui-resize="se" title="드래그: 크기 조절 · 더블클릭: 기본 크기"></div>' +
       '</div>';
     modal.style.display = 'flex';
+    const dialogEl = modal.querySelector('.plg-gui-dialog');
+    applyPluginGuiDialogSize(dialogEl);
+    wirePluginGuiResize(dialogEl);
 
     renderPluginGuiEntriesBar();
     void loadPluginGuiRecall(pluginName);
@@ -14036,7 +14309,7 @@
               body: JSON.stringify(buildLiveGuiEventBody(targetPlugin, ld)),
             });
             if (res && Array.isArray(res.diagnostics) && res.diagnostics.length) {
-              console.warn('[LiveGUI:' + targetPlugin + ']', res.diagnostics);
+              console.warn('[LiveGUI:' + targetPlugin + ']', res.diagnostics.join('\n'), res.diagnostics);
             }
             if (document.getElementById('pluginGuiLiveFrame') === liveFrame) {
               applyPluginGuiLiveResponse(targetPlugin, res);
@@ -14139,6 +14412,13 @@
     pluginGuiModalEl.addEventListener('click', (e) => {
       if (e.target === pluginGuiModalEl || e.target.closest('[data-plg-gui-close]')) {
         closePluginGuiModal();
+        return;
+      }
+      if (e.target.closest('[data-plg-gui-maximize]')) {
+        const pref = loadPluginGuiSizePref();
+        pref.maximized = !pref.maximized;
+        savePluginGuiSizePref(pref);
+        applyPluginGuiDialogSize(pluginGuiModalEl.querySelector('.plg-gui-dialog'));
         return;
       }
       if (e.target.closest('[data-plg-gui-reload]')) {
@@ -14651,15 +14931,55 @@
   }
 
   function primeChatFloatingWidgetsIfNeeded() {
+    const widgets = (latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.rootWidgets)) ? latestPluginFloatingUi.rootWidgets : [];
+    if (widgets.length > 0) {
+      chatFloatingPrimeAttempts = 0;
+      chatFloatingPrimeRetryAt = 0;
+      chatFloatingPrimeKey = '';
+      if (chatFloatingPrimeTimer) {
+        clearTimeout(chatFloatingPrimeTimer);
+        chatFloatingPrimeTimer = null;
+      }
+      return;
+    }
     const snap = (lastState && lastState.snapshot) || {};
     if (!uiPref.floatingOnChat || currentTab !== 'chat' || typeof snap.charIndex !== 'number' || snap.charIndex < 0) return;
-    const widgets = (latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.rootWidgets)) ? latestPluginFloatingUi.rootWidgets : [];
     const btns = (latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.buttons)) ? latestPluginFloatingUi.buttons : [];
-    if (widgets.length > 0 || !btns.length || chatFloatingPriming) return;
+    if (!btns.length || chatFloatingPriming) return;
     const key = snap.charIndex + ':' + snap.chatIndex + ':' + btns.length;
-    if (chatFloatingPrimeKey === key) return;
-    chatFloatingPrimeKey = key;
+    if (chatFloatingPrimeKey !== key) {
+      chatFloatingPrimeKey = key;
+      chatFloatingPrimeAttempts = 0;
+      chatFloatingPrimeRetryAt = 0;
+      if (chatFloatingPrimeTimer) {
+        clearTimeout(chatFloatingPrimeTimer);
+        chatFloatingPrimeTimer = null;
+      }
+    }
+    if (chatFloatingPrimeAttempts >= 4) return;
+    const now = Date.now();
+    if (now < chatFloatingPrimeRetryAt) {
+      if (!chatFloatingPrimeTimer) {
+        chatFloatingPrimeTimer = setTimeout(() => {
+          chatFloatingPrimeTimer = null;
+          renderChatFloatingControls(false);
+        }, Math.max(100, chatFloatingPrimeRetryAt - now));
+      }
+      return;
+    }
+    chatFloatingPrimeAttempts += 1;
     chatFloatingPriming = true;
+    const scheduleRetry = () => {
+      if (chatFloatingPrimeAttempts >= 4) return;
+      const delays = [1500, 3000, 6000, 6000];
+      const delay = delays[Math.min(chatFloatingPrimeAttempts - 1, delays.length - 1)];
+      chatFloatingPrimeRetryAt = Date.now() + delay;
+      if (chatFloatingPrimeTimer) clearTimeout(chatFloatingPrimeTimer);
+      chatFloatingPrimeTimer = setTimeout(() => {
+        chatFloatingPrimeTimer = null;
+        renderChatFloatingControls(false);
+      }, delay);
+    };
     void api('/api/plugins/floating-open', {
       method: 'POST',
       body: JSON.stringify({
@@ -14668,12 +14988,23 @@
         autoExpand: false,
       }),
     }).then((res) => {
+      const gotWidgets = res && res.pluginFloatingUi && Array.isArray(res.pluginFloatingUi.rootWidgets)
+        ? res.pluginFloatingUi.rootWidgets.length
+        : 0;
       if (res && res.pluginFloatingUi) {
-        latestPluginFloatingUi = res.pluginFloatingUi;
+        latestPluginFloatingUi = mergeNextPluginFloatingUi(res.pluginFloatingUi);
         renderRsMiniBar(false);
         renderChatFloatingControls(true);
       }
-    }).catch(() => {}).finally(() => {
+      if (gotWidgets > 0) {
+        chatFloatingPrimeAttempts = 0;
+        chatFloatingPrimeRetryAt = 0;
+      } else {
+        scheduleRetry();
+      }
+    }).catch(() => {
+      scheduleRetry();
+    }).finally(() => {
       chatFloatingPriming = false;
     });
   }
@@ -14868,7 +15199,7 @@
         }),
       });
       if (res && res.pluginFloatingUi) {
-        latestPluginFloatingUi = res.pluginFloatingUi;
+        latestPluginFloatingUi = mergeNextPluginFloatingUi(res.pluginFloatingUi);
         renderRsMiniBar(false);
         renderChatFloatingControls(true);
       }
@@ -14958,7 +15289,7 @@
         }),
       });
       if (res && res.pluginFloatingUi) {
-        latestPluginFloatingUi = res.pluginFloatingUi;
+        latestPluginFloatingUi = mergeNextPluginFloatingUi(res.pluginFloatingUi);
         renderChatFloatingControls(true);
       }
       if (!res || !res.matchedLive) d.widget.style.translate = '';
@@ -15040,7 +15371,7 @@
       body: JSON.stringify(payload),
     });
     if (res && res.pluginFloatingUi) {
-      latestPluginFloatingUi = res.pluginFloatingUi;
+      latestPluginFloatingUi = mergeNextPluginFloatingUi(res.pluginFloatingUi);
       renderRsMiniBar(false);
       renderChatFloatingControls(true);
     }

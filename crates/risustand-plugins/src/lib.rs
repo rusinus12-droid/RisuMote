@@ -15,9 +15,9 @@ pub use header::{
     resolve_last_user_preview, URL_BLACKLIST,
 };
 pub use types::{
-    BoxFuture, LiveGuiEventOptions, LiveGuiFileInput, PluginAdapterOptions, PluginArgDef,
-    PluginHeader, PluginHooksSummary, PluginHost, PluginListItem, PluginTurnContext, PluginUiItem,
-    RootWidgetClickOptions, RootWidgetDragOptions, SurfaceActionOptions, VmBlobEntry,
+    BoxFuture, LiveGuiClientView, LiveGuiEventOptions, LiveGuiFileInput, PluginAdapterOptions,
+    PluginArgDef, PluginHeader, PluginHooksSummary, PluginHost, PluginListItem, PluginTurnContext,
+    PluginUiItem, RootWidgetClickOptions, RootWidgetDragOptions, SurfaceActionOptions, VmBlobEntry,
     VmDownloadEntry,
 };
 
@@ -30,6 +30,7 @@ mod tests {
 
     struct MockHost {
         rpc_connected: Mutex<bool>,
+        rpc_delay_ms: Mutex<u64>,
         rpc_store: Mutex<HashMap<String, Value>>,
         rpc_log: Mutex<Vec<(String, Vec<Value>)>>,
         cfg_map: Mutex<Map<String, Value>>,
@@ -40,6 +41,7 @@ mod tests {
         fn new(rpc_connected: bool) -> Arc<Self> {
             Arc::new(Self {
                 rpc_connected: Mutex::new(rpc_connected),
+                rpc_delay_ms: Mutex::new(0),
                 rpc_store: Mutex::new(HashMap::new()),
                 rpc_log: Mutex::new(Vec::new()),
                 cfg_map: Mutex::new(Map::new()),
@@ -145,12 +147,25 @@ mod tests {
                             .retain(|k, _| !k.starts_with(&prefix));
                         Ok(Value::Bool(true))
                     }
+                    "getDatabase" => {
+                        let store = self.rpc_store.lock().unwrap();
+                        Ok(store
+                            .get("db:getDatabase")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "characters": [] })))
+                    }
                     _ => Ok(Value::Null),
                 }
             } else {
                 Ok(Value::Null)
             };
-            Box::pin(async move { out })
+            let delay = *self.rpc_delay_ms.lock().unwrap();
+            Box::pin(async move {
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                out
+            })
         }
 
         fn get_backend_plugins_config(&self) -> BoxFuture<'_, Map<String, Value>> {
@@ -564,12 +579,15 @@ console.log('hi');
         let nid: u64 = html[nid_pos..nid_end].parse().unwrap();
 
         let ev_res = adapter
-            .dispatch_live_backend_gui_event(LiveGuiEventOptions {
-                plugin_name: "live-ui-test".into(),
-                node_id: nid,
-                event_type: "click".into(),
-                ..Default::default()
-            })
+            .dispatch_live_backend_gui_event(
+                LiveGuiEventOptions {
+                    plugin_name: "live-ui-test".into(),
+                    node_id: nid,
+                    event_type: "click".into(),
+                    ..Default::default()
+                },
+                &LiveGuiClientView::default(),
+            )
             .await
             .unwrap();
         assert!(ev_res["matched"].as_bool().unwrap());
@@ -841,5 +859,869 @@ console.log('hi');
 
         adapter.dispose().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quickjs_error_formatting_v8_shims_intl_prototypes_and_live_gui_diagnostics() {
+        let host = MockHost::new(false);
+        let adapter = PluginAdapter::new(
+            host,
+            PluginAdapterOptions {
+                persist_disabled: true,
+                ..Default::default()
+            },
+        );
+
+        let script = r#"
+//@name parity-shims-test
+//@api 3.0
+//@version 1.0.0
+(() => {
+  risuai.registerButton({ id: 'open-diag', name: 'Open Diag' }, async () => {
+    function innerFail() {
+      throw new TypeError('boom');
+    }
+    try {
+      innerFail();
+    } catch (e) {
+      console.error(e);
+    }
+  });
+
+  risuai.addRisuScriptHandler('input', async () => {
+    console.groupCollapsed('grp');
+    console.assert(true, 'ok');
+    console.groupEnd();
+
+    function CustomErr(msg) {
+      this.name = 'CustomErr';
+      this.message = msg;
+      Error.captureStackTrace(this, CustomErr);
+    }
+    const ce = new CustomErr('traced');
+    const hasCaptureStack = typeof ce.stack === 'string' && ce.stack.length > 0;
+
+    const m = performance.mark('render-start', { detail: { step: 1 } });
+    const markOk = m.name === 'render-start' && performance.getEntriesByName('render-start', 'mark').length === 1;
+    performance.clearMarks('render-start');
+
+    const u = new URL('https://example.com:3000/old?a=1#h');
+    u.pathname = '/v2';
+    u.hash = '#top';
+    u.port = '8080';
+    const mutatedHref = u.href;
+
+    const f32 = new Float32Array([1.5, 2.5]);
+    const clonedF32 = structuredClone(f32);
+    const bObj = new Blob(['xy'], { type: 'text/plain' });
+    const clonedBlob = structuredClone(bObj);
+    const fObj = new File(['abc'], 'note.txt', { type: 'text/plain', lastModified: 42 });
+    const clonedFile = structuredClone(fObj);
+    const errObj = new TypeError('cloned-type');
+    const clonedErr = structuredClone(errObj);
+
+    const mm = matchMedia('(prefers-color-scheme: dark)');
+    let mmOk = mm.media === '(prefers-color-scheme: dark)' && typeof mm.addListener === 'function';
+    mm.addListener(() => {});
+    mm.removeListener(() => {});
+
+    const dtf = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', year: 'numeric' });
+    const dtfParts = Intl.DateTimeFormat.prototype.formatToParts.call(dtf, new Date('2026-01-01T00:00:00Z'));
+    const nf = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+    const nfOpts = Intl.NumberFormat.prototype.resolvedOptions.call(nf);
+
+    return JSON.stringify({
+      hasCaptureStack,
+      markOk,
+      mutatedHref,
+      isFloat32: clonedF32 instanceof Float32Array && clonedF32[1] === 2.5,
+      isBlob: clonedBlob instanceof Blob && !(clonedBlob instanceof File) && clonedBlob.size === 2,
+      isFile: clonedFile instanceof File && clonedFile.name === 'note.txt' && clonedFile.size === 3,
+      isError: clonedErr instanceof Error && clonedErr.name === 'TypeError' && clonedErr.message === 'cloned-type',
+      mmOk,
+      hasYearPart: Array.isArray(dtfParts) && dtfParts.some((p) => p.type === 'year' && p.value === '2026'),
+      nfCurrency: nfOpts.currency,
+    });
+  });
+})();
+"#;
+        adapter
+            .add_custom_plugin("parity.js", script, true)
+            .await
+            .expect("add plugin");
+
+        let out_str = adapter.run_edit_input("").await;
+        let out: Value = serde_json::from_str(&out_str).expect("expected parity JSON report");
+        assert_eq!(out["hasCaptureStack"], json!(true));
+        assert_eq!(out["markOk"], json!(true));
+        assert_eq!(
+            out["mutatedHref"],
+            json!("https://example.com:8080/v2?a=1#top")
+        );
+        assert_eq!(out["isFloat32"], json!(true));
+        assert_eq!(out["isBlob"], json!(true));
+        assert_eq!(out["isFile"], json!(true));
+        assert_eq!(out["isError"], json!(true));
+        assert_eq!(out["mmOk"], json!(true));
+        assert_eq!(out["hasYearPart"], json!(true));
+        assert_eq!(out["nfCurrency"], json!("USD"));
+
+        let gui = adapter
+            .open_live_backend_gui("parity-shims-test", "open-diag", false)
+            .await
+            .expect("open live gui");
+        let diags = gui["diagnostics"].as_array().expect("diagnostics array");
+        let joined = diags
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("TypeError: boom"),
+            "expected 'TypeError: boom' in diagnostics, got: {joined}"
+        );
+        assert!(
+            joined.contains("at "),
+            "expected stack frame 'at ' in diagnostics, got: {joined}"
+        );
+
+        adapter.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn live_gui_async_paint_lifecycle_and_floating_location_cache() {
+        let host = MockHost::new(false);
+        *host.snap.lock().unwrap() = None;
+        let adapter = PluginAdapter::new(
+            host,
+            PluginAdapterOptions {
+                persist_disabled: true,
+                ..Default::default()
+            },
+        );
+
+        let script = r#"
+//@name live-async-and-float
+//@api 3.0
+//@version 1.0.0
+(() => {
+  let activeBox = null;
+  risuai.registerButton({ id: 'open-loading', name: 'Open Loading' }, async () => {
+    await risuai.showContainer();
+  });
+  risuai.registerButton({ id: 'open-async', name: 'Open Async' }, async () => {
+    await risuai.showContainer();
+    setTimeout(() => {
+      const el = document.createElement('div');
+      el.id = 'async-panel';
+      el.innerHTML = '<button id="close-panel-btn">Close</button>';
+      el.querySelector('#close-panel-btn').addEventListener('click', () => {
+        if (activeBox) {
+          activeBox.remove();
+          activeBox = null;
+        }
+        void risuai.hideContainer();
+      });
+      activeBox = el;
+      document.body.appendChild(el);
+    }, 150);
+  });
+
+  (async () => {
+    const doc = await risuai.getRootDocument();
+    const host = await doc.createElement('div');
+    await host.setInnerHTML(
+      '<div data-am-count-region="1" x-am-count-visible="false"><button data-am-runtime-generation-count-action="toggle">0</button></div>'
+    );
+    await doc.body.appendChild(host);
+  })();
+
+  risuai.addRisuScriptHandler('input', async () => {
+    const ci = await risuai.getCurrentCharacterIndex();
+    const chi = await risuai.getCurrentChatIndex();
+    return `${ci}:${chi}`;
+  });
+})();
+"#;
+        adapter
+            .add_custom_plugin("live-async-float.js", script, true)
+            .await
+            .expect("add plugin");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // 1) prepare_floating_popup_widgets(..., auto_expand = false) should record active location
+        // and return idle floating widgets.
+        let prep = adapter.prepare_floating_popup_widgets(7, 3, false).await;
+        let rw = prep["rootWidgets"]
+            .as_array()
+            .expect("rootWidgets array in floating-open");
+        assert!(
+            rw.iter().any(|w| {
+                w["pluginName"] == "live-async-and-float" && w["fromIdleInclude"] == true
+            }),
+            "expected idle widget in floating-open, got: {prep}"
+        );
+        assert_eq!(adapter.run_edit_input("").await, "7:3");
+
+        // 2) Before first paint (live_open == true && had_content == false),
+        // poll_live_backend_gui must keep closed: false.
+        let loading_open = adapter
+            .open_live_backend_gui("live-async-and-float", "open-loading", false)
+            .await
+            .expect("open loading live gui");
+        assert_eq!(loading_open["ok"], json!(true));
+        assert_eq!(loading_open["hasContent"], json!(false));
+        assert_eq!(loading_open["closed"], json!(false));
+        let early_poll = adapter
+            .poll_live_backend_gui("live-async-and-float", &LiveGuiClientView::default())
+            .await;
+        assert_eq!(early_poll["hasContent"], json!(false));
+        assert_eq!(early_poll["closed"], json!(false));
+        let _ = adapter.close_live_backend_gui("live-async-and-float").await;
+
+        // 3) Async paint renders DOM -> hasContent: true, closed: false, then close -> closed: true
+        let open_res = adapter
+            .open_live_backend_gui("live-async-and-float", "open-async", false)
+            .await
+            .expect("open async live gui");
+        assert_eq!(open_res["ok"], json!(true));
+        assert_eq!(open_res["hasContent"], json!(true));
+        assert_eq!(open_res["closed"], json!(false));
+        assert!(
+            open_res["html"]
+                .as_str()
+                .unwrap_or("")
+                .contains("async-panel"),
+            "expected async-panel HTML on open, got: {open_res}"
+        );
+        let painted_poll = adapter
+            .poll_live_backend_gui("live-async-and-float", &LiveGuiClientView::default())
+            .await;
+        assert_eq!(painted_poll["hasContent"], json!(true));
+        assert_eq!(painted_poll["closed"], json!(false));
+
+        let close_res = adapter.close_live_backend_gui("live-async-and-float").await;
+        assert_eq!(close_res["ok"], json!(true));
+        let after_close_poll = adapter
+            .poll_live_backend_gui("live-async-and-float", &LiveGuiClientView::default())
+            .await;
+        assert_eq!(after_close_poll["closed"], json!(true));
+
+        adapter.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn large_get_database_payload_parses_in_vm() {
+        let host = MockHost::new(true);
+        let padding = "x".repeat(4096);
+        let chars: Vec<Value> = (0..350)
+            .map(|i| {
+                json!({
+                    "chaId": format!("char-{i}"),
+                    "name": format!("Character {i}"),
+                    "desc": padding,
+                })
+            })
+            .collect();
+        let db_val = json!({ "characters": chars });
+        let serialized_len = serde_json::to_string(&db_val).unwrap().len();
+        assert!(
+            serialized_len > 1_000_000,
+            "expected >1MB test DB payload, got {serialized_len}"
+        );
+        host.rpc_store
+            .lock()
+            .unwrap()
+            .insert("db:getDatabase".to_string(), db_val);
+
+        let adapter = PluginAdapter::new(
+            host,
+            PluginAdapterOptions {
+                persist_disabled: true,
+                ..Default::default()
+            },
+        );
+
+        let script = r#"
+//@name large-db-test
+//@api 3.0
+//@version 1.0.0
+(() => {
+  risuai.addRisuScriptHandler('input', async () => {
+    const db = await risuai.getDatabase(['characters']);
+    return JSON.stringify({
+      isArray: Boolean(db && Array.isArray(db.characters)),
+      count: db && Array.isArray(db.characters) ? db.characters.length : -1,
+      lastId: db && Array.isArray(db.characters) && db.characters.length ? db.characters[db.characters.length - 1].chaId : '',
+    });
+  });
+})();
+"#;
+        adapter
+            .add_custom_plugin("large-db.js", script, true)
+            .await
+            .expect("add plugin");
+
+        let out_str = adapter.run_edit_input("").await;
+        let out: Value = serde_json::from_str(&out_str).expect("expected large db JSON report");
+        assert_eq!(out["isArray"], json!(true));
+        assert_eq!(out["count"], json!(350));
+        assert_eq!(out["lastId"], json!("char-349"));
+
+        adapter.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn dom_treewalker_sheet_messagechannel_and_eval_snippet_diagnostics() {
+        let host = MockHost::new(false);
+        let adapter = PluginAdapter::new(
+            host,
+            PluginAdapterOptions {
+                persist_disabled: true,
+                ..Default::default()
+            },
+        );
+
+        let script = r#"
+//@name dom-shims-and-snippet-test
+//@api 3.0
+//@version 1.0.0
+(() => {
+  risuai.registerButton({ id: 'open-err', name: 'Open Err' }, async () => {
+    try {
+      const missingFnObj = {};
+      missingFnObj.definitelyNotAFunction();
+    } catch (e) {
+      console.error(e);
+    }
+  });
+
+  risuai.addRisuScriptHandler('input', async () => {
+    const wrap = document.createElement('div');
+    const a = document.createElement('span');
+    a.textContent = 'one';
+    const b = document.createElement('b');
+    b.textContent = 'two';
+    wrap.append(a, b);
+    document.body.appendChild(wrap);
+
+    const walker = document.createTreeWalker(wrap, NodeFilter.SHOW_ELEMENT);
+    const first = walker.nextNode();
+    const second = walker.nextNode();
+
+    const styleEl = document.createElement('style');
+    document.head.appendChild(styleEl);
+    styleEl.sheet.insertRule('.x { color: red; }', 0);
+
+    a.scrollBy(0, 10);
+    a.setPointerCapture(1);
+    const anim = a.animate([], { duration: 10 });
+    const cs = getComputedStyle(null);
+    const rect = new DOMRect(1, 2, 3, 4);
+    const fev = new FocusEvent('focus', { relatedTarget: b });
+    const idleFired = await new Promise((resolve) => {
+      requestIdleCallback(() => resolve(true));
+    });
+    const ch = new MessageChannel();
+    const msgBack = await new Promise((resolve) => {
+      ch.port2.onmessage = (ev) => resolve(ev.data);
+      ch.port1.postMessage('ping-mc');
+    });
+    const abSig = AbortSignal.timeout(50);
+
+    return JSON.stringify({
+      walkOk: first === a && second === b,
+      rootIsDoc: a.getRootNode() === document,
+      cmpPos: Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING),
+      protoContains: Node.prototype.contains.call(wrap, a),
+      sheetRule: styleEl.sheet.cssRules.length === 1,
+      csProp: cs.getPropertyValue('display') === '',
+      rectRight: rect.right === 4,
+      fevType: fev.type === 'focus',
+      animFinished: Boolean(anim && anim.finished),
+      idleFired,
+      msgBack,
+      abSigOk: abSig.aborted === false,
+    });
+  });
+})();
+"#;
+        adapter
+            .add_custom_plugin("dom-shims-and-snippet.js", script, true)
+            .await
+            .expect("add plugin");
+
+        let out_str = adapter.run_edit_input("").await;
+        let out: Value = serde_json::from_str(&out_str).expect("expected DOM shim JSON report");
+        assert_eq!(out["walkOk"], json!(true));
+        assert_eq!(out["rootIsDoc"], json!(true));
+        assert_eq!(out["cmpPos"], json!(true));
+        assert_eq!(out["protoContains"], json!(true));
+        assert_eq!(out["sheetRule"], json!(true));
+        assert_eq!(out["csProp"], json!(true));
+        assert_eq!(out["rectRight"], json!(true));
+        assert_eq!(out["fevType"], json!(true));
+        assert_eq!(out["animFinished"], json!(true));
+        assert_eq!(out["idleFired"], json!(true));
+        assert_eq!(out["msgBack"], json!("ping-mc"));
+        assert_eq!(out["abSigOk"], json!(true));
+
+        let gui = adapter
+            .open_live_backend_gui("dom-shims-and-snippet-test", "open-err", false)
+            .await
+            .expect("open live gui");
+        let diags = gui["diagnostics"].as_array().expect("diagnostics array");
+        let joined = diags
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("[src eval_script:"),
+            "expected eval_script snippet in diagnostics, got: {joined}"
+        );
+        assert!(
+            joined.contains("definitelyNotAFunction"),
+            "expected failing expression in snippet, got: {joined}"
+        );
+
+        adapter.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn vm_blob_revoked_grace_and_root_attrs_externalization() {
+        let host = MockHost::new(false);
+        let adapter = PluginAdapter::new(
+            host,
+            PluginAdapterOptions {
+                persist_disabled: true,
+                ..Default::default()
+            },
+        );
+
+        let script = r#"
+//@name blob-grace-test
+//@api 3.0
+//@version 1.0.0
+(() => {
+  risuai.registerButton({ id: 'open-blob', name: 'Open Blob' }, async () => {
+    await risuai.showContainer();
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    const url = URL.createObjectURL(new Blob([pngBytes], { type: 'image/png' }));
+    // Simulate React cleanup revoking immediately after assigning img src
+    URL.revokeObjectURL(url);
+    document.documentElement.style.backgroundImage = `url('${url}')`;
+    const box = document.createElement('div');
+    const img = document.createElement('img');
+    img.src = url;
+    box.appendChild(img);
+    document.body.appendChild(box);
+  });
+})();
+"#;
+        adapter
+            .add_custom_plugin("blob-grace.js", script, true)
+            .await
+            .expect("add plugin");
+
+        let gui = adapter
+            .open_live_backend_gui("blob-grace-test", "open-blob", false)
+            .await
+            .expect("open live gui");
+        let html = gui["html"].as_str().unwrap_or("");
+        assert!(
+            html.contains("/api/plugins/vm-blob/"),
+            "revoked blob URL should still externalize during grace period, got: {html}"
+        );
+        assert!(
+            !html.contains("blob:risustand:"),
+            "raw blob:risustand URL leaked into html: {html}"
+        );
+        let html_style = gui["rootAttrs"]["htmlStyle"].as_str().unwrap_or("");
+        assert!(
+            html_style.contains("/api/plugins/vm-blob/") && !html_style.contains("blob:risustand:"),
+            "rootAttrs.htmlStyle should externalize blob URLs, got: {html_style}"
+        );
+
+        let pfx = "/api/plugins/vm-blob/";
+        let start = html.find(pfx).unwrap() + pfx.len();
+        let blob_id = &html[start..start + 32];
+        let blob = adapter
+            .read_vm_object_url(blob_id)
+            .expect("revoked blob bytes readable during grace period");
+        assert_eq!(blob.mime, "image/png");
+        assert_eq!(&blob.bytes[..4], &[0x89, 0x50, 0x4E, 0x47]);
+
+        // Verify truly unknown blob:risustand tokens are neutralized instead of leaking
+        let mut st = storage::PluginStorageState::new(None, None, None, true);
+        let neutralized = st.externalize_vm_text(
+            r#"<img src="blob:risustand:00000000-0000-0000-0000-000000000000">"#,
+        );
+        assert!(!neutralized.contains("blob:risustand:"));
+        assert!(neutralized.contains("data:image/gif;base64,"));
+
+        // Verify externalize_vm_value handles nested objects
+        let known_url = st.create_vm_object_url("p", vec![1, 2, 3], "image/png".into());
+        let wrapped = st.externalize_vm_value(&json!({
+            "htmlStyle": format!("background:url('{known_url}')"),
+            "nested": [known_url]
+        }));
+        assert!(wrapped["htmlStyle"]
+            .as_str()
+            .unwrap()
+            .contains("/api/plugins/vm-blob/"));
+        assert!(!wrapped["nested"][0]
+            .as_str()
+            .unwrap()
+            .contains("blob:risustand:"));
+
+        adapter.dispose().await;
+    }
+
+    fn test_adapter(host: &Arc<MockHost>) -> Arc<PluginAdapter> {
+        PluginAdapter::new(
+            host.clone(),
+            PluginAdapterOptions {
+                persist_disabled: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// `rev` / `stylesRev` a viewer would report after rendering `res`.
+    fn view_of(res: &Value) -> LiveGuiClientView {
+        LiveGuiClientView {
+            rev: res["rev"].as_str().unwrap_or("").into(),
+            styles_rev: res["stylesRev"].as_str().unwrap_or("").into(),
+        }
+    }
+
+    fn node_id_of(html: &str, marker: &str) -> u64 {
+        let at = html.find(marker).expect("marker in html");
+        let tag = &html[html[..at].rfind('<').unwrap()..];
+        tag.split("data-rs-vm-nid=\"")
+            .nth(1)
+            .and_then(|t| t.split('"').next())
+            .and_then(|t| t.parse().ok())
+            .expect("node id")
+    }
+
+    async fn click(
+        adapter: &PluginAdapter,
+        plugin: &str,
+        node_id: u64,
+        view: &LiveGuiClientView,
+    ) -> Value {
+        adapter
+            .dispatch_live_backend_gui_event(
+                LiveGuiEventOptions {
+                    plugin_name: plugin.into(),
+                    node_id,
+                    event_type: "click".into(),
+                    ..Default::default()
+                },
+                view,
+            )
+            .await
+            .expect("click")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn host_calls_and_timers_keep_js_order() {
+        let host = MockHost::new(true);
+        let adapter = test_adapter(&host);
+        let script = r#"
+//@name ordering
+//@api 3.0
+(async () => {
+  const fired = [];
+  for (let i = 0; i < 300; i += 1) void risuai.pluginStorage.setItem('k', i);
+  for (let i = 0; i < 300; i += 1) setTimeout(() => fired.push(i), 0);
+  await new Promise((r) => setTimeout(r, 60));
+  await risuai.pluginStorage.setItem('timersInOrder', fired.length === 300 && fired.every((v, i) => v === i));
+})();
+"#;
+        adapter
+            .add_custom_plugin("ordering.js", script, true)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let sent: Vec<i64> = host
+            .rpc_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, a)| m == "pluginStorage.setItem" && a[0] == "k")
+            .filter_map(|(_, a)| a[1].as_i64())
+            .collect();
+        assert_eq!(sent, (0..300).collect::<Vec<i64>>());
+        let store = host.rpc_store.lock().unwrap();
+        assert_eq!(store["pluginStorage:k"], json!(299));
+        assert_eq!(store["pluginStorage:timersInOrder"], json!(true));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_interval_does_not_bury_host_calls() {
+        let host = MockHost::new(false);
+        let adapter = test_adapter(&host);
+        let script = r#"
+//@name busy-interval
+//@api 3.0
+(() => {
+  risuai.addRisuScriptHandler('input', (t) => t + '!');
+  setInterval(() => { const end = Date.now() + 30; while (Date.now() < end) {} }, 1);
+})();
+"#;
+        adapter
+            .add_custom_plugin("busy.js", script, true)
+            .await
+            .unwrap();
+        // Long enough for hundreds of 1ms ticks to pile up if they were queued.
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        let t = std::time::Instant::now();
+        assert_eq!(adapter.run_edit_input("a").await, "a!");
+        let waited = t.elapsed().as_millis();
+        assert!(waited < 400, "hook waited {waited}ms behind interval ticks");
+        adapter.dispose().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unloading_stops_the_vm_even_while_a_call_is_pending() {
+        let host = MockHost::new(true);
+        let adapter = test_adapter(&host);
+        let script = r#"
+//@name ticker
+//@api 3.0
+(() => {
+  risuai.addRisuScriptHandler('input', () => new Promise(() => {}));
+  let n = 0;
+  setInterval(() => { n += 1; void risuai.pluginStorage.setItem('n', n); }, 10);
+})();
+"#;
+        adapter
+            .add_custom_plugin("ticker.js", script, true)
+            .await
+            .unwrap();
+        // A hook that never settles keeps a handle to the VM alive.
+        let hanging = adapter.clone();
+        let hook = tokio::spawn(async move { hanging.run_edit_input("x").await });
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(host
+            .rpc_store
+            .lock()
+            .unwrap()
+            .contains_key("pluginStorage:n"));
+        adapter.toggle_plugin("ticker", false).await.unwrap();
+        // Writes already on their way still complete.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let after_unload = host.rpc_store.lock().unwrap()["pluginStorage:n"].clone();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            host.rpc_store.lock().unwrap()["pluginStorage:n"],
+            after_unload,
+            "unloaded plugin kept running"
+        );
+        let released = tokio::time::timeout(std::time::Duration::from_secs(2), hook).await;
+        assert_eq!(released.expect("pending hook is released").unwrap(), "x");
+    }
+
+    #[tokio::test]
+    async fn async_init_settles_promptly_and_reports_errors() {
+        let host = MockHost::new(false);
+        let adapter = test_adapter(&host);
+        let t = std::time::Instant::now();
+        adapter
+            .add_custom_plugin(
+                "ok.js",
+                "//@name async-ok\n//@api 3.0\n(async () => { await risuai.getArgument('x'); })();",
+                true,
+            )
+            .await
+            .unwrap();
+        let took = t.elapsed().as_millis();
+        assert!(took < 600, "async init was not observed ({took}ms)");
+        let list = adapter
+            .add_custom_plugin(
+                "bad.js",
+                "//@name async-bad\n//@api 3.0\n(async () => { await risuai.getArgument('x'); throw new Error('boom-init'); })();",
+                true,
+            )
+            .await
+            .unwrap();
+        let bad = list.iter().find(|p| p.name == "async-bad").unwrap();
+        assert!(bad.last_error.contains("boom-init"), "{}", bad.last_error);
+        adapter.dispose().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_gui_open_waits_for_the_plugins_own_data_loads() {
+        let host = MockHost::new(true);
+        *host.rpc_delay_ms.lock().unwrap() = 45;
+        let adapter = test_adapter(&host);
+        let script = r#"
+//@name loads-data
+//@api 3.0
+(() => {
+  risuai.registerSetting('Main', async () => {
+    await risuai.showContainer();
+    const box = document.createElement('div');
+    box.innerHTML = '<p id="status">Loading</p>';
+    document.body.appendChild(box);
+    void (async () => {
+      for (let i = 0; i < 4; i += 1) await risuai.getDatabase(['k' + i]);
+      box.querySelector('#status').textContent = 'Ready';
+    })();
+  }, '', 'none', 'main');
+})();
+"#;
+        adapter
+            .add_custom_plugin("loads.js", script, true)
+            .await
+            .unwrap();
+        let res = adapter
+            .open_live_backend_gui("loads-data", "main", false)
+            .await
+            .unwrap();
+        let html = res["html"].as_str().unwrap();
+        assert!(html.contains("Ready"), "half-loaded screen: {html}");
+        adapter.dispose().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_gui_delta_follows_what_the_viewer_actually_rendered() {
+        let host = MockHost::new(false);
+        let adapter = test_adapter(&host);
+        let script = r#"
+//@name delta
+//@api 3.0
+(() => {
+  risuai.registerSetting('Main', async () => {
+    await risuai.showContainer();
+    document.head.innerHTML = '<style id="st">.a{color:red}</style>';
+    document.body.innerHTML = '<div><button id="inc">0</button><button id="slow">s</button></div>';
+    const inc = document.getElementById('inc');
+    inc.addEventListener('click', () => { inc.textContent = String(Number(inc.textContent) + 1); });
+    document.getElementById('slow').addEventListener('click', async () => {
+      inc.textContent = 'working';
+      await new Promise((r) => setTimeout(r, 6000));
+    });
+  }, '', 'none', 'main');
+})();
+"#;
+        adapter
+            .add_custom_plugin("delta.js", script, true)
+            .await
+            .unwrap();
+        let opened = adapter
+            .open_live_backend_gui("delta", "main", false)
+            .await
+            .unwrap();
+        let shown = view_of(&opened);
+        let html = opened["html"].as_str().unwrap();
+        let (inc, slow) = (
+            node_id_of(html, "id=\"inc\""),
+            node_id_of(html, "id=\"slow\""),
+        );
+
+        // The response to this click is lost on the way: the viewer still shows "0".
+        let lost = click(&adapter, "delta", inc, &shown).await;
+        assert!(lost["html"].as_str().unwrap().contains(">1<"));
+        let poll = adapter.poll_live_backend_gui("delta", &shown).await;
+        assert_eq!(poll["unchanged"], json!(false));
+        assert_eq!(poll["stylesUnchanged"], json!(true));
+        assert!(poll["html"].as_str().unwrap().contains(">1<"));
+        assert!(poll["snapSeq"].as_u64() > lost["snapSeq"].as_u64());
+
+        // Once rendered, nothing is re-sent; a fresh viewer gets everything.
+        let idle = adapter
+            .poll_live_backend_gui("delta", &view_of(&poll))
+            .await;
+        assert_eq!(idle["unchanged"], json!(true));
+        assert!(idle.get("html").is_none());
+        let fresh = adapter
+            .poll_live_backend_gui("delta", &LiveGuiClientView::default())
+            .await;
+        assert!(fresh["html"].as_str().is_some() && fresh["styles"].as_array().is_some());
+
+        // A handler that takes long answers early with the in-between screen.
+        let t = std::time::Instant::now();
+        let busy = click(&adapter, "delta", slow, &view_of(&poll)).await;
+        assert!(t.elapsed().as_millis() < 4500);
+        assert!(busy["html"].as_str().unwrap().contains("working"));
+        adapter.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn reopening_a_build_once_gui_shows_it_again() {
+        let host = MockHost::new(false);
+        let adapter = test_adapter(&host);
+        let script = r#"
+//@name build-once
+//@api 3.0
+(() => {
+  let root = null;
+  risuai.registerSetting('Main', async () => {
+    if (!root) {
+      root = document.createElement('div');
+      root.innerHTML = '<button id="hide">once</button>';
+      root.querySelector('#hide').addEventListener('click', () => risuai.hideContainer());
+      document.body.appendChild(root);
+    }
+    await risuai.showContainer();
+  }, '', 'none', 'main');
+})();
+"#;
+        adapter
+            .add_custom_plugin("once.js", script, true)
+            .await
+            .unwrap();
+        for round in 0..3 {
+            let res = adapter
+                .open_live_backend_gui("build-once", "main", false)
+                .await
+                .unwrap();
+            let html = res["html"].as_str().unwrap();
+            assert!(html.contains("once"), "round {round}: {res}");
+            if round == 1 {
+                // The plugin closes itself this time.
+                let nid = node_id_of(html, "id=\"hide\"");
+                let ev = click(&adapter, "build-once", nid, &view_of(&res)).await;
+                assert_eq!(ev["hiddenByPlugin"], json!(true));
+                assert_eq!(ev["closed"], json!(true));
+            }
+            adapter.close_live_backend_gui("build-once").await;
+        }
+        adapter.dispose().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_overtaken_by_a_write_is_not_cached() {
+        let host = MockHost::new(true);
+        host.rpc_store
+            .lock()
+            .unwrap()
+            .insert("pluginStorage:k".into(), json!("old"));
+        *host.rpc_delay_ms.lock().unwrap() = 60;
+        let adapter = test_adapter(&host);
+        let script = r#"
+//@name stale-read
+//@api 3.0
+(() => {
+  risuai.addRisuScriptHandler('input', async () => {
+    const early = risuai.pluginStorage.getItem('k');
+    await new Promise((r) => setTimeout(r, 10));
+    const write = risuai.pluginStorage.setItem('k', 'new');
+    const first = await early;
+    await write;
+    return first + '>' + await risuai.pluginStorage.getItem('k');
+  });
+})();
+"#;
+        adapter
+            .add_custom_plugin("stale.js", script, true)
+            .await
+            .unwrap();
+        assert_eq!(adapter.run_edit_input("").await, "old>new");
+        adapter.dispose().await;
     }
 }

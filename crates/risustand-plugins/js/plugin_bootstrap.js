@@ -34,7 +34,11 @@
       activeEntryId: '',
       preOpenNodes: new Set(),
       preOpenStates: new Map(),
+      detachedNodes: [], // [{ node, parent }] taken out of the frame when the viewer was closed
       filePickTargets: new Map(), // nodeId -> { element, dom: 'root'|'frame' }
+      // Orders snapshots on the client. Seeded from the clock so it keeps rising when the
+      // plugin is reloaded into a new VM.
+      snapSeq: Date.now() * 1000,
     },
     knownModals: new Map(), // key -> { key, label, kind, autoPopup }
     sharedMockDom: null,
@@ -241,6 +245,48 @@
     }
   }
 
+  const pendingWork = () => globalThis.__rsPendingWorkOps();
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /**
+   * Waits for a UI handler, but not for the slow work behind it (an LLM call, a full scan): the
+   * viewer gets the current screen and follows the rest by polling. Returns the handler's error
+   * if it failed within that time; later failures are logged.
+   */
+  async function runUiHandler(start, maxMs, isPainted) {
+    let done = false;
+    let error = null;
+    let detached = false;
+    const p = Promise.resolve().then(start).catch((e) => {
+      error = e || new Error('Unknown error');
+      if (detached) console.error(`GUI handler failed: ${globalThis.__rsFormatError(error)}`);
+    }).then(() => { done = true; });
+    const deadline = Date.now() + maxMs;
+    let paintedAt = 0;
+    await Promise.race([p, sleep(0)]);
+    while (!done && Date.now() < deadline) {
+      await Promise.race([p, sleep(25)]);
+      if (done || !isPainted) continue;
+      if (!isPainted()) paintedAt = 0;
+      else if (!paintedAt) paintedAt = Date.now();
+      else if (Date.now() - paintedAt >= 700) break;
+    }
+    detached = !done;
+    return error ? globalThis.__rsFormatError(error) : '';
+  }
+
+  function liveStateFields() {
+    return {
+      seq: state.frameMockDom.getDomMutationSeq(),
+      pending: pendingWork(),
+      hasContent: state.frameMockDom.hasVisibleLiveGuiContent(),
+      open: state.liveGui.open,
+      attached: state.liveGui.attached,
+      openSeq: state.liveGui.openSeq,
+      activeEntryId: state.liveGui.activeEntryId,
+    };
+  }
+
   globalThis.__rsInitPluginRealm = function(initJson) {
     const cfg = JSON.parse(initJson);
     state.pluginName = String(cfg.pluginName || '');
@@ -315,7 +361,16 @@
       disconnect() {}
       takeRecords() { return []; }
     };
-    globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    globalThis.matchMedia = (query) => ({
+      matches: false,
+      media: String(query ?? ''),
+      onchange: null,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+      dispatchEvent() { return false; },
+    });
     globalThis.fetch = (u, o) => makeHostFetch(u, o, false);
 
     const windowListeners = new Map();
@@ -688,7 +743,7 @@
     function formatArgs(args) {
       return args.map((v) => {
         if (typeof v === 'string') return v;
-        if (v instanceof Error) return v.stack || v.message;
+        if (v instanceof Error) return globalThis.__rsFormatError ? globalThis.__rsFormatError(v) : (v.stack || v.message);
         try { return JSON.stringify(v); } catch (_) { return String(v); }
       }).join(' ');
     }
@@ -1045,23 +1100,30 @@
       }
       // ---- Live GUI operations on frameMockDom ----
       case 'liveSnapshotPreOpenAndRunEntry': {
-        domLib.snapshotPreOpenState({ liveGui: state.liveGui }, frameMockDom);
-        state.liveGui.open = true;
-        state.liveGui.attached = false;
-        state.liveGui.activeEntryId = String(args.entryId || '');
-        const cb = state.uiCallbacks.get(state.liveGui.activeEntryId);
+        const live = state.liveGui;
+        domLib.snapshotPreOpenState({ liveGui: live }, frameMockDom);
+        live.open = true;
+        live.attached = false;
+        live.activeEntryId = String(args.entryId || '');
+        const pendingBefore = pendingWork();
+        const isPainted = () => frameMockDom.hasVisibleLiveGuiContent();
+        const cb = state.uiCallbacks.get(live.activeEntryId);
         let runError = '';
         if (typeof cb === 'function') {
-          try {
-            await Promise.race([
-              Promise.resolve(cb()),
-              new Promise((r) => setTimeout(r, 8000)),
-            ]);
-          } catch (e) {
-            runError = e && e.message ? e.message : String(e);
+          runError = await runUiHandler(() => cb(), 8000, isPainted);
+          // Plugins that build their screen once (React roots, cached panels) only un-hide it
+          // on later opens. The viewer took that screen out of the document when it was closed,
+          // so put it back if the plugin did not draw a new one.
+          const detached = live.detachedNodes;
+          for (let waited = 0; detached.length && !isPainted() && waited < 160; waited += 20) await sleep(20);
+          if (detached.length && !isPainted()) {
+            for (const { node, parent } of detached) {
+              if (!node.parentNode) parent.appendChild(node);
+            }
           }
         }
-        return { runError, openSeq: state.liveGui.openSeq };
+        live.detachedNodes = [];
+        return { runError, pendingBefore, openSeq: live.openSeq };
       }
       case 'liveAttachState': {
         state.liveGui.attached = true;
@@ -1070,21 +1132,23 @@
       }
       case 'liveSerialize': {
         const snap = frameMockDom.serializeLiveGuiDom();
+        state.liveGui.snapSeq += 1;
         return {
           styles: snap.styles || [],
           html: snap.html || '',
           rootAttrs: snap.rootAttrs || null,
-          seq: frameMockDom.getDomMutationSeq(),
-          hasContent: frameMockDom.hasVisibleLiveGuiContent(),
-          open: state.liveGui.open,
-          attached: state.liveGui.attached,
-          openSeq: state.liveGui.openSeq,
-          activeEntryId: state.liveGui.activeEntryId,
+          snapSeq: state.liveGui.snapSeq,
+          ...liveStateFields(),
         };
       }
+      case 'liveProbe': {
+        return liveStateFields();
+      }
       case 'liveDispatchEvent': {
+        const pendingBefore = pendingWork();
         const el = args.nodeId ? frameMockDom.findElementByNodeId(Number(args.nodeId)) : null;
         let matched = Boolean(el);
+        let handler = null;
         if (args.eventType === 'keydown' || args.eventType === 'keyup') {
           const keyInit = {
             key: String(args.key || ''),
@@ -1094,24 +1158,25 @@
             metaKey: Boolean(args.metaKey),
             shiftKey: Boolean(args.shiftKey),
           };
-          const res = await frameMockDom.dispatchKeyboard(el, args.eventType, keyInit);
-          if (!(res && res.defaultPrevented) && sharedMockDom !== frameMockDom) {
-            await sharedMockDom.dispatchKeyboard(sharedMockDom.body, args.eventType, keyInit);
-          }
+          handler = async () => {
+            const res = await frameMockDom.dispatchKeyboard(el, args.eventType, keyInit);
+            if (!(res && res.defaultPrevented) && sharedMockDom !== frameMockDom) {
+              await sharedMockDom.dispatchKeyboard(sharedMockDom.body, args.eventType, keyInit);
+            }
+          };
           matched = true;
+        } else if (el && (args.eventType === 'input' || args.eventType === 'change')) {
+          handler = () => frameMockDom.dispatchElementInput(el, {
+            value: args.value,
+            checked: args.checked,
+            eventType: args.eventType,
+            fireClick: Boolean(args.fireClick),
+          });
         } else if (el) {
-          if (args.eventType === 'input' || args.eventType === 'change') {
-            await frameMockDom.dispatchElementInput(el, {
-              value: args.value,
-              checked: args.checked,
-              eventType: args.eventType,
-              fireClick: Boolean(args.fireClick),
-            });
-          } else {
-            await frameMockDom.dispatchSurfaceClick(el, Number(args.x) || 24, Number(args.y) || 24);
-          }
+          handler = () => frameMockDom.dispatchSurfaceClick(el, Number(args.x) || 24, Number(args.y) || 24);
         }
-        return { matched };
+        const error = handler ? await runUiHandler(handler, 2500) : '';
+        return { matched, pendingBefore, error };
       }
       case 'liveDispatchFiles': {
         const nid = Number(args.nodeId) || 0;
@@ -1133,10 +1198,11 @@
           String(f.name || 'file'),
           { type: String(f.type || ''), lastModified: Number(f.lastModified) || Date.now() }
         ));
-        if (!el) return { matched: false };
-        await targetDom.dispatchFileSelection(el, fileObjs);
+        const pendingBefore = pendingWork();
+        if (!el) return { matched: false, pendingBefore };
+        const error = await runUiHandler(() => targetDom.dispatchFileSelection(el, fileObjs), 5000);
         state.liveGui.filePickTargets.delete(nid);
-        return { matched: true };
+        return { matched: true, pendingBefore, error };
       }
       case 'liveCloseAttachedEscape': {
         if (state.liveGui.open) {
@@ -1161,8 +1227,11 @@
         return { open: state.liveGui.open };
       }
       case 'liveCloseFinish': {
-        if (!args.attached) {
-          domLib.removeLiveGuiEntryNodes(state.liveGui, frameMockDom);
+        // A plugin that hid its own container left its document the way it wants to find it
+        // next time (RisuAI never touches a plugin iframe's DOM), so only tidy up after a
+        // viewer that was closed from outside.
+        if (!args.attached && state.liveGui.open) {
+          state.liveGui.detachedNodes = domLib.removeLiveGuiEntryNodes(state.liveGui, frameMockDom);
         }
         state.liveGui.open = false;
         state.liveGui.attached = false;
@@ -1185,7 +1254,9 @@
         __native_reply(reqId, true, JSON.stringify(res === undefined ? null : res));
       })
       .catch((err) => {
-        const msg = err && err.stack ? String(err.stack) : (err && err.message ? String(err.message) : String(err));
+        const msg = globalThis.__rsFormatError
+          ? globalThis.__rsFormatError(err)
+          : (err && err.stack ? String(err.stack) : (err && err.message ? String(err.message) : String(err)));
         __native_reply(reqId, false, JSON.stringify({ error: msg }));
       });
   };

@@ -1025,6 +1025,53 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
 
     let nodeSeq = 0;
 
+    function computeRootNode(node, opts) {
+        let cur = unwrapEl(node);
+        if (!cur || typeof cur !== 'object') return cur;
+        while (cur.parentNode) cur = cur.parentNode;
+        if (cur === documentElement || cur === syncDoc || (opts && opts.composed && cur.nodeType === 1 && cur._isConnectedFast)) {
+            return syncDoc;
+        }
+        return cur;
+    }
+
+    function computeCompareDocumentPosition(aRaw, bRaw) {
+        const a = unwrapEl(aRaw);
+        const b = unwrapEl(bRaw);
+        if (!a || !b) return 1; // DISCONNECTED
+        if (a === b) return 0;
+        const norm = (n) => (n === syncDoc ? documentElement : n);
+        const na = norm(a);
+        const nb = norm(b);
+        if (na === nb) return a === syncDoc ? 20 : 10; // CONTAINS(8)+CONTAINED_BY(16) or reverse? Keep 0? Wait: syncDoc contains documentElement
+        const chainA = [];
+        for (let c = na; c; c = c.parentNode) chainA.unshift(c);
+        const chainB = [];
+        for (let c = nb; c; c = c.parentNode) chainB.unshift(c);
+        if (chainA[0] !== chainB[0]) return 1 | 32; // DISCONNECTED | IMPLEMENTATION_SPECIFIC
+        let i = 0;
+        const minLen = Math.min(chainA.length, chainB.length);
+        while (i < minLen && chainA[i] === chainB[i]) i += 1;
+        if (i === chainA.length) return 4 | 16; // b is descendant of a -> FOLLOWING | CONTAINED_BY
+        if (i === chainB.length) return 2 | 8;  // b is ancestor of a -> PRECEDING | CONTAINS
+        const parent = chainA[i - 1];
+        const siblings = Array.isArray(parent.childNodes) ? parent.childNodes : [];
+        const idxA = siblings.indexOf(chainA[i]);
+        const idxB = siblings.indexOf(chainB[i]);
+        if (idxA >= 0 && idxB >= 0) return idxA < idxB ? 4 : 2;
+        return 1;
+    }
+
+    function insertNodesRelative(anchor, refNode, items) {
+        const parent = anchor && anchor.parentNode;
+        if (!parent || typeof parent.insertBefore !== 'function') return;
+        for (const item of items) {
+            if (item === null || item === undefined) continue;
+            const unwrapped = unwrapEl(item);
+            parent.insertBefore(typeof unwrapped === 'string' ? new MockTextNode(unwrapped) : unwrapped, refNode);
+        }
+    }
+
     class MockCommentNode {
         constructor(text = '') {
             this.nodeType = 8;
@@ -1037,6 +1084,8 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         get ownerDocument() { return syncDoc; }
         get childNodes() { return makeCollectionArray([]); }
         get children() { return makeCollectionArray([]); }
+        get firstChild() { return null; }
+        get lastChild() { return null; }
         get isConnected() {
             return Boolean(this._isConnectedFast);
         }
@@ -1057,6 +1106,14 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         get textContent() { return this._data; }
         set textContent(v) { const s = String(v ?? ''); if (this._data !== s) { this._data = s; bumpDomMutation(); } }
         get length() { return this._data.length; }
+        getRootNode(opts) { return computeRootNode(this, opts); }
+        compareDocumentPosition(other) { return computeCompareDocumentPosition(this, other); }
+        contains(target) { return unwrapEl(target) === this; }
+        before(...items) { insertNodesRelative(this, this, items); }
+        after(...items) { insertNodesRelative(this, this.nextSibling, items); }
+        addEventListener() {}
+        removeEventListener() {}
+        dispatchEvent() { return true; }
         remove() {
             if (this.parentNode && typeof this.parentNode.removeChild === 'function') {
                 this.parentNode.removeChild(this);
@@ -1082,6 +1139,8 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         get ownerDocument() { return syncDoc; }
         get childNodes() { return makeCollectionArray([]); }
         get children() { return makeCollectionArray([]); }
+        get firstChild() { return null; }
+        get lastChild() { return null; }
         get isConnected() {
             return Boolean(this._isConnectedFast);
         }
@@ -1102,6 +1161,14 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         get textContent() { return this._data; }
         set textContent(v) { const s = String(v ?? ''); if (this._data !== s) { this._data = s; bumpDomMutation(); } }
         get length() { return this._data.length; }
+        getRootNode(opts) { return computeRootNode(this, opts); }
+        compareDocumentPosition(other) { return computeCompareDocumentPosition(this, other); }
+        contains(target) { return unwrapEl(target) === this; }
+        before(...items) { insertNodesRelative(this, this, items); }
+        after(...items) { insertNodesRelative(this, this.nextSibling, items); }
+        addEventListener() {}
+        removeEventListener() {}
+        dispatchEvent() { return true; }
         remove() {
             if (this.parentNode && typeof this.parentNode.removeChild === 'function') {
                 this.parentNode.removeChild(this);
@@ -1684,6 +1751,156 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         }
         scrollIntoView() {}
         scrollTo() {}
+        scrollBy() {}
+        scroll() {}
+        setPointerCapture() {}
+        releasePointerCapture() {}
+        hasPointerCapture() { return false; }
+        select() {
+            const len = String(this.value || '').length;
+            this.selectionStart = 0;
+            this.selectionEnd = len;
+        }
+        show() { this.open = true; }
+        showModal() { this.open = true; }
+        close(returnValue) {
+            this.open = false;
+            if (returnValue !== undefined) this.returnValue = String(returnValue);
+        }
+        animate() {
+            return {
+                finished: Promise.resolve(),
+                ready: Promise.resolve(),
+                playState: 'finished',
+                onfinish: null,
+                oncancel: null,
+                cancel() {},
+                finish() {},
+                play() {},
+                pause() {},
+                reverse() {},
+                addEventListener() {},
+                removeEventListener() {},
+            };
+        }
+        getAnimations() { return []; }
+        get sheet() {
+            if (this.tagName !== 'STYLE') return null;
+            if (this._styleSheet) return this._styleSheet;
+            const owner = this;
+            const cssRules = [];
+            this._styleSheet = {
+                cssRules,
+                get rules() { return cssRules; },
+                ownerNode: owner,
+                disabled: false,
+                insertRule(rule, index = cssRules.length) {
+                    const idx = Math.max(0, Math.min(Number(index) || 0, cssRules.length));
+                    const cssText = String(rule || '');
+                    cssRules.splice(idx, 0, { cssText, style: {} });
+                    owner.textContent = cssRules.map((r) => r.cssText).join('\n');
+                    return idx;
+                },
+                deleteRule(index) {
+                    const idx = Number(index);
+                    if (Number.isInteger(idx) && idx >= 0 && idx < cssRules.length) {
+                        cssRules.splice(idx, 1);
+                        owner.textContent = cssRules.map((r) => r.cssText).join('\n');
+                    }
+                },
+                replaceSync(text) {
+                    cssRules.length = 0;
+                    const s = String(text ?? '');
+                    if (s) cssRules.push({ cssText: s, style: {} });
+                    owner.textContent = s;
+                },
+                replace(text) {
+                    this.replaceSync(text);
+                    return Promise.resolve(this);
+                },
+            };
+            return this._styleSheet;
+        }
+        getContext() {
+            if (this.tagName !== 'CANVAS') return null;
+            if (this._canvasCtx) return this._canvasCtx;
+            const gradStub = { addColorStop() {} };
+            this._canvasCtx = {
+                canvas: this,
+                fillStyle: '#000',
+                strokeStyle: '#000',
+                lineWidth: 1,
+                font: '10px sans-serif',
+                textAlign: 'start',
+                textBaseline: 'alphabetic',
+                globalAlpha: 1,
+                globalCompositeOperation: 'source-over',
+                save() {},
+                restore() {},
+                scale() {},
+                rotate() {},
+                translate() {},
+                transform() {},
+                setTransform() {},
+                resetTransform() {},
+                clearRect() {},
+                fillRect() {},
+                strokeRect() {},
+                beginPath() {},
+                closePath() {},
+                moveTo() {},
+                lineTo() {},
+                bezierCurveTo() {},
+                quadraticCurveTo() {},
+                arc() {},
+                arcTo() {},
+                ellipse() {},
+                rect() {},
+                roundRect() {},
+                fill() {},
+                stroke() {},
+                clip() {},
+                fillText() {},
+                strokeText() {},
+                drawImage() {},
+                measureText: (txt) => ({ width: String(txt ?? '').length * 8 }),
+                createImageData: (w = 1, h = 1) => ({
+                    data: new Uint8ClampedArray(Math.max(0, (w | 0) * (h | 0) * 4)),
+                    width: w | 0,
+                    height: h | 0,
+                }),
+                getImageData: (_x = 0, _y = 0, w = 1, h = 1) => ({
+                    data: new Uint8ClampedArray(Math.max(0, (w | 0) * (h | 0) * 4)),
+                    width: w | 0,
+                    height: h | 0,
+                }),
+                putImageData() {},
+                createLinearGradient: () => gradStub,
+                createRadialGradient: () => gradStub,
+                createPattern: () => ({}),
+                setLineDash() {},
+                getLineDash: () => [],
+            };
+            return this._canvasCtx;
+        }
+        toDataURL() { return 'data:image/png;base64,'; }
+        toBlob(cb) { if (typeof cb === 'function') setTimeout(() => cb(new Blob([], { type: 'image/png' })), 0); }
+        hasAttributes() { return this.attributes.size > 0; }
+        getAttributeNode(k) {
+            if (!this.hasAttribute(k)) return null;
+            const owner = this;
+            const name = String(k);
+            return {
+                name,
+                get value() { return owner.getAttribute(name) ?? ''; },
+                set value(v) { owner.setAttribute(name, v); },
+            };
+        }
+        attachShadow() { return this; }
+        play() { return Promise.resolve(); }
+        pause() {}
+        getRootNode(opts) { return computeRootNode(this, opts); }
+        compareDocumentPosition(other) { return computeCompareDocumentPosition(this, other); }
         get children() {
             if (!this._childrenCache) {
                 this._childrenCache = this.childNodes.filter((c) => c && c.nodeType === 1);
@@ -3348,6 +3565,148 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         querySelectorAll: (sel) => documentElement.querySelectorAll(sel),
         getElementsByTagName: (tag) => documentElement.getElementsByTagName(tag),
         getElementsByClassName: (cls) => documentElement.getElementsByClassName(cls),
+        getElementsByName: (name) => collectMatchingElements(documentElement, `[name="${String(name ?? '').replace(/"/g, '\\"')}"]`, false),
+        elementFromPoint: () => null,
+        elementsFromPoint: () => [],
+        importNode: (node, deep = false) => (node && typeof node.cloneNode === 'function' ? node.cloneNode(deep) : node),
+        adoptNode: (node) => node,
+        execCommand: () => false,
+        getRootNode: () => syncDoc,
+        compareDocumentPosition: (other) => computeCompareDocumentPosition(syncDoc, other),
+        getAnimations: () => [],
+        createEvent: (type) => {
+            const ev = {
+                type: String(type || ''),
+                bubbles: false,
+                cancelable: false,
+                defaultPrevented: false,
+                initEvent(t, b = false, c = false) {
+                    this.type = String(t || '');
+                    this.bubbles = Boolean(b);
+                    this.cancelable = Boolean(c);
+                },
+                preventDefault() { if (this.cancelable) this.defaultPrevented = true; },
+                stopPropagation() {},
+            };
+            return ev;
+        },
+        createTreeWalker: (root, whatToShow = 0xFFFFFFFF, filter = null) => {
+            const start = unwrapEl(root) || body;
+            const mask = Number(whatToShow) || 0xFFFFFFFF;
+            const accepts = (node) => {
+                if (!node) return 2;
+                const bit = node.nodeType === 1 ? 1 : node.nodeType === 3 ? 4 : node.nodeType === 8 ? 128 : 0;
+                if (bit && !(mask & bit)) return 3; // FILTER_SKIP
+                if (!filter) return 1;
+                if (typeof filter === 'function') return filter(node);
+                if (typeof filter.acceptNode === 'function') return filter.acceptNode(node);
+                return 1;
+            };
+            const listNodes = () => {
+                const out = [];
+                const walk = (n) => {
+                    if (!n) return;
+                    const res = accepts(n);
+                    if (res === 2) return; // FILTER_REJECT skips subtree
+                    if (res === 1 && n !== start) out.push(n);
+                    for (const ch of n.childNodes || []) walk(ch);
+                };
+                for (const ch of start.childNodes || []) walk(ch);
+                return out;
+            };
+            const walker = {
+                root: start,
+                whatToShow: mask,
+                filter,
+                currentNode: start,
+                // Incremental (not list-based): template libraries walk whole documents node by
+                // node, and re-listing the tree on every step made that quadratic.
+                nextNode() {
+                    let node = this.currentNode;
+                    let verdict = 1;
+                    for (;;) {
+                        while (verdict !== 2 && node.childNodes && node.childNodes.length) {
+                            node = node.childNodes[0];
+                            verdict = accepts(node);
+                            if (verdict === 1) {
+                                this.currentNode = node;
+                                return node;
+                            }
+                        }
+                        let next = null;
+                        for (let cur = node; cur && cur !== start; cur = cur.parentNode) {
+                            next = cur.nextSibling;
+                            if (next) break;
+                        }
+                        if (!next) return null;
+                        node = next;
+                        verdict = accepts(node);
+                        if (verdict === 1) {
+                            this.currentNode = node;
+                            return node;
+                        }
+                    }
+                },
+                previousNode() {
+                    const list = listNodes();
+                    const idx = list.indexOf(this.currentNode);
+                    if (idx > 0) {
+                        this.currentNode = list[idx - 1];
+                        return this.currentNode;
+                    }
+                    return null;
+                },
+                firstChild() {
+                    for (const ch of this.currentNode.childNodes || []) {
+                        if (accepts(ch) === 1) { this.currentNode = ch; return ch; }
+                    }
+                    return null;
+                },
+                lastChild() {
+                    const kids = this.currentNode.childNodes || [];
+                    for (let i = kids.length - 1; i >= 0; i -= 1) {
+                        if (accepts(kids[i]) === 1) { this.currentNode = kids[i]; return kids[i]; }
+                    }
+                    return null;
+                },
+                parentNode() {
+                    let cur = this.currentNode && this.currentNode.parentNode;
+                    while (cur && cur !== start.parentNode) {
+                        if (cur === start || accepts(cur) === 1) { this.currentNode = cur; return cur; }
+                        cur = cur.parentNode;
+                    }
+                    return null;
+                },
+                nextSibling() {
+                    let cur = this.currentNode && this.currentNode.nextSibling;
+                    while (cur) {
+                        if (accepts(cur) === 1) { this.currentNode = cur; return cur; }
+                        cur = cur.nextSibling;
+                    }
+                    return null;
+                },
+                previousSibling() {
+                    let cur = this.currentNode && this.currentNode.previousSibling;
+                    while (cur) {
+                        if (accepts(cur) === 1) { this.currentNode = cur; return cur; }
+                        cur = cur.previousSibling;
+                    }
+                    return null;
+                },
+            };
+            return walker;
+        },
+        createNodeIterator: (root, whatToShow = 0xFFFFFFFF, filter = null) => {
+            const walker = syncDoc.createTreeWalker(root, whatToShow, filter);
+            return {
+                root: walker.root,
+                whatToShow: walker.whatToShow,
+                filter: walker.filter,
+                nextNode: () => walker.nextNode(),
+                previousNode: () => walker.previousNode(),
+                detach() {},
+            };
+        },
         addEventListener: (ev, fn, opts) => {
             const id = `doc-ev-${++seq}`;
             listeners.set(id, {
@@ -3591,6 +3950,12 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         Node.COMMENT_NODE = 8;
         Node.DOCUMENT_NODE = 9;
         Node.DOCUMENT_FRAGMENT_NODE = 11;
+        Node.DOCUMENT_POSITION_DISCONNECTED = 1;
+        Node.DOCUMENT_POSITION_PRECEDING = 2;
+        Node.DOCUMENT_POSITION_FOLLOWING = 4;
+        Node.DOCUMENT_POSITION_CONTAINS = 8;
+        Node.DOCUMENT_POSITION_CONTAINED_BY = 16;
+        Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
         class Element extends Node {
             static [Symbol.hasInstance](x) {
@@ -3730,6 +4095,129 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             }
             static [Symbol.hasInstance](x) {
                 return Boolean(x && typeof x === 'object' && (Object.prototype.isPrototypeOf.call(InputEvent.prototype, x) || ((x.type === 'input' || x.type === 'change') && typeof x.preventDefault === 'function')));
+            }
+        }
+        class FocusEvent extends UIEvent {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.relatedTarget = (init && init.relatedTarget) || null;
+            }
+        }
+        class WheelEvent extends MouseEvent {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.deltaX = Number((init && init.deltaX) || 0);
+                this.deltaY = Number((init && init.deltaY) || 0);
+                this.deltaZ = Number((init && init.deltaZ) || 0);
+                this.deltaMode = Number((init && init.deltaMode) || 0);
+            }
+        }
+        class DragEvent extends MouseEvent {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.dataTransfer = (init && init.dataTransfer) || null;
+            }
+        }
+        class ClipboardEvent extends Event {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.clipboardData = (init && init.clipboardData) || null;
+            }
+        }
+        class TouchEvent extends UIEvent {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.touches = (init && init.touches) || [];
+                this.targetTouches = (init && init.targetTouches) || [];
+                this.changedTouches = (init && init.changedTouches) || [];
+            }
+        }
+        class AnimationEvent extends Event {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.animationName = String((init && init.animationName) || '');
+                this.elapsedTime = Number((init && init.elapsedTime) || 0);
+                this.pseudoElement = String((init && init.pseudoElement) || '');
+            }
+        }
+        class TransitionEvent extends Event {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.propertyName = String((init && init.propertyName) || '');
+                this.elapsedTime = Number((init && init.elapsedTime) || 0);
+                this.pseudoElement = String((init && init.pseudoElement) || '');
+            }
+        }
+        class SubmitEvent extends Event {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.submitter = (init && init.submitter) || null;
+            }
+        }
+        class HashChangeEvent extends Event {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.oldURL = String((init && init.oldURL) || '');
+                this.newURL = String((init && init.newURL) || '');
+            }
+        }
+        class PopStateEvent extends Event {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.state = (init && init.state) !== undefined ? init.state : null;
+            }
+        }
+        class ErrorEvent extends Event {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.message = String((init && init.message) || '');
+                this.filename = String((init && init.filename) || '');
+                this.lineno = Number((init && init.lineno) || 0);
+                this.colno = Number((init && init.colno) || 0);
+                this.error = init ? init.error : undefined;
+            }
+        }
+        class PromiseRejectionEvent extends Event {
+            constructor(type, init = {}) {
+                super(type, init);
+                this.promise = init ? init.promise : undefined;
+                this.reason = init ? init.reason : undefined;
+            }
+        }
+        class DOMRectReadOnly {
+            constructor(x = 0, y = 0, width = 0, height = 0) {
+                this.x = Number(x) || 0;
+                this.y = Number(y) || 0;
+                this.width = Number(width) || 0;
+                this.height = Number(height) || 0;
+                this.top = this.y;
+                this.left = this.x;
+                this.right = this.x + this.width;
+                this.bottom = this.y + this.height;
+            }
+            toJSON() {
+                return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, left: this.left, right: this.right, bottom: this.bottom };
+            }
+        }
+        class DOMRect extends DOMRectReadOnly {}
+        class CSSStyleSheet {
+            constructor() { this.cssRules = []; this.disabled = false; }
+            get rules() { return this.cssRules; }
+            insertRule(rule, index = this.cssRules.length) {
+                const idx = Math.max(0, Math.min(Number(index) || 0, this.cssRules.length));
+                this.cssRules.splice(idx, 0, { cssText: String(rule || ''), style: {} });
+                return idx;
+            }
+            deleteRule(index) {
+                const idx = Number(index);
+                if (Number.isInteger(idx) && idx >= 0 && idx < this.cssRules.length) this.cssRules.splice(idx, 1);
+            }
+            replaceSync(text) {
+                this.cssRules = text ? [{ cssText: String(text), style: {} }] : [];
+            }
+            replace(text) {
+                this.replaceSync(text);
+                return Promise.resolve(this);
             }
         }
         class DOMParser {
@@ -3908,6 +4396,19 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
                     try { Object.defineProperty(target, key, desc); } catch (_) {}
                 }
             }
+            const nodeForwardKeys = [
+                'contains', 'compareDocumentPosition', 'getRootNode',
+                'appendChild', 'removeChild', 'replaceChild', 'insertBefore', 'cloneNode',
+                'textContent', 'childNodes', 'firstChild', 'lastChild',
+                'parentNode', 'parentElement', 'nextSibling', 'previousSibling',
+                'ownerDocument', 'isConnected',
+            ];
+            for (const key of nodeForwardKeys) {
+                const desc = forwardDescs.get(key);
+                if (desc) {
+                    try { Object.defineProperty(Node.prototype, key, desc); } catch (_) {}
+                }
+            }
             for (const evMethod of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
                 const noop = EventTarget.prototype[evMethod];
                 EventTarget.prototype[evMethod] = function forwardedEventTargetMethod(...args) {
@@ -3917,6 +4418,17 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
                 };
             }
         }
+        const emptyComputedStyle = new Proxy(Object.create(null), {
+            get: (_t, prop) => {
+                if (prop === 'getPropertyValue') return () => '';
+                if (prop === 'setProperty' || prop === 'removeProperty') return () => '';
+                if (prop === 'item') return () => '';
+                if (prop === 'length') return 0;
+                if (prop === 'cssText') return '';
+                return typeof prop === 'string' ? '' : undefined;
+            },
+            set: () => true,
+        });
         return {
             EventTarget,
             Node,
@@ -3932,6 +4444,9 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             NamedNodeMap,
             DOMTokenList,
             CSSStyleDeclaration,
+            CSSStyleSheet,
+            DOMRectReadOnly,
+            DOMRect,
             Option,
             Image,
             Audio,
@@ -3943,13 +4458,57 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             PointerEvent,
             KeyboardEvent,
             InputEvent,
+            FocusEvent,
+            WheelEvent,
+            DragEvent,
+            ClipboardEvent,
+            TouchEvent,
+            AnimationEvent,
+            TransitionEvent,
+            SubmitEvent,
+            HashChangeEvent,
+            PopStateEvent,
+            ErrorEvent,
+            PromiseRejectionEvent,
             NodeFilter,
             DOMParser,
             CSS,
             getSelection: () => (sharedMockDom && sharedMockDom.syncDoc ? sharedMockDom.syncDoc.getSelection() : { rangeCount: 0, isCollapsed: true, toString: () => '', removeAllRanges() {}, addRange() {}, getRangeAt: () => null }),
-            getComputedStyle: (el) => (el && el.style ? el.style : {}),
+            getComputedStyle: (el) => (el && el.style ? el.style : emptyComputedStyle),
             ResizeObserver: noopObserver,
             IntersectionObserver,
+            scrollTo() {},
+            scrollBy() {},
+            scroll() {},
+            focus() {},
+            blur() {},
+            print() {},
+            open() { return null; },
+            close() {},
+            scrollX: 0,
+            scrollY: 0,
+            pageXOffset: 0,
+            pageYOffset: 0,
+            outerWidth: 1280,
+            outerHeight: 800,
+            screenX: 0,
+            screenY: 0,
+            screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800, colorDepth: 24, pixelDepth: 24 },
+            visualViewport: {
+                width: 1280,
+                height: 800,
+                offsetLeft: 0,
+                offsetTop: 0,
+                pageLeft: 0,
+                pageTop: 0,
+                scale: 1,
+                addEventListener() {},
+                removeEventListener() {},
+            },
+            requestIdleCallback: (fn) => setTimeout(() => {
+                if (typeof fn === 'function') fn({ didTimeout: false, timeRemaining: () => 50 });
+            }, 0),
+            cancelIdleCallback: (id) => clearTimeout(id),
             navigator: {
                 userAgent: 'Mozilla/5.0 RisuStand/1.0',
                 language: 'ko-KR',
@@ -4176,7 +4735,9 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             for (const ch of mockDom.documentElement.children || []) capture(ch);
         }
     }
+    /** Returns the nodes it took out of the document, with the parent each one had. */
     function removeLiveGuiEntryNodes(live, mockDom) {
+        const removed = [];
         const nodes = [
             ...((mockDom.body && mockDom.body.children) || []),
             ...((mockDom.documentElement && mockDom.documentElement.children) || []),
@@ -4192,7 +4753,9 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
                 if (ch.hasAttribute('data-am-floating-viewport') || ch.hasAttribute('data-am-count-region') || ch.hasAttribute('data-am-toast-region')) continue;
             }
             if (live && !live.preOpenNodes.has(ch)) {
+                const parent = ch.parentNode;
                 try { ch.remove(); } catch (_) {}
+                if (parent && !ch.parentNode) removed.push({ node: ch, parent });
             } else if (live && live.preOpenStates.has(ch)) {
                 const prev = live.preOpenStates.get(ch);
                 try {
@@ -4207,6 +4770,7 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
                 } catch (_) {}
             }
         }
+        return removed;
     }
 
 globalThis.__rsDomLib = {

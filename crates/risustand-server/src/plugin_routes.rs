@@ -14,8 +14,8 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use risustand_plugins::{
-    BoxFuture, LiveGuiEventOptions, LiveGuiFileInput, PluginHost, RootWidgetClickOptions,
-    RootWidgetDragOptions, SurfaceActionOptions,
+    BoxFuture, LiveGuiClientView, LiveGuiEventOptions, LiveGuiFileInput, PluginHost,
+    RootWidgetClickOptions, RootWidgetDragOptions, SurfaceActionOptions,
 };
 use risustand_prompt::cbs::{eval_preset_cbs, CbsChatItem, CbsContext};
 use risustand_prompt::guards::lookup_asset_token_with_fallback;
@@ -24,7 +24,9 @@ use risustand_router::messages::apply_prompt_override;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::module_routes::{refresh_display_snapshot, resolve_active_persona_name};
+use crate::module_routes::{
+    refresh_display_snapshot, resolve_active_persona_name, schedule_surface_refresh,
+};
 use crate::routes::{
     apply_cors, json_response, require_asset_auth, require_auth, to_light_client_snapshot, PeerIp,
 };
@@ -391,6 +393,18 @@ impl PluginHost for ServerPluginHost {
         })
     }
 
+    fn get_fallback_location(&self) -> BoxFuture<'_, Option<(isize, isize)>> {
+        let Some(state) = self.state.upgrade() else {
+            return Box::pin(async { None });
+        };
+        Box::pin(async move {
+            let rt = state.runtime.read().await;
+            risustand_plugins::types::snapshot_location(
+                rt.base_snapshot.as_ref().unwrap_or(&rt.snapshot),
+            )
+        })
+    }
+
     fn run_llm(&self, req: Value, plugin_name: &str) -> BoxFuture<'_, Value> {
         let Some(state) = self.state.upgrade() else {
             return Box::pin(async {
@@ -472,13 +486,7 @@ impl PluginHost for ServerPluginHost {
         let Some(state) = self.state.upgrade() else {
             return Box::pin(async {});
         };
-        Box::pin(async move {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    refresh_display_snapshot(&state).await;
-                });
-            }
-        })
+        Box::pin(async move { schedule_surface_refresh(&state, 60, false) })
     }
 
     fn on_db_mutated(
@@ -619,11 +627,7 @@ impl PluginHost for ServerPluginHost {
                     }
                 }
             }
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    refresh_display_snapshot(&state).await;
-                });
-            }
+            schedule_surface_refresh(&state, 40, true);
         })
     }
 }
@@ -1965,8 +1969,27 @@ pub async fn post_plugins_live_gui_open(
         .open_live_backend_gui(plugin_name, entry_id, attach)
         .await
     {
-        Ok(out) => json_response(StatusCode::OK, out, &headers),
+        Ok(out) => {
+            let base_snap = state.runtime.read().await.base_snapshot.clone();
+            let resolved = resolve_plugin_ui_assets(&state, out, base_snap.as_ref()).await;
+            json_response(StatusCode::OK, resolved, &headers)
+        }
         Err(e) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e }), &headers),
+    }
+}
+
+fn live_gui_client_view(body: &Value) -> LiveGuiClientView {
+    let field = |name: &str| -> String {
+        body.get(name)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(64)
+            .collect()
+    };
+    LiveGuiClientView {
+        rev: field("rev"),
+        styles_rev: field("stylesRev"),
     }
 }
 
@@ -2015,8 +2038,17 @@ pub async fn post_plugins_live_gui_event(
         meta_key: body.get("metaKey").and_then(Value::as_bool) == Some(true),
         shift_key: body.get("shiftKey").and_then(Value::as_bool) == Some(true),
     };
-    match state.plugins.dispatch_live_backend_gui_event(opts).await {
-        Ok(out) => json_response(StatusCode::OK, out, &headers),
+    let view = live_gui_client_view(&body);
+    match state
+        .plugins
+        .dispatch_live_backend_gui_event(opts, &view)
+        .await
+    {
+        Ok(out) => {
+            let base_snap = state.runtime.read().await.base_snapshot.clone();
+            let resolved = resolve_plugin_ui_assets(&state, out, base_snap.as_ref()).await;
+            json_response(StatusCode::OK, resolved, &headers)
+        }
         Err(e) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e }), &headers),
     }
 }
@@ -2059,8 +2091,13 @@ pub async fn post_plugins_live_gui_poll(
         Err(resp) => return resp,
     };
     let plugin_name = body.get("pluginName").and_then(Value::as_str).unwrap_or("");
-    let out = state.plugins.poll_live_backend_gui(plugin_name).await;
-    json_response(StatusCode::OK, out, &headers)
+    let out = state
+        .plugins
+        .poll_live_backend_gui(plugin_name, &live_gui_client_view(&body))
+        .await;
+    let base_snap = state.runtime.read().await.base_snapshot.clone();
+    let resolved = resolve_plugin_ui_assets(&state, out, base_snap.as_ref()).await;
+    json_response(StatusCode::OK, resolved, &headers)
 }
 
 pub async fn get_plugins_vm_blob(
@@ -2242,10 +2279,14 @@ pub async fn post_plugins_live_gui_files(
         .unwrap_or_default();
     match state
         .plugins
-        .set_live_gui_files(plugin_name, node_id, files)
+        .set_live_gui_files(plugin_name, node_id, files, &live_gui_client_view(&body))
         .await
     {
-        Ok(out) => json_response(StatusCode::OK, out, &headers),
+        Ok(out) => {
+            let base_snap = state.runtime.read().await.base_snapshot.clone();
+            let resolved = resolve_plugin_ui_assets(&state, out, base_snap.as_ref()).await;
+            json_response(StatusCode::OK, resolved, &headers)
+        }
         Err(e) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e }), &headers),
     }
 }
@@ -2712,11 +2753,7 @@ pub async fn post_plugins_root_click(
     if db_mut || surf_mut {
         refresh_display_snapshot(&state).await;
     } else if state.plugins.has_edit_display_handlers().await {
-        let st = state.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            refresh_display_snapshot(&st).await;
-        });
+        schedule_surface_refresh(&state, 60, false);
     }
 
     let (base_snap, light_snap, snap_ver) = {

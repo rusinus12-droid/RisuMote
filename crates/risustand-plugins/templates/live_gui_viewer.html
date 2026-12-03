@@ -40,6 +40,43 @@
   const rootEl = document.getElementById('__rs_live_root');
   let inputTimer = null;
 
+  // Replacing the DOM under an IME composition (Korean, Japanese, ...) breaks the syllable being
+  // typed, so updates wait until the user pauses.
+  const TYPING_PAUSE_MS = 250;
+  let composing = false;
+  let composedAt = 0;
+  let deferredRender = null;
+  let deferredTimer = null;
+
+  function isComposingText() {
+    return composing || Date.now() - composedAt < TYPING_PAUSE_MS;
+  }
+
+  function flushDeferredRender() {
+    deferredTimer = null;
+    if (!deferredRender) return;
+    if (isComposingText()) {
+      deferredTimer = setTimeout(flushDeferredRender, 80);
+      return;
+    }
+    const d = deferredRender;
+    deferredRender = null;
+    renderNow(d);
+  }
+
+  function requestRender(d) {
+    const prev = deferredRender;
+    // A later update may rely on styles that only the earlier, still deferred one carries.
+    deferredRender = (prev && d.stylesUnchanged && !prev.stylesUnchanged)
+      ? Object.assign({}, d, { styles: prev.styles, stylesUnchanged: false })
+      : d;
+    if (!deferredTimer) flushDeferredRender();
+  }
+
+  rootEl.addEventListener('compositionstart', () => { composing = true; });
+  rootEl.addEventListener('compositionupdate', () => { composedAt = Date.now(); });
+  rootEl.addEventListener('compositionend', () => { composing = false; composedAt = Date.now(); });
+
   function captureViewSnapshot() {
     const scrolls = {};
     const scrollers = rootEl.querySelectorAll('[data-rs-vm-nid]');
@@ -58,6 +95,8 @@
           nid: nid,
           start: typeof ae.selectionStart === 'number' ? ae.selectionStart : null,
           end: typeof ae.selectionEnd === 'number' ? ae.selectionEnd : null,
+          // Typed but not sent to the plugin yet: the incoming DOM does not know about it.
+          unsentValue: inputTimer && typeof ae.value === 'string' ? ae.value : null,
         };
       }
     }
@@ -83,6 +122,7 @@
       const fe = rootEl.querySelector('[data-rs-vm-nid="' + snap.focusInfo.nid + '"]');
       if (fe && typeof fe.focus === 'function') {
         try {
+          if (snap.focusInfo.unsentValue !== null && 'value' in fe) fe.value = snap.focusInfo.unsentValue;
           fe.focus({ preventScroll: true });
           if (typeof fe.setSelectionRange === 'function' && snap.focusInfo.start !== null) {
             fe.setSelectionRange(snap.focusInfo.start, snap.focusInfo.end);
@@ -124,7 +164,7 @@
         }
       }
     }
-    htmlEl.style.cssText = String(attrs.htmlStyle || '');
+    htmlEl.style.cssText = replaceCachedAssetUrls(String(attrs.htmlStyle || ''));
 
     for (let i = 0; i < appliedBodyClasses.length; i += 1) {
       rootEl.classList.remove(appliedBodyClasses[i]);
@@ -152,7 +192,7 @@
         }
       }
     }
-    rootEl.style.cssText = String(attrs.bodyStyle || '');
+    rootEl.style.cssText = replaceCachedAssetUrls(String(attrs.bodyStyle || ''));
   }
 
   // Images served by the relay (/api/asset/..., /api/plugins/vm-blob/...) are fetched by the
@@ -172,15 +212,29 @@
     return false;
   }
 
-  function prepareAssetHtml(html) {
-    let out = html;
+  function replaceCachedAssetUrls(text) {
+    let out = String(text || '');
+    if (!out || !assetBlobs.size) return out;
     assetBlobs.forEach((blobUrl, u) => {
-      out = out.split('"' + u + '"').join('"' + blobUrl + '"');
+      const variants = [u];
       const amp = u.split('&').join('&amp;');
-      if (amp !== u) out = out.split('"' + amp + '"').join('"' + blobUrl + '"');
+      if (amp !== u) variants.push(amp);
+      for (let i = 0; i < variants.length; i += 1) {
+        const v = variants[i];
+        out = out.split('"' + v + '"').join('"' + blobUrl + '"');
+        out = out.split("'" + v + "'").join("'" + blobUrl + "'");
+        out = out.split('(' + v + ')').join('(' + blobUrl + ')');
+      }
     });
+    return out;
+  }
+
+  function prepareAssetHtml(html) {
+    let out = replaceCachedAssetUrls(html);
     for (let i = 0; i < ASSET_PREFIXES.length; i += 1) {
-      out = out.split(' src="' + ASSET_PREFIXES[i]).join(' data-rs-asset-src="' + ASSET_PREFIXES[i]);
+      const pfx = ASSET_PREFIXES[i];
+      out = out.split(' src="' + pfx).join(' data-rs-asset-src="' + pfx);
+      out = out.split(" src='" + pfx).join(" data-rs-asset-src='" + pfx);
     }
     return out;
   }
@@ -197,6 +251,83 @@
     return promise;
   }
 
+  function applyResolvedCssUrl(u, blobUrl) {
+    if (!blobUrl) return;
+    if (styleEl && styleEl.textContent && styleEl.textContent.indexOf(u) >= 0) {
+      styleEl.textContent = replaceCachedAssetUrls(styleEl.textContent);
+    }
+    const htmlEl = document.documentElement;
+    if (htmlEl) {
+      const curHtmlStyle = htmlEl.getAttribute('style') || '';
+      if (curHtmlStyle.indexOf(u) >= 0) {
+        htmlEl.setAttribute('style', replaceCachedAssetUrls(curHtmlStyle));
+      }
+    }
+    if (rootEl) {
+      const curRootStyle = rootEl.getAttribute('style') || '';
+      if (curRootStyle.indexOf(u) >= 0) {
+        rootEl.setAttribute('style', replaceCachedAssetUrls(curRootStyle));
+      }
+      const styledEls = rootEl.querySelectorAll('[style]');
+      for (let i = 0; i < styledEls.length; i += 1) {
+        const stEl = styledEls[i];
+        const raw = stEl.getAttribute('style') || '';
+        if (raw.indexOf(u) >= 0 || raw.indexOf('&amp;') >= 0) {
+          const next = replaceCachedAssetUrls(raw);
+          if (next !== raw) stEl.setAttribute('style', next);
+        }
+      }
+    }
+  }
+
+  function hydrateCssAssets() {
+    const urls = new Set();
+    const cssUrlRe = /url\(\s*(['"]?)(\/api\/(?:asset|plugins\/vm-blob)\/[^'"\)\s]+)\1\s*\)/g;
+    const scanText = (txt) => {
+      if (!txt || txt.indexOf('/api/') < 0) return;
+      cssUrlRe.lastIndex = 0;
+      let m;
+      while ((m = cssUrlRe.exec(txt)) !== null) {
+        const cleanUrl = String(m[2] || '').split('&amp;').join('&');
+        if (isRelayAsset(cleanUrl)) urls.add(cleanUrl);
+      }
+    };
+    if (styleEl && styleEl.textContent) {
+      const nextStyle = replaceCachedAssetUrls(styleEl.textContent);
+      if (nextStyle !== styleEl.textContent) styleEl.textContent = nextStyle;
+      scanText(styleEl.textContent);
+    }
+    const htmlEl = document.documentElement;
+    if (htmlEl) {
+      const rawHtmlStyle = htmlEl.getAttribute('style') || '';
+      const nextHtmlStyle = replaceCachedAssetUrls(rawHtmlStyle);
+      if (nextHtmlStyle !== rawHtmlStyle) htmlEl.setAttribute('style', nextHtmlStyle);
+      if (nextHtmlStyle) scanText(nextHtmlStyle);
+    }
+    if (rootEl) {
+      const rawRootStyle = rootEl.getAttribute('style') || '';
+      const nextRootStyle = replaceCachedAssetUrls(rawRootStyle);
+      if (nextRootStyle !== rawRootStyle) rootEl.setAttribute('style', nextRootStyle);
+      if (nextRootStyle) scanText(nextRootStyle);
+      const styledEls = rootEl.querySelectorAll('[style]');
+      for (let i = 0; i < styledEls.length; i += 1) {
+        const raw = styledEls[i].getAttribute('style') || '';
+        const next = replaceCachedAssetUrls(raw);
+        if (next !== raw) styledEls[i].setAttribute('style', next);
+        scanText(next);
+      }
+    }
+    urls.forEach((u) => {
+      if (assetBlobs.has(u)) {
+        applyResolvedCssUrl(u, assetBlobs.get(u));
+      } else {
+        requestAsset(u).then((blobUrl) => {
+          if (blobUrl) applyResolvedCssUrl(u, blobUrl);
+        });
+      }
+    });
+  }
+
   function hydrateAssets() {
     const els = rootEl.querySelectorAll('[data-rs-asset-src]');
     for (let i = 0; i < els.length; i += 1) {
@@ -209,6 +340,7 @@
         el.removeAttribute('data-rs-asset-src');
       });
     }
+    hydrateCssAssets();
   }
 
   window.addEventListener('message', (ev) => {
@@ -231,29 +363,35 @@
     }
     if (d.__rsLiveGuiRender === 1) {
       if (d.unchanged === true && !d.emptyMessage) return;
-      const snap = captureViewSnapshot();
-      const raJson = JSON.stringify(d.rootAttrs || null);
-      if (raJson !== lastRootAttrsJson) {
-        lastRootAttrsJson = raJson;
-        applyRootAttrs(d.rootAttrs);
-      }
-      if (!d.stylesUnchanged && Array.isArray(d.styles)) {
-        const joinedStyles = d.styles.join('\n\n');
-        if (joinedStyles !== lastStylesText && styleEl) {
-          styleEl.textContent = joinedStyles;
-          lastStylesText = joinedStyles;
-        }
-      }
-      const html = String(d.html || '');
-      if (html.trim()) {
-        rootEl.innerHTML = prepareAssetHtml(html);
-        hydrateAssets();
-      } else {
-        rootEl.innerHTML = '<div id="__rs_live_boot">' + (d.emptyMessage ? String(d.emptyMessage) : '표시할 라이브 GUI DOM이 없습니다.') + '</div>';
-      }
-      restoreViewSnapshot(snap);
+      requestRender(d);
     }
   });
+
+  function renderNow(d) {
+    const snap = captureViewSnapshot();
+    const raJson = JSON.stringify(d.rootAttrs || null);
+    if (raJson !== lastRootAttrsJson) {
+      lastRootAttrsJson = raJson;
+      applyRootAttrs(d.rootAttrs);
+    }
+    if (!d.stylesUnchanged && Array.isArray(d.styles)) {
+      const joinedStyles = d.styles.join('\n\n');
+      if (joinedStyles !== lastStylesText && styleEl) {
+        styleEl.textContent = replaceCachedAssetUrls(joinedStyles);
+        lastStylesText = joinedStyles;
+      }
+    }
+    const html = String(d.html || '');
+    if (html.trim()) {
+      rootEl.innerHTML = prepareAssetHtml(html);
+      hydrateAssets();
+    } else {
+      rootEl.innerHTML = '<div id="__rs_live_boot"></div>';
+      rootEl.firstChild.textContent = d.emptyMessage ? String(d.emptyMessage) : '표시할 라이브 GUI DOM이 없습니다.';
+      hydrateCssAssets();
+    }
+    restoreViewSnapshot(snap);
+  }
 
   rootEl.addEventListener('click', (e) => {
     const raw = e.target;

@@ -4,12 +4,29 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use risustand_core::lenient_serde;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Plugin source text. Bundles run to several MB and entries are copied on nearly every adapter
+/// call, so the text itself is shared.
+pub type PluginScript = Arc<str>;
+
+mod plugin_script_serde {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(v: &PluginScript, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(v)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PluginScript, D::Error> {
+        lenient_serde::string_or_default(d).map(Into::into)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -62,8 +79,8 @@ pub struct CustomPluginEntry {
     pub version: String,
     #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub filename: String,
-    #[serde(deserialize_with = "lenient_serde::string_or_default")]
-    pub script: String,
+    #[serde(with = "plugin_script_serde")]
+    pub script: PluginScript,
     pub header: Option<PluginHeader>,
     #[serde(deserialize_with = "lenient_serde::bool_or_default")]
     pub default_enabled: bool,
@@ -77,7 +94,8 @@ pub struct PcPluginEntry {
     pub name: String,
     pub display_name: String,
     pub version: String,
-    pub script: String,
+    #[serde(with = "plugin_script_serde")]
+    pub script: PluginScript,
     pub header: PluginHeader,
     #[serde(default)]
     pub pc_real_arg: Map<String, Value>,
@@ -97,7 +115,7 @@ pub struct ResolvedPluginEntry {
     pub display_name: String,
     pub version: String,
     pub filename: String,
-    pub script: String,
+    pub script: PluginScript,
     pub header: PluginHeader,
     pub source: String, // "custom" | "pc"
     pub default_enabled: bool,
@@ -182,6 +200,16 @@ pub struct PluginAdapterOptions {
     pub storage_path: Option<PathBuf>,
     pub ledger_path: Option<PathBuf>,
     pub persist_disabled: bool,
+}
+
+/// What a viewer currently has on screen (`rev` / `stylesRev` of the last live GUI response it
+/// actually rendered). Deltas are computed against this rather than against what was last sent:
+/// a response can be dropped, aborted or overtaken on the way, and other devices may be watching
+/// the same plugin.
+#[derive(Debug, Clone, Default)]
+pub struct LiveGuiClientView {
+    pub rev: String,
+    pub styles_rev: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -358,6 +386,15 @@ pub struct VmDownloadEntry {
     pub at_ms: u64,
 }
 
+pub fn snapshot_location(snap: &Value) -> Option<(isize, isize)> {
+    let index = |key: &str| lenient_serde::json_to_i64(snap.get(key));
+    let char_index = index("charIndex").filter(|&c| c >= 0)?;
+    Some((
+        char_index as isize,
+        index("chatIndex").unwrap_or(0).max(0) as isize,
+    ))
+}
+
 pub type ConfigUpdaterFn = Box<dyn FnOnce(&mut Map<String, Value>) + Send>;
 
 pub trait PluginHost: Send + Sync {
@@ -375,6 +412,17 @@ pub trait PluginHost: Send + Sync {
     fn update_backend_plugins_config(&self, updater: ConfigUpdaterFn) -> BoxFuture<'_, ()>;
 
     fn get_fallback_snapshot(&self) -> BoxFuture<'_, Option<Value>>;
+
+    /// `(charIndex, chatIndex)` of the fallback snapshot. Plugins ask for this constantly, so
+    /// hosts should answer it without copying the whole snapshot.
+    fn get_fallback_location(&self) -> BoxFuture<'_, Option<(isize, isize)>> {
+        Box::pin(async {
+            self.get_fallback_snapshot()
+                .await
+                .as_ref()
+                .and_then(snapshot_location)
+        })
+    }
 
     fn run_llm(&self, req: Value, plugin_name: &str) -> BoxFuture<'_, Value>;
 
