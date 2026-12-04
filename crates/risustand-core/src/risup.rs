@@ -283,6 +283,22 @@ mod tests {
             matches!((idx_disp, idx_out, idx_card), (Some(d), Some(o), Some(c)) if d < c && o < c),
             "Leave HUD 억결 normalization regexes must appear before <statusdata> card renderer"
         );
+        let idx_cnt_out = regexes.iter().position(|r| {
+            r.get("type").and_then(|v| v.as_str()) == Some("editoutput")
+                && r.get("comment")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("수사·단위 공백 교정"))
+        });
+        let idx_cot_out = regexes.iter().position(|r| {
+            r.get("type").and_then(|v| v.as_str()) == Some("editoutput")
+                && r.get("comment")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("노출 추론 헤더 정리"))
+        });
+        assert!(
+            matches!((idx_cnt_out, idx_cot_out, idx_card), (Some(cnt), Some(cot), Some(c)) if cnt < c && cot < c),
+            "Leave counter-spacing and CoT-header cleanup regexes must appear before <statusdata> card renderer"
+        );
 
         let reencoded = encode_risup_preset(&decoded).expect("re-encode .risup");
         let redecoded = decode_risup_preset(&reencoded).expect("decode re-encoded .risup");
