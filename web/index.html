@@ -313,7 +313,7 @@
 
   .msg-img-wrap { position:relative; display:block; width:fit-content; max-width:100%; margin:12px auto; border-radius:14px; overflow:hidden; cursor:pointer; box-shadow: var(--shadow-sm); }
   .msg-img { max-width:min(320px, 100%); max-height:360px; border-radius:14px; display:block; object-fit:contain; transition:filter 0.25s ease, transform 0.25s ease; }
-  body.asset-blur .msg-img-wrap:not(.revealed) .msg-img { filter:blur(22px) brightness(0.72); transform:scale(1.06); }
+  body.asset-blur .msg-img-wrap:not(.revealed) .msg-img { filter:blur(22px) brightness(0.72) !important; -webkit-filter:blur(22px) brightness(0.72) !important; transform:scale(1.06); }
   .img-veil {
     display:none; position:absolute; inset:0; align-items:center; justify-content:center;
     background:rgba(0,0,0,0.22); color:#fff; font-size:12.5px; font-weight:700; text-shadow:0 1px 4px rgba(0,0,0,0.7);
@@ -693,8 +693,14 @@
   .leave-hud-card summary { cursor:pointer; font-weight:700; color:#93c5fd; list-style:revert; }
   .leave-hud-body { margin-top:8px; white-space:pre-line; color:#e2e8f0; }
   body.hide-leave-hud .leave-hud-card { display:none !important; }
-  body.asset-hide .rs-bot-html img, body.asset-hide .rs-bot-html .image-container, body.asset-hide .rs-bot-html [data-rs-bg-img="1"] { display:none !important; }
-  body.asset-blur .rs-bot-html img:not(.revealed), body.asset-blur .rs-bot-html .image-container:not(.revealed), body.asset-blur .rs-bot-html [data-rs-bg-img="1"]:not(.revealed) { filter:blur(22px) brightness(0.72); cursor:pointer; transition:filter 0.25s ease; }
+  body.asset-hide :is(.rs-bot-html, .rs-am-footer-host) :is(img, picture, video, canvas, svg:has(image), .image-container, [data-rs-bg-img="1"], [data-rs-asset-fit-bg="1"], [data-rs-asset-orig-bg="1"]),
+  body.asset-hide #botBgHost { display:none !important; }
+  body.asset-blur :is(.rs-bot-html, .rs-am-footer-host) :is(img, picture, video, canvas, svg:has(image), .image-container, [data-rs-bg-img="1"], [data-rs-asset-fit-bg="1"], [data-rs-asset-orig-bg="1"]):not(.revealed) {
+    filter:blur(22px) brightness(0.72) !important; -webkit-filter:blur(22px) brightness(0.72) !important; cursor:pointer !important; transition:filter 0.25s ease;
+  }
+  body.asset-blur #botBgHost:not(.revealed) {
+    filter:blur(24px) brightness(0.68) !important; -webkit-filter:blur(24px) brightness(0.68) !important;
+  }
   html body #bookBotOverlay {
     position:fixed !important; inset:0 !important; z-index:42 !important;
     pointer-events:none !important; isolation:isolate !important; contain:layout paint !important;
@@ -1633,13 +1639,9 @@
     .rs-bot-html :where(.am-chat-history-edge-controls, .x-risu-am-chat-history-edge-controls) { inset:0 !important; }
     .rs-bot-html :where(.am-chat-history-edge-action, .x-risu-am-chat-history-edge-action) { width:52px !important; }
   }
-  body.asset-hide .rs-bot-html .am-illustration-projection,
-  body.asset-hide .rs-bot-html .x-risu-am-illustration-projection,
-  body.asset-hide .rs-bot-html .x-risu-am-illustration-slot,
-  body.asset-hide .rs-bot-html .am-generated-image { display:none !important; }
-  body.asset-blur .rs-bot-html .am-illustration-projection img:not(.revealed),
-  body.asset-blur .rs-bot-html .x-risu-am-illustration-projection img:not(.revealed) {
-    filter:blur(22px) brightness(0.65); transition:filter 0.2s ease; cursor:pointer;
+  body.asset-hide :is(.rs-bot-html, .rs-am-footer-host) :is(.am-illustration-projection, .x-risu-am-illustration-projection, .x-risu-am-illustration-slot, .am-generated-image, .x-risu-am-generated-image) { display:none !important; }
+  body.asset-blur :is(.rs-bot-html, .rs-am-footer-host) :is(.am-illustration-projection, .x-risu-am-illustration-projection) img:not(.revealed) {
+    filter:blur(22px) brightness(0.65) !important; -webkit-filter:blur(22px) brightness(0.65) !important; transition:filter 0.2s ease; cursor:pointer !important;
   }
 
   /* ===== RisuStand Floating Mini-Bar & Zen Mode ===== */
@@ -3217,6 +3219,13 @@
     uiPref.assetMode = mode;
     applyUiPrefs();
     if (lastState) applyState(lastState);
+    const chatBox = document.getElementById('tab-chat');
+    if (chatBox) {
+      if (mode === 'blur') {
+        chatBox.querySelectorAll('.revealed').forEach((el) => el.classList.remove('revealed'));
+      }
+      if (typeof markComputedBotBgImages === 'function') markComputedBotBgImages(chatBox);
+    }
     if (typeof isPluginFloatingModalOpen === 'function' && isPluginFloatingModalOpen()) renderPluginFloatingModal(true);
     const scm = document.getElementById('sceneCtrlModal');
     if (scm && scm.style.display === 'flex' && typeof openSceneCtrlModal === 'function') {
@@ -3853,7 +3862,7 @@
         }
         if (name === 'style') {
           ch.setAttribute('style', sanitizeBotCss(val));
-          if (scopeSel === '.rs-bot-html' && /url\(\s*["']?(?:\/api\/asset\/|data:image\/|https?:\/\/)/i.test(val)) {
+          if ((scopeSel === '.rs-bot-html' || scopeSel === '.rs-am-footer-host') && /url\(\s*["']?(?:\/api\/asset\/|data:image\/|https?:\/\/|blob:)/i.test(val)) {
             ch.setAttribute('data-rs-bg-img', '1');
           }
         }
@@ -5932,8 +5941,30 @@
     });
   }
 
+  const BOT_BG_TAG_IGNORE_SEL = 'button, a, summary, input, select, textarea, label, [risu-trigger], [risu-btn], [data-am-proxy], .rs-bubble-footer-row > button, .rs-chat-end-float, .rs-pfm-stage, .rs-plugin-bubble-bar, .msg-actions, .leave-hud-card, .leave-ooc-card, .leave-thought-box';
+
+  function markComputedBotBgImages(rootEl) {
+    if (!rootEl || typeof rootEl.querySelectorAll !== 'function' || typeof getComputedStyle !== 'function') return;
+    rootEl.querySelectorAll('.rs-bot-html div, .rs-bot-html span, .rs-bot-html figure, .rs-bot-html section, .rs-bot-html article, .rs-bot-html aside, .rs-am-footer-host div, .rs-am-footer-host span, .rs-am-footer-host figure').forEach((el) => {
+      if (el.getAttribute('data-rs-bg-img') === '1') return;
+      if (el.closest && el.closest(BOT_BG_TAG_IGNORE_SEL)) return;
+      if (el.querySelector && el.querySelector(BOT_FIT_INTERACTIVE_SEL)) return;
+      if ((el.textContent || '').trim().length > 80) return;
+      try {
+        const cs = getComputedStyle(el);
+        const hasBg = Boolean(
+          (cs && extractCssBgImageUrl(cs.backgroundImage)) ||
+          extractCssBgImageUrl(getComputedStyle(el, '::before').backgroundImage) ||
+          extractCssBgImageUrl(getComputedStyle(el, '::after').backgroundImage)
+        );
+        if (hasBg) el.setAttribute('data-rs-bg-img', '1');
+      } catch (_) {}
+    });
+  }
+
   function applyCompactBotAssetFit(rootEl) {
     if (!rootEl || typeof rootEl.querySelectorAll !== 'function') return;
+    markComputedBotBgImages(rootEl);
     if (uiPref.assetFit === 'original') {
       rootEl.querySelectorAll('[data-rs-asset-fit-box], [data-rs-asset-fit-img], [data-rs-asset-fit-bg], [data-rs-asset-orig-box], [data-rs-asset-orig-colbox], [data-rs-asset-orig-img], [data-rs-asset-orig-realign], [data-rs-asset-orig-bg]').forEach((el) => {
         el.removeAttribute('data-rs-asset-fit-box');
@@ -7352,6 +7383,7 @@
     syncChatBotStyles(collectedBotStyles);
     box.innerHTML = html;
     hoistBotFixedWidgets(box);
+    markComputedBotBgImages(box);
     scheduleCompactBotAssetFit(box);
     restoreCheckedBotIds(checkedBotIds);
     if (typeof renderChatFloatingControls === 'function') renderChatFloatingControls(true);
@@ -7609,8 +7641,27 @@
       return true;
     }
     if (document.body.classList.contains('asset-blur')) {
-      const richImg = e.target.closest('.rs-bot-html img, .rs-bot-html .image-container, .rs-bot-html [data-rs-bg-img="1"]');
-      if (richImg) { richImg.classList.toggle('revealed'); return true; }
+      const blurSel = 'img, picture, video, canvas, svg, .image-container, [data-rs-bg-img="1"], [data-rs-asset-fit-bg="1"], [data-rs-asset-orig-bg="1"]';
+      const richImg = e.target.closest('.rs-bot-html, .rs-am-footer-host') ? e.target.closest(blurSel) : null;
+      if (richImg && !(richImg.closest && richImg.closest(BOT_BG_TAG_IGNORE_SEL))) {
+        e.preventDefault();
+        e.stopPropagation();
+        let groupRoot = richImg;
+        const hostBoundary = richImg.closest('.rs-bot-html, .rs-am-footer-host');
+        let anc = richImg.parentElement;
+        for (let hops = 0; hops < 4 && anc && anc !== hostBoundary; hops += 1) {
+          if ((anc.textContent || '').trim().length > 80) break;
+          if (anc.querySelector && anc.querySelector(BOT_BG_TAG_IGNORE_SEL)) break;
+          groupRoot = anc;
+          anc = anc.parentElement;
+        }
+        const nextRevealed = !richImg.classList.contains('revealed');
+        const targets = [groupRoot, ...(groupRoot.querySelectorAll ? Array.from(groupRoot.querySelectorAll(blurSel)) : [])];
+        for (const t of targets) {
+          if (t && t.classList) t.classList.toggle('revealed', nextRevealed);
+        }
+        return true;
+      }
     }
     return false;
   }
