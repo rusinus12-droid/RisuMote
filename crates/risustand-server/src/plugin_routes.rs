@@ -839,37 +839,120 @@ fn strip_script_tags_ci(input: &str) -> String {
     out
 }
 
-pub(crate) fn strip_html_tags_for_text(input: &str) -> String {
+fn strip_paired_block_ci(input: &str, open_prefix: &str, close_tag: &str) -> String {
     let lower = input.to_ascii_lowercase();
-    let mut no_style = String::with_capacity(input.len());
+    let open_low = open_prefix.to_ascii_lowercase();
+    let close_low = close_tag.to_ascii_lowercase();
+    if !lower.contains(&open_low) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
     let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find("<style") {
+    while let Some(rel) = lower[pos..].find(&open_low) {
         let start = pos + rel;
-        let after = start + 6;
+        let after = start + open_low.len();
         let boundary_ok = lower
             .as_bytes()
             .get(after)
-            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>');
+            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
         if !boundary_ok {
-            no_style.push_str(&input[pos..after]);
+            out.push_str(&input[pos..after]);
             pos = after;
             continue;
         }
-        no_style.push_str(&input[pos..start]);
-        if let Some(close_rel) = lower[after..].find("</style>") {
-            pos = after + close_rel + 8;
+        out.push_str(&input[pos..start]);
+        if let Some(close_rel) = lower[after..].find(&close_low) {
+            pos = after + close_rel + close_low.len();
         } else {
             pos = input.len();
             break;
         }
     }
     if pos < input.len() {
-        no_style.push_str(&input[pos..]);
+        out.push_str(&input[pos..]);
+    }
+    out
+}
+
+fn strip_leave_details_ci(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains("<details") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<details") {
+        let start = pos + rel;
+        let after = start + 8;
+        let boundary_ok = lower
+            .as_bytes()
+            .get(after)
+            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>');
+        let Some(gt_rel) = lower[after..].find('>') else {
+            break;
+        };
+        let open_end = after + gt_rel;
+        let header_low = &lower[start..=open_end];
+        let is_leave_box =
+            header_low.contains("leave-hud-card") || header_low.contains("leave-thought-box");
+        if !boundary_ok || !is_leave_box {
+            out.push_str(&input[pos..=open_end]);
+            pos = open_end + 1;
+            continue;
+        }
+        out.push_str(&input[pos..start]);
+        if let Some(close_rel) = lower[open_end + 1..].find("</details>") {
+            pos = open_end + 1 + close_rel + 10;
+        } else {
+            pos = input.len();
+            break;
+        }
+    }
+    if pos < input.len() {
+        out.push_str(&input[pos..]);
+    }
+    out
+}
+
+fn strip_html_comments(input: &str) -> String {
+    if !input.contains("<!--") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while let Some(rel) = input[pos..].find("<!--") {
+        let start = pos + rel;
+        out.push_str(&input[pos..start]);
+        if let Some(end_rel) = input[start + 4..].find("-->") {
+            pos = start + 4 + end_rel + 3;
+        } else {
+            pos = input.len();
+            break;
+        }
+    }
+    if pos < input.len() {
+        out.push_str(&input[pos..]);
+    }
+    out
+}
+
+pub(crate) fn strip_html_tags_for_text(input: &str) -> String {
+    let mut cur = strip_html_comments(input);
+    cur = strip_leave_details_ci(&cur);
+    for (open_p, close_t) in [
+        ("<style", "</style>"),
+        ("<script", "</script>"),
+        ("<statusdata", "</statusdata>"),
+        ("<thinking", "</thinking>"),
+        ("<thoughts", "</thoughts>"),
+        ("<think", "</think>"),
+    ] {
+        cur = strip_paired_block_ci(&cur, open_p, close_t);
     }
 
-    let mut plain = String::with_capacity(no_style.len());
+    let mut plain = String::with_capacity(cur.len());
     let mut in_tag = false;
-    for ch in no_style.chars() {
+    for ch in cur.chars() {
         if ch == '<' {
             in_tag = true;
         } else if ch == '>' && in_tag {
@@ -1119,12 +1202,127 @@ where
     })
 }
 
+fn decode_percent_lossy(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn resolve_asset_or_mustache_url(
+    state: &Arc<AppState>,
+    raw_ref: &str,
+    asset_paths: &HashMap<String, String>,
+    lua_paths: Option<&HashMap<String, String>>,
+    base_snap: Option<&Value>,
+    mut out_images: Option<&mut Vec<String>>,
+) -> Option<String> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("data:image/") {
+        let url = state
+            .assets
+            .write()
+            .await
+            .store_data_uri(&state.asset_hmac_key, trimmed);
+        if let Some(imgs) = out_images.as_deref_mut() {
+            if !url.is_empty() && !imgs.contains(&url) {
+                imgs.push(url.clone());
+            }
+        }
+        return Some(url);
+    }
+    if let Some(inner) = strip_mustache_tag_ci(trimmed, &["inlay", "inlayed"]) {
+        return Some(resolve_plugin_inlay_url(state, inner, out_images).await);
+    }
+    if let Some(inner) =
+        strip_mustache_tag_ci(trimmed, &["raw", "img", "asset", "image", "path", "emotion"])
+    {
+        return Some(
+            resolve_plugin_asset_token_url(
+                state,
+                inner,
+                asset_paths,
+                lua_paths,
+                base_snap,
+                out_images,
+            )
+            .await,
+        );
+    }
+    if low.starts_with("data:")
+        || low.starts_with("http:")
+        || low.starts_with("https:")
+        || low.starts_with("blob:")
+        || low.starts_with('/')
+        || low.starts_with('#')
+        || low.starts_with("[[rs")
+        || low == "none"
+        || low.starts_with("var(")
+    {
+        return None;
+    }
+    let decoded = decode_percent_lossy(trimmed);
+    let mut url = if decoded != trimmed {
+        resolve_plugin_asset_token_url(
+            state,
+            &decoded,
+            asset_paths,
+            lua_paths,
+            base_snap,
+            out_images.as_deref_mut(),
+        )
+        .await
+    } else {
+        String::new()
+    };
+    if url.is_empty() {
+        url = resolve_plugin_asset_token_url(
+            state,
+            trimmed,
+            asset_paths,
+            lua_paths,
+            base_snap,
+            out_images,
+        )
+        .await;
+    }
+    Some(url)
+}
+
 async fn rewrite_css_urls(
     state: &Arc<AppState>,
     css: &str,
     asset_paths: &HashMap<String, String>,
+    lua_paths: Option<&HashMap<String, String>>,
     base_snap: Option<&Value>,
     quote_char: char,
+    mut out_images: Option<&mut Vec<String>>,
 ) -> String {
     let lower = css.to_ascii_lowercase();
     let mut out = String::with_capacity(css.len());
@@ -1148,31 +1346,25 @@ async fn rewrite_css_urls(
             })
             .unwrap_or(raw_inner)
             .trim();
-        let u_low = unquoted.to_ascii_lowercase();
-        let skip = unquoted.is_empty()
-            || u_low.starts_with("data:")
-            || u_low.starts_with("http:")
-            || u_low.starts_with("https:")
-            || u_low.starts_with("blob:")
-            || u_low.starts_with('/')
-            || u_low.starts_with('#')
-            || u_low.starts_with("[[rs")
-            || u_low == "none"
-            || u_low.starts_with("var(");
-        if skip {
-            out.push_str(&css[start..=end]);
-        } else {
-            let resolved =
-                resolve_plugin_asset_token_url(state, unquoted, asset_paths, None, base_snap, None)
-                    .await;
-            if resolved.is_empty() {
-                out.push_str(&css[start..=end]);
-            } else {
+        let resolved_opt = resolve_asset_or_mustache_url(
+            state,
+            unquoted,
+            asset_paths,
+            lua_paths,
+            base_snap,
+            out_images.as_deref_mut(),
+        )
+        .await;
+        match resolved_opt {
+            Some(resolved) if !resolved.is_empty() => {
                 out.push_str("url(");
                 out.push(quote_char);
                 out.push_str(&resolved);
                 out.push(quote_char);
                 out.push(')');
+            }
+            _ => {
+                out.push_str(&css[start..=end]);
             }
         }
         pos = end + 1;
@@ -1197,10 +1389,9 @@ async fn rewrite_img_tags_and_css(
         while let Some(rel) = cur[pos..].to_ascii_lowercase().find("<img") {
             let tag_start = pos + rel;
             let after_img = tag_start + 4;
-            let boundary_ok = cur
-                .as_bytes()
-                .get(after_img)
-                .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
+            let boundary_ok = cur.as_bytes().get(after_img).is_none_or(|&b| {
+                b.is_ascii_whitespace() || b == b'=' || b == b'>' || b == b'/'
+            });
             let Some(gt_rel) = cur[after_img..].find('>') else {
                 break;
             };
@@ -1268,7 +1459,16 @@ async fn rewrite_img_tags_and_css(
             let val_slice = &cur[val_start..val_end];
             if val_slice.to_ascii_lowercase().contains("url(") {
                 let inner_q = if quote == b'"' { '\'' } else { '"' };
-                let rw = rewrite_css_urls(state, val_slice, asset_paths, base_snap, inner_q).await;
+                let rw = rewrite_css_urls(
+                    state,
+                    val_slice,
+                    asset_paths,
+                    lua_paths,
+                    base_snap,
+                    inner_q,
+                    out_images.as_deref_mut(),
+                )
+                .await;
                 rebuilt.push_str(&rw);
             } else {
                 rebuilt.push_str(val_slice);
@@ -1296,7 +1496,16 @@ async fn rewrite_img_tags_and_css(
                 rebuilt2.push_str(&cur[pos2..css_start]);
                 let css_body = &cur[css_start..css_end];
                 if css_body.to_ascii_lowercase().contains("url(") {
-                    let rw = rewrite_css_urls(state, css_body, asset_paths, base_snap, '\'').await;
+                    let rw = rewrite_css_urls(
+                        state,
+                        css_body,
+                        asset_paths,
+                        lua_paths,
+                        base_snap,
+                        '\'',
+                        out_images.as_deref_mut(),
+                    )
+                    .await;
                     rebuilt2.push_str(&rw);
                 } else {
                     rebuilt2.push_str(css_body);
@@ -1320,6 +1529,34 @@ async fn rewrite_single_img_tag(
     base_snap: Option<&Value>,
     mut out_images: Option<&mut Vec<String>>,
 ) -> Option<String> {
+    if tag.len() > 5 && tag.ends_with('>') {
+        let inner = tag[4..tag.len() - 1].trim();
+        let inner = inner.strip_suffix('/').map(str::trim).unwrap_or(inner);
+        if let Some(after_eq) = inner.strip_prefix('=') {
+            let raw_eq = after_eq.trim();
+            let unquoted = raw_eq
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| raw_eq.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(raw_eq)
+                .trim();
+            if let Some(resolved) = resolve_asset_or_mustache_url(
+                state,
+                unquoted,
+                asset_paths,
+                lua_paths,
+                base_snap,
+                out_images.as_deref_mut(),
+            )
+            .await
+            {
+                if !resolved.is_empty() {
+                    return Some(format!("<img class=\"msg-img\" src=\"{resolved}\" />"));
+                }
+            }
+        }
+    }
+
     let lower = tag.to_ascii_lowercase();
     let bytes = tag.as_bytes();
     let mut scan = 0usize;
@@ -1356,53 +1593,15 @@ async fn rewrite_single_img_tag(
         };
 
         let src_low = raw_src.to_ascii_lowercase();
-        let next_url = if src_low.starts_with("data:image/") {
-            let url = state
-                .assets
-                .write()
-                .await
-                .store_data_uri(&state.asset_hmac_key, raw_src);
-            if let Some(imgs) = out_images.as_deref_mut() {
-                if !url.is_empty() && !imgs.contains(&url) {
-                    imgs.push(url.clone());
-                }
-            }
-            url
-        } else if let Some(inner) = strip_mustache_tag_ci(raw_src, &["inlay", "inlayed"]) {
-            resolve_plugin_inlay_url(state, inner, out_images).await
-        } else if let Some(inner) = strip_mustache_tag_ci(
+        let next_url = resolve_asset_or_mustache_url(
+            state,
             raw_src,
-            &["raw", "img", "asset", "image", "path", "emotion"],
-        ) {
-            resolve_plugin_asset_token_url(
-                state,
-                inner,
-                asset_paths,
-                lua_paths,
-                base_snap,
-                out_images,
-            )
-            .await
-        } else if raw_src.is_empty()
-            || src_low.starts_with("data:")
-            || src_low.starts_with("http:")
-            || src_low.starts_with("https:")
-            || src_low.starts_with("blob:")
-            || src_low.starts_with('/')
-            || src_low.starts_with("[[rs")
-        {
-            return None;
-        } else {
-            resolve_plugin_asset_token_url(
-                state,
-                raw_src,
-                asset_paths,
-                lua_paths,
-                base_snap,
-                out_images,
-            )
-            .await
-        };
+            asset_paths,
+            lua_paths,
+            base_snap,
+            out_images,
+        )
+        .await?;
 
         if next_url.is_empty() && !src_low.starts_with("{{") {
             return None;

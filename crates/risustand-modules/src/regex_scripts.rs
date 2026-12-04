@@ -618,6 +618,160 @@ pub fn build_asset_path_index(
     map
 }
 
+fn escape_html_basic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn normalize_leave_hud_body(s: &str) -> String {
+    let Ok(re) = Regex::new(r"(^|\r?\n)([ \t]*[•\-\*][ \t]*)(?:얽결|얼결)([ \t]*[:：])") else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0usize;
+    for m in re.find_iter(s) {
+        if m.start() < last {
+            continue;
+        }
+        out.push_str(&s[last..m.start()]);
+        let g1 = m.group(1).and_then(|r| s.get(r)).unwrap_or("");
+        let g2 = m.group(2).and_then(|r| s.get(r)).unwrap_or("");
+        let g3 = m.group(3).and_then(|r| s.get(r)).unwrap_or(":");
+        out.push_str(g1);
+        out.push_str(g2);
+        out.push_str("억결");
+        out.push_str(g3);
+        last = m.end();
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+fn replace_all_regex_fn<F>(input: &str, re: &Regex, mut f: F) -> String
+where
+    F: FnMut(&str, &regress::Match) -> String,
+{
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0usize;
+    for m in re.find_iter(input) {
+        if m.start() < last {
+            continue;
+        }
+        out.push_str(&input[last..m.start()]);
+        out.push_str(&f(input, &m));
+        last = m.end();
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
+/// Applies Leave preset display compatibility rules (`<statusdata>` HUD card, `<ooc>` card,
+/// and optional `<thinking>` box), matching `applyLeavePresetDisplayCompat` in `risustand.js`.
+pub fn apply_leave_preset_display_compat(
+    input: &str,
+    global_vars: &HashMap<String, String>,
+) -> String {
+    let mut out = input.to_string();
+    let tracker_mode = global_vars
+        .get("toggle_state_tracker")
+        .or_else(|| global_vars.get("state_tracker"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+
+    if out.to_ascii_lowercase().contains("<statusdata") {
+        if tracker_mode == "2" {
+            if let Ok(re_strip) = Regex::with_flags(
+                r"<statusdata>(?:(?!<details\b|</statusdata>)[\s\S])*?</statusdata>\s*",
+                "i",
+            ) {
+                out = replace_all_regex_fn(&out, &re_strip, |_, _| String::new());
+            }
+        } else {
+            if let Ok(re_titled) = Regex::with_flags(
+                r"<statusdata>\s*(?:📖\s*)?([^\r\n<]+)\r?\n((?:(?!<details\b|</statusdata>)[\s\S])+?)\s*</statusdata>\s*",
+                "i",
+            ) {
+                out = replace_all_regex_fn(&out, &re_titled, |src, m| {
+                    let title = m
+                        .group(1)
+                        .and_then(|r| src.get(r))
+                        .unwrap_or("")
+                        .trim();
+                    let body = m.group(2).and_then(|r| src.get(r)).unwrap_or("");
+                    let norm_body = normalize_leave_hud_body(body);
+                    format!(
+                        "<details class=\"leave-hud-card\"><summary>📖 {}</summary><div class=\"leave-hud-body\">{}</div></details>",
+                        escape_html_basic(title),
+                        escape_html_basic(norm_body.trim())
+                    )
+                });
+            }
+            if let Ok(re_plain) = Regex::with_flags(
+                r"<statusdata>((?:(?!<details\b|</statusdata>)[\s\S])*?)</statusdata>\s*",
+                "i",
+            ) {
+                out = replace_all_regex_fn(&out, &re_plain, |src, m| {
+                    let body = m.group(1).and_then(|r| src.get(r)).unwrap_or("");
+                    let norm_body = normalize_leave_hud_body(body);
+                    let trimmed = norm_body.trim();
+                    if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "<details class=\"leave-hud-card\"><summary>📖 Leave HUD</summary><div class=\"leave-hud-body\">{}</div></details>",
+                            escape_html_basic(trimmed)
+                        )
+                    }
+                });
+            }
+        }
+    }
+
+    if out.to_ascii_lowercase().contains("<ooc>") {
+        if let Ok(re_ooc) = Regex::with_flags(r"<ooc>([\s\S]*?)</ooc>\s*", "i") {
+            out = replace_all_regex_fn(&out, &re_ooc, |src, m| {
+                let inner = m.group(1).and_then(|r| src.get(r)).unwrap_or("");
+                format!(
+                    "<div class=\"leave-ooc-card\"><div class=\"leave-ooc-badge\">🍃 OOC</div><div style=\"white-space:pre-line;\">{}</div></div>",
+                    escape_html_basic(inner)
+                )
+            });
+        }
+    }
+
+    let show_thought = global_vars
+        .get("toggle_thought_display")
+        .or_else(|| global_vars.get("thought_display"))
+        .map(|s| s.trim())
+        == Some("1");
+    if show_thought && out.contains('<') {
+        if let Ok(re_think) = Regex::with_flags(
+            r"<(thinking|thoughts?|think)\b[^>]*>([\s\S]*?)</\1>\s*",
+            "i",
+        ) {
+            out = replace_all_regex_fn(&out, &re_think, |src, m| {
+                let inner = m.group(2).and_then(|r| src.get(r)).unwrap_or("");
+                format!(
+                    "<details class=\"leave-thought-box\"><summary>💭 생각의 사슬</summary><div class=\"leave-thought-body\">{}</div></details>",
+                    escape_html_basic(inner)
+                )
+            });
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,5 +871,22 @@ mod tests {
                 json!({ "role": "user", "content": "true" }),
             ]
         );
+    }
+
+    #[test]
+    fn leave_display_compat_renders_statusdata_ooc_and_thought_cards() {
+        let mut vars = HashMap::new();
+        vars.insert("toggle_thought_display".into(), "1".into());
+        let src = "<thinking>내부 추론</thinking>\n“커피요.”\n\n<statusdata>\n📖 Leave HUD · 2026.11.05\n• 얽결: 호기심\n</statusdata>\n\n<img class=\"msg-img\" src=\"a1.png\" />\n<ooc>노트</ooc>";
+        let rendered = apply_leave_preset_display_compat(src, &vars);
+        assert!(rendered.contains("<details class=\"leave-thought-box\"><summary>💭 생각의 사슬</summary><div class=\"leave-thought-body\">내부 추론</div></details>"));
+        assert!(rendered.contains("<details class=\"leave-hud-card\"><summary>📖 Leave HUD · 2026.11.05</summary><div class=\"leave-hud-body\">• 억결: 호기심</div></details>"));
+        assert!(rendered.contains("<img class=\"msg-img\" src=\"a1.png\" />"));
+        assert!(rendered.contains("<div class=\"leave-ooc-card\">"));
+
+        vars.insert("toggle_state_tracker".into(), "2".into());
+        let stripped = apply_leave_preset_display_compat(src, &vars);
+        assert!(!stripped.contains("leave-hud-card"));
+        assert!(!stripped.contains("<statusdata>"));
     }
 }

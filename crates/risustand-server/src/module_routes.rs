@@ -1101,7 +1101,9 @@ pub async fn post_triggers_run(
             if use_plugins {
                 state.plugins.end_turn(false).await;
             }
+            state.modules.invalidate_display_cache().await;
             state.wait_for_snapshot_bump(prev_snap_ver, 260).await;
+            refresh_display_snapshot(&state).await;
             let rt = state.runtime.read().await;
             let light_snap = if rt.snapshot.is_object() {
                 Some(to_light_client_snapshot(&rt.snapshot))

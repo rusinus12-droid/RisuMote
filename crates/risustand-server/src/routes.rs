@@ -841,7 +841,10 @@ async fn post_pc_poll(
     if let Some(seq) = rebuild_seq {
         state.plugins.invalidate_read_cache().await;
         let st_bg = state.clone();
-        let mut jh = tokio::spawn(async move { rebuild_displayed_snapshot(&st_bg, seq).await });
+        let mut jh = tokio::spawn(async move {
+            let _running = st_bg.surface_refresh.running.lock().await;
+            rebuild_displayed_snapshot(&st_bg, seq).await
+        });
         let timed_out_res = tokio::select! {
             res = &mut jh => Some(res),
             _ = tokio::time::sleep(Duration::from_millis(4500)) => None,

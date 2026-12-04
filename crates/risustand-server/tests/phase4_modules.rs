@@ -682,3 +682,130 @@ end)
     rpc.abort();
     h.abort();
 }
+
+#[tokio::test]
+async fn display_lua_resolves_char_global_lore_css_raw_img_eq_and_preserves_leave_hud() {
+    let dir = temp_test_dir("rs_p4_sr_disp");
+    let _cleanup = DirCleanup(dir.clone());
+    let token = "tok-p4-sr-disp";
+    let (base, _state, h) = spawn_relay(&dir, token, RelayConfig::default()).await;
+    let client = Client::new();
+
+    let lua_code = r#"
+listenEdit("editDisplay", function(id, text)
+    local lbs = getLoreBooks(id, "sr_cfg")
+    local prefix = (#lbs > 0 and lbs[1].content) or "missing"
+    local out = text:gsub('<sr%-img%s+outfit="([^"]+)"%s+emotion="([^"]+)"%s+place="([^"]+)"%s*/>',
+        '<div data-cfg="' .. prefix .. '" style="background-image: url(\'{{raw::bg_corridor}}\')"><img="%1_%2"></div>')
+    out = out:gsub('<sr%-status[^>]*/>', '')
+    return out
+end)
+"#;
+    let full_char = json!({
+        "chaId": "c-sr",
+        "name": "세령, 휴학 중",
+        "additionalAssets": [
+            ["denim_smile", "assets/denim_smile.png"],
+            ["bg_corridor", "assets/bg_corridor.png"]
+        ],
+        "globalLore": [
+            { "comment": "sr_cfg", "content": "lore_ok", "alwaysActive": false }
+        ],
+        "triggerscript": [
+            { "effect": [{ "type": "triggerlua", "code": lua_code }] }
+        ]
+    });
+    // Slim bundle intentionally omits globalLore to exercise the db.getCharacter fallback too
+    let slim_char = json!({
+        "chaId": "c-sr",
+        "name": "세령, 휴학 중",
+        "additionalAssets": [
+            ["denim_smile", "assets/denim_smile.png"],
+            ["bg_corridor", "assets/bg_corridor.png"]
+        ],
+        "triggerscript": [
+            { "effect": [{ "type": "triggerlua", "code": lua_code }] }
+        ]
+    });
+    let raw_msg = "“커피요.”\n\n<statusdata>\n📖 Leave HUD · 2026.11.05\n• 얽결: 호기심\n</statusdata>\n\n<sr-img outfit=\"denim\" emotion=\"smile\" place=\"none\"/>\n<sr-status time=\"2026-11-05 22:10\"/>";
+    let db = Arc::new(MockPcDb {
+        char_obj: Mutex::new(full_char),
+        chat_obj: Mutex::new(json!({
+            "id": "ch-sr",
+            "scriptstate": {},
+            "message": [{ "role": "char", "data": raw_msg, "chatId": "m-sr-0" }]
+        })),
+        modules: Mutex::new(vec![]),
+        display_bundle: Mutex::new(Some(json!({
+            "charObj": slim_char,
+            "modules": [],
+            "globalChatVariables": {},
+            "globalDisplayScripts": []
+        }))),
+    });
+
+    let rpc = spawn_rpc_worker(base.clone(), token, db.clone());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "catalog": {
+                "pcActiveCharIndex": 0,
+                "characters": [{ "index": 0, "chaId": "c-sr", "name": "세령, 휴학 중", "chats": [{ "index": 0, "id": "ch-sr" }] }]
+            },
+            "snapshot": {
+                "charIndex": 0, "chatIndex": 0, "chatUuid": "ch-sr", "charName": "세령, 휴학 중",
+                "totalMessages": 1,
+                "charContext": { "charId": "c-sr", "name": "세령, 휴학 중" },
+                "messages": [{ "index": 0, "role": "char", "raw": raw_msg, "html": raw_msg, "chatId": "m-sr-0" }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let st: Value = client
+        .get(format!("{base}/api/state"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let html = st["snapshot"]["messages"][0]["html"].as_str().unwrap_or("");
+    let text = st["snapshot"]["messages"][0]["text"].as_str().unwrap_or("");
+    let imgs = st["snapshot"]["messages"][0]["images"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    assert!(
+        html.contains("data-cfg=\"lore_ok\""),
+        "char globalLore must be visible to Lua editDisplay: {html}"
+    );
+    assert!(
+        html.contains("background-image: url('/api/asset/"),
+        "CSS url({{{{raw::...}}}}) must resolve to /api/asset/: {html}"
+    );
+    assert!(
+        html.contains("<img class=\"msg-img\" src=\"/api/asset/"),
+        "<img=\"...\"> shorthand must resolve to <img class=\"msg-img\" src=\"/api/asset/...\" />: {html}"
+    );
+    assert!(
+        html.contains("<details class=\"leave-hud-card\">") && html.contains("• 억결: 호기심"),
+        "Leave <statusdata> HUD card and 억결 normalization must be preserved after Lua editDisplay: {html}"
+    );
+    assert!(!html.contains("<sr-img") && !html.contains("<sr-status"));
+    assert_eq!(
+        imgs.len(),
+        2,
+        "both CSS background and <img> assets must be recorded in images"
+    );
+    assert_eq!(text, "“커피요.”");
+
+    rpc.abort();
+    h.abort();
+}

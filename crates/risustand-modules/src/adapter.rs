@@ -12,8 +12,8 @@ use crate::lua_runtime::{
     run_cbs_on_ctx, run_edit_handlers, run_trigger_call, ActiveTurnCtx, EngineHolder, PromptState,
 };
 use crate::regex_scripts::{
-    apply_toggle_syntax_defaults, assign_both_toggle_keys, build_asset_path_index,
-    collect_trigger_lua_entries, run_regex_scripts, value_to_string,
+    apply_leave_preset_display_compat, apply_toggle_syntax_defaults, assign_both_toggle_keys,
+    build_asset_path_index, collect_trigger_lua_entries, run_regex_scripts, value_to_string,
 };
 use crate::types::{
     DisplayLuaResult, InteractionOptions, InteractionResult, ManualTriggerOptions,
@@ -1052,26 +1052,50 @@ impl ModuleAdapter {
                 .iter()
                 .any(|e| e.code.to_ascii_lowercase().contains("listenedit"));
 
-            let needs_lore = has_lua_edit_display
+            let lua_reads_lore = has_lua_edit_display
                 && entries.iter().any(|e| {
                     e.code.contains("getLoreBooks")
                         || e.code.contains("loadLoreBooks")
                         || e.code.contains("getPriorityLoreBook")
-                })
+                });
+            let needs_mod_lore = lua_reads_lore
                 && mods
                     .iter()
                     .any(|m| !m.get("lorebook").is_some_and(Value::is_array));
+            let needs_char_lore = lua_reads_lore
+                && !char_obj
+                    .as_ref()
+                    .and_then(|c| c.get("globalLore"))
+                    .is_some_and(Value::is_array);
 
-            if needs_lore {
-                if let Ok(full) = self
-                    .host
-                    .rpc_invoke(
-                        "db.getActiveModules",
-                        vec![json!(c_idx), json!(ch_idx)],
-                        10_000,
-                    )
-                    .await
-                {
+            if needs_mod_lore || needs_char_lore {
+                let (full_mod_res, full_char_res) = tokio::join!(
+                    async {
+                        if needs_mod_lore {
+                            self.host
+                                .rpc_invoke(
+                                    "db.getActiveModules",
+                                    vec![json!(c_idx), json!(ch_idx)],
+                                    10_000,
+                                )
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if needs_char_lore {
+                            self.host
+                                .rpc_invoke("db.getCharacter", vec![json!(c_idx)], 10_000)
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        }
+                    }
+                );
+                if let Some(full) = full_mod_res {
                     let mut by_id: HashMap<String, Value> = HashMap::new();
                     if let Some(fmods) = full.get("modules").and_then(Value::as_array) {
                         for fm in fmods {
@@ -1090,6 +1114,13 @@ impl ModuleAdapter {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                if let Some(full_ch) = full_char_res {
+                    if let Some(gl) = full_ch.get("globalLore").filter(|v| v.is_array()) {
+                        if let Some(ch_mut) = char_obj.as_mut().and_then(Value::as_object_mut) {
+                            ch_mut.insert("globalLore".into(), gl.clone());
                         }
                     }
                 }
@@ -1331,14 +1362,30 @@ impl ModuleAdapter {
             if transformed == source {
                 continue;
             }
-            let final_html = if raw_opt.is_some_and(|s| !s.is_empty()) {
-                run_regex_scripts("editdisplay", transformed, &display_scripts, |t| {
+            let mut final_html = if raw_opt.is_some_and(|s| !s.is_empty()) {
+                let after_regex =
+                    run_regex_scripts("editdisplay", transformed, &display_scripts, |t| {
+                        let mut ctx = self.active_ctx.lock().expect("active_ctx lock");
+                        run_cbs_on_ctx(&mut ctx, t, Some(msg_index as isize), Some(last_msg_id))
+                    });
+                if after_regex.contains("{{") && after_regex.contains("}}") {
                     let mut ctx = self.active_ctx.lock().expect("active_ctx lock");
-                    run_cbs_on_ctx(&mut ctx, t, Some(msg_index as isize), Some(last_msg_id))
-                })
+                    run_cbs_on_ctx(
+                        &mut ctx,
+                        &after_regex,
+                        Some(msg_index as isize),
+                        Some(last_msg_id),
+                    )
+                } else {
+                    after_regex
+                }
             } else {
                 transformed.to_string()
             };
+            {
+                let ctx = self.active_ctx.lock().expect("active_ctx lock");
+                final_html = apply_leave_preset_display_compat(&final_html, &ctx.global_vars);
+            }
             let existing_html = m.get("html").and_then(Value::as_str).unwrap_or("");
             if final_html != existing_html {
                 html_by_index.insert(msg_index, final_html);
