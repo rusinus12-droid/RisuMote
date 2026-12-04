@@ -525,6 +525,41 @@ pub fn normalize_leave_hud_labels(text: &str) -> String {
 /// Deduplicates repeated trailing character-card status lines after `<statusdata>`
 /// while normalizing Leave HUD slot labels and preserving any trailing Hayaku/Araya memory packet verbatim.
 pub fn dedupe_trailing_status_lines(text: &str) -> String {
+    dedupe_trailing_status_lines_with_inline_tags(text, &BTreeSet::new())
+}
+
+fn is_inline_media_or_tag_line(trimmed: &str, inline_tags: &BTreeSet<String>) -> bool {
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return false;
+    }
+    let std_media_re = Regex::with_flags(
+        r"^(?:<img\b[^>]*>|\{\{(?:img|asset|image|emotion|inlay|inlayed|raw|path)::[^}]+\}\}|!\[[^\]]*\]\([^)]+\))$",
+        "i",
+    )
+    .expect("re");
+    if std_media_re.find(trimmed).is_some() {
+        return true;
+    }
+    if inline_tags.is_empty() || !trimmed.starts_with('<') || !trimmed.ends_with('>') {
+        return false;
+    }
+    let tag_re = Regex::new(r"^<([a-zA-Z][a-zA-Z0-9_-]*)(?=[\s>/])[^>]*>$").expect("re");
+    if let Some(m) = tag_re.find(trimmed) {
+        if let Some(r) = m.group(1) {
+            let name = trimmed[r].to_ascii_lowercase();
+            return inline_tags.contains(&name);
+        }
+    }
+    false
+}
+
+/// Variant of `dedupe_trailing_status_lines` that also hoists any misplaced post-`</statusdata>`
+/// inline visual directives (standard media tokens or prompt-inferred inline tag names, regardless
+/// of tag naming convention) back above `<statusdata>`.
+pub fn dedupe_trailing_status_lines_with_inline_tags(
+    text: &str,
+    inline_tags: &BTreeSet<String>,
+) -> String {
     if text.is_empty() {
         return String::new();
     }
@@ -568,10 +603,15 @@ pub fn dedupe_trailing_status_lines(text: &str) -> String {
     let head_lines = &lines[..footer_start_line];
     let tail_lines = &lines[footer_start_line..];
     let mut seen_status = BTreeSet::new();
+    let mut hoisted_pics: Vec<String> = Vec::new();
     let mut cleaned_tail: Vec<String> = Vec::new();
     for line in tail_lines {
         let tr = line.trim();
         if last_close_idx.is_some() && tr.eq_ignore_ascii_case("</statusdata>") {
+            continue;
+        }
+        if last_close_idx.is_some() && is_inline_media_or_tag_line(tr, inline_tags) {
+            hoisted_pics.push(tr.to_string());
             continue;
         }
         if is_card_status_line(tr) {
@@ -587,7 +627,24 @@ pub fn dedupe_trailing_status_lines(text: &str) -> String {
     let merged_tail_raw = cleaned_tail.join("\n");
     let merged_tail = merged_tail_raw.trim();
     let merged_head_raw = head_lines.join("\n");
-    let merged_head = merged_head_raw.trim_end();
+    let mut merged_head = merged_head_raw.trim_end().to_string();
+    if !hoisted_pics.is_empty() {
+        let pic_block = hoisted_pics.join("\n");
+        let head_lower = merged_head.to_ascii_lowercase();
+        if let Some(open_idx) = head_lower.rfind("<statusdata") {
+            let before_hud = merged_head[..open_idx].trim_end();
+            let hud_and_after = &merged_head[open_idx..];
+            merged_head = if before_hud.is_empty() {
+                format!("{pic_block}\n\n{hud_and_after}")
+            } else {
+                format!("{before_hud}\n\n{pic_block}\n\n{hud_and_after}")
+            };
+        } else if merged_head.is_empty() {
+            merged_head = pic_block;
+        } else {
+            merged_head = format!("{merged_head}\n\n{pic_block}");
+        }
+    }
     let combined_body = if !merged_tail.is_empty() {
         if !merged_head.is_empty() {
             format!("{merged_head}\n\n{merged_tail}")
@@ -595,7 +652,7 @@ pub fn dedupe_trailing_status_lines(text: &str) -> String {
             merged_tail.to_string()
         }
     } else {
-        merged_head.to_string()
+        merged_head
     };
 
     if packet_tail.is_empty() {
@@ -668,6 +725,17 @@ mod tests {
         let expected = "봄이가 얽결에 대답했다.\n• 얽결: 본문 문장\n\n<statusdata>\n📖 Leave HUD · 2026.05.12 (4일차)\n• 억결: A\n- 억결: B\n</statusdata>";
         assert_eq!(normalize_leave_hud_labels(input), expected);
         assert_eq!(dedupe_trailing_status_lines(input), expected);
+    }
+
+    #[test]
+    fn hoists_misplaced_post_hud_inline_directives_above_statusdata_independently_of_tag_name() {
+        let inline_tags = BTreeSet::from(["aurora_frame".to_string()]);
+        let input = "“이름이요.”\n\n<statusdata>\n📖 Leave HUD · 2026.11.05\n• 억결: 호기심\n</statusdata>\n\n<aurora_frame outfit=\"denim\" mood=\"curious\"/>\n<aurora_log time=\"2026-11-05 22:14\"/>";
+        let out = dedupe_trailing_status_lines_with_inline_tags(input, &inline_tags);
+        assert_eq!(
+            out,
+            "“이름이요.”\n\n<aurora_frame outfit=\"denim\" mood=\"curious\"/>\n\n<statusdata>\n📖 Leave HUD · 2026.11.05\n• 억결: 호기심\n</statusdata>\n\n<aurora_log time=\"2026-11-05 22:14\"/>"
+        );
     }
 
     #[test]

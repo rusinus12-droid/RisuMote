@@ -20,6 +20,7 @@ use risustand_core::security::{
     safe_token_equal,
 };
 use risustand_media::{normalize_image_gen_config, normalize_tts_config};
+use risustand_prompt::sanitize_araya_openai_messages;
 use risustand_router::llm::{call_llm_non_stream, start_openai_passthrough, LlmCallOptions};
 use risustand_router::logs::REQUEST_LOG_MAX;
 use risustand_router::messages::{
@@ -190,7 +191,8 @@ pub(crate) async fn post_v1_chat_completions(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let messages = apply_prompt_override(&raw_msgs, &profile);
+    let sanitized_msgs = sanitize_araya_openai_messages(&raw_msgs);
+    let messages = apply_prompt_override(&sanitized_msgs, &profile);
     let want_stream = req_body
         .get("stream")
         .and_then(|v| v.as_bool())

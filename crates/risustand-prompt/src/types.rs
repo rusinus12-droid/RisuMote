@@ -423,6 +423,24 @@ pub struct ForeignLanguageLeaks {
     pub all_leaks: Vec<String>,
 }
 
+/// Result of stripping a leading user-input shadow echo from an assistant reply.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShadowSanitizeResult {
+    pub text: String,
+    pub removed_chars: usize,
+    pub removed_lines: usize,
+}
+
+/// Result of evaluating recent assistant turns for repetitive openings, sentences, and reaction loops.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PatternGuardResult {
+    pub prompt: String,
+    pub score: usize,
+    pub flagged_cliches: Vec<String>,
+    pub banned_phrases: Vec<String>,
+    pub variation_hint: String,
+}
+
 /// Standalone OOC prompt builder input.
 #[derive(Debug, Clone, Default)]
 pub struct StandaloneOocInput<'a> {

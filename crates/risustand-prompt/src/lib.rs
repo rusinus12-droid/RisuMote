@@ -20,14 +20,23 @@ pub use cbs::{
     parse_preset_default_toggles, slice_chat_range, CbsChatItem, CbsContext,
 };
 pub use guards::{
-    append_two_pass_polish_directive, audit_draft_with_deterministic_guards,
+    append_two_pass_polish_directive, audit_draft_secret_knowledge_leaks,
+    audit_draft_with_deterministic_guards, build_pattern_guard_from_history,
     build_two_pass_draft_messages, build_two_pass_foreign_leak_repair_messages,
     detect_foreign_language_leaks_in_korean_prose, detect_leave_model_adapter_code,
-    extract_terminal_scene_tail, has_active_status_data_contract, lookup_asset_token_with_fallback,
-    normalize_chat_obj_messages_for_history, normalize_post_chat_bot_injections,
-    preset_defines_toggle, preset_supports_native_ooc_toggle, prune_stale_araya_pending_hooks,
-    reconcile_leave_hayaku_footer_contract, restore_sliding_stripped_assistant_tags,
-    select_cache_friendly_history, DeterministicAuditOptions,
+    detect_narrator_diagnostic_formula, extract_terminal_scene_tail,
+    has_active_status_data_contract, infer_inline_story_tag_names_from_prompt,
+    is_leave_prose_polish_disabled, is_narrative_meta_planning_response,
+    isolate_araya_scene_entities,
+    lookup_asset_token_with_fallback, normalize_after_request_counter_spacing,
+    normalize_chat_obj_messages_for_history, normalize_korean_entity_particles,
+    normalize_post_chat_bot_injections, preset_defines_toggle, preset_supports_native_ooc_toggle,
+    prune_stale_araya_pending_hooks, redact_visible_secret_markup,
+    reconcile_leave_hayaku_footer_contract, repair_korean_narrative_spacing,
+    restore_sliding_stripped_assistant_tags, sanitize_araya_openai_messages,
+    sanitize_assistant_output, sanitize_assistant_output_with_entities,
+    select_cache_friendly_history, strip_leading_dialogue_shadow, strip_visible_reasoning_leak,
+    DeterministicAuditOptions,
 };
 pub use lorebook::{
     evaluate_lorebook_entries, expand_identity_cbs, is_dynamic_lore_content, is_module_lore_entry,
@@ -36,7 +45,8 @@ pub use lorebook::{
     LoreForceState,
 };
 pub use ooc::{
-    build_ooc_auto_title, dedupe_trailing_status_lines, extract_legacy_ooc_turns,
+    build_ooc_auto_title, dedupe_trailing_status_lines,
+    dedupe_trailing_status_lines_with_inline_tags, extract_legacy_ooc_turns,
     extract_ooc_inner_text, filter_ooc_turns_from_history, format_recent_ooc_thread_block,
     format_selected_ooc_context_block, is_ooc_assistant_message, is_ooc_mode_active_from_vars,
     normalize_leave_hud_labels, strip_aux_blocks_from_prose, strip_ooc_blocks_from_text,
@@ -45,6 +55,7 @@ pub use ooc::{
 };
 pub use types::{
     CharContext, CustomToggleBlock, DepthPrompt, DirectPromptInput, DraftAuditIssue,
-    DraftAuditResult, ForeignLanguageLeaks, ManualPresetToggle, PresetData, PresetTemplateItem,
-    PromptMessage, PromptSnapshot, StandaloneOocInput, TwoPassDraftInput,
+    DraftAuditResult, ForeignLanguageLeaks, ManualPresetToggle, PatternGuardResult, PresetData,
+    PresetTemplateItem, PromptMessage, PromptSnapshot, ShadowSanitizeResult, StandaloneOocInput,
+    TwoPassDraftInput,
 };

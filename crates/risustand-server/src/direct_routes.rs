@@ -14,20 +14,24 @@ use risustand_core::config::{
 use risustand_core::journal::hash_chat_msg_digest;
 use risustand_modules::TurnPrepOptions;
 use risustand_prompt::{
-    append_two_pass_polish_directive, audit_draft_with_deterministic_guards,
-    build_direct_prompt_messages, build_ooc_auto_title, build_standalone_ooc_prompt_messages,
-    build_two_pass_draft_messages, build_two_pass_foreign_leak_repair_messages,
-    dedupe_trailing_status_lines, detect_foreign_language_leaks_in_korean_prose,
-    extract_legacy_ooc_turns, extract_ooc_inner_text, extract_terminal_scene_tail,
-    filter_ooc_turns_from_history, get_lore_char_key_from_snap, has_active_status_data_contract,
-    is_module_lore_entry, is_ooc_mode_active_from_vars, normalize_post_chat_bot_injections,
-    parse_lore_decorators, preset_supports_native_ooc_toggle, prune_stale_araya_pending_hooks,
+    append_two_pass_polish_directive, audit_draft_secret_knowledge_leaks,
+    audit_draft_with_deterministic_guards, build_direct_prompt_messages, build_ooc_auto_title,
+    build_standalone_ooc_prompt_messages, build_two_pass_draft_messages,
+    build_two_pass_foreign_leak_repair_messages, dedupe_trailing_status_lines_with_inline_tags,
+    detect_foreign_language_leaks_in_korean_prose, extract_legacy_ooc_turns,
+    extract_ooc_inner_text, extract_terminal_scene_tail, filter_ooc_turns_from_history,
+    get_lore_char_key_from_snap, has_active_status_data_contract,
+    infer_inline_story_tag_names_from_prompt, is_leave_prose_polish_disabled,
+    is_module_lore_entry, is_ooc_mode_active_from_vars,
+    isolate_araya_scene_entities, normalize_post_chat_bot_injections, parse_lore_decorators,
+    preset_supports_native_ooc_toggle, prune_stale_araya_pending_hooks,
     reconcile_leave_hayaku_footer_contract, resolve_effective_intimate_asset_mode,
     resolve_effective_toggle_vars, resolve_effective_writing_rp_mode,
-    restore_sliding_stripped_assistant_tags, select_cache_friendly_history,
-    select_source_history_for_turn, ChatHistoryMessage, DeterministicAuditOptions,
-    DirectPromptInput, LoreDecorators, LoreEntry, ManualPresetToggle, OocThreadEntry, PresetData,
-    PromptMessage, PromptSnapshot, StandaloneOocInput, TwoPassDraftInput,
+    restore_sliding_stripped_assistant_tags, sanitize_assistant_output_with_entities,
+    select_cache_friendly_history, select_source_history_for_turn, strip_aux_blocks_from_prose,
+    ChatHistoryMessage, DeterministicAuditOptions, DirectPromptInput, LoreDecorators, LoreEntry,
+    ManualPresetToggle, OocThreadEntry, PresetData, PromptMessage, PromptSnapshot,
+    StandaloneOocInput, TwoPassDraftInput,
 };
 use risustand_router::llm::{call_llm_non_stream, LlmCallOptions, LlmCallResult};
 use risustand_router::messages::{apply_prompt_override, compute_ua_turn_stats};
@@ -293,7 +297,7 @@ async fn execute_direct_model_turn(
             }
         }
         let registered_assets = collect_registered_asset_names(args.snap_val);
-        let audit = audit_draft_with_deterministic_guards(
+        let mut audit = audit_draft_with_deterministic_guards(
             &draft_res.text,
             &DeterministicAuditOptions {
                 prev_assistant_text: &terminal_tail,
@@ -304,6 +308,29 @@ async fn execute_direct_model_turn(
                 registered_assets: Some(&registered_assets),
             },
         );
+        if is_leave_prose_polish_disabled(&final_typed_pre_polish) {
+            audit.issues.retain(|i| {
+                i.code != "crutch_adverb_overuse" && i.code != "diagnostic_formula_leak"
+            });
+            audit.ok = audit.issues.is_empty();
+        }
+        if !audit.issues.iter().any(|i| i.code == "secret_knowledge_leak") {
+            let prompt_secret_sources: Vec<&str> = final_typed_pre_polish
+                .iter()
+                .map(|m| m.content.as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let visible_draft_for_secret = strip_aux_blocks_from_prose(&draft_res.text);
+            if let Some(sec_issue) = audit_draft_secret_knowledge_leaks(
+                &visible_draft_for_secret,
+                &prompt_secret_sources,
+                &eff_audit_user,
+                persona_name,
+            ) {
+                audit.issues.push(sec_issue);
+                audit.ok = false;
+            }
+        }
         let final_typed: Vec<PromptMessage> = outgoing_json
             .iter()
             .filter_map(|v| serde_json::from_value::<PromptMessage>(v.clone()).ok())
@@ -315,13 +342,14 @@ async fn execute_direct_model_turn(
             Some(&audit),
             Some(expect_status_data),
             is_korean_output,
+            is_rp_mode,
         );
         outgoing_json = polished.iter().map(PromptMessage::to_json).collect();
     }
 
     let intercept_body = build_body_intercepter(state).await;
 
-    let final_res = call_non_stream_cancellable(
+    let mut final_res = call_non_stream_cancellable(
         state,
         cancel_rx,
         args.profile,
@@ -348,15 +376,23 @@ async fn execute_direct_model_turn(
     )
     .await?;
 
-    if is_two_pass && is_korean_output && !final_res.text.is_empty() {
-        let mut audit_user_final = args.user_text.trim().to_string();
-        if audit_user_final.is_empty() {
-            if let Some(last_hist) = args.history_messages.last() {
-                if last_hist.role == "user" {
-                    audit_user_final = last_hist.body_raw().trim().to_string();
-                }
+    let mut audit_user_final = args.user_text.trim().to_string();
+    if audit_user_final.is_empty() {
+        if let Some(last_hist) = args.history_messages.last() {
+            if last_hist.role == "user" {
+                audit_user_final = last_hist.body_raw().trim().to_string();
             }
         }
+    }
+    if !final_res.text.is_empty() {
+        final_res.text = sanitize_assistant_output_with_entities(
+            &final_res.text,
+            &audit_user_final,
+            &[char_name, persona_name],
+        );
+    }
+
+    if is_two_pass && is_korean_output && !final_res.text.is_empty() {
         let pass2_leaks = detect_foreign_language_leaks_in_korean_prose(
             &final_res.text,
             &audit_user_final,
@@ -430,7 +466,11 @@ async fn execute_direct_model_turn(
                     );
                     if post_leaks.all_leaks.len() < pass2_leaks.all_leaks.len() {
                         return Ok(LlmCallResult {
-                            text: repair_res.text,
+                            text: sanitize_assistant_output_with_entities(
+                                &repair_res.text,
+                                &audit_user_final,
+                                &[char_name, persona_name],
+                            ),
                             ..final_res
                         });
                     }
@@ -598,7 +638,8 @@ async fn prepare_prompt_messages_pre_plugin(
 fn finalize_prompt_messages_post_plugin(raw_json: &[Value]) -> Vec<PromptMessage> {
     let typed: Vec<PromptMessage> = raw_json.iter().map(json_to_prompt_message).collect();
     let pruned = prune_stale_araya_pending_hooks(&typed);
-    reconcile_leave_hayaku_footer_contract(&pruned)
+    let isolated = isolate_araya_scene_entities(&pruned);
+    reconcile_leave_hayaku_footer_contract(&isolated)
 }
 
 async fn build_final_direct_messages(
@@ -856,7 +897,7 @@ async fn run_direct_remote_chat(
             ooc_thread_entries: &[],
         });
 
-        let (_msgs, final_json) = build_final_direct_messages(
+        let (post_msgs, final_json) = build_final_direct_messages(
             &state,
             built_msgs,
             &staged_id,
@@ -866,6 +907,7 @@ async fn run_direct_remote_chat(
             &profile,
         )
         .await;
+        let inline_tags = infer_inline_story_tag_names_from_prompt(&post_msgs);
 
         let result = execute_direct_model_turn(
             &state,
@@ -902,7 +944,25 @@ async fn run_direct_remote_chat(
             .as_str()
             .map(str::to_string)
             .unwrap_or(raw_reply_text);
-        let mut final_reply = dedupe_trailing_status_lines(&edited_reply);
+        let turn_char_name = prompt_snap
+            .char_context
+            .as_ref()
+            .map(|c| c.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(prompt_snap.char_name.as_str());
+        let turn_persona_name = prompt_snap
+            .char_context
+            .as_ref()
+            .map(|c| c.persona_name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("User");
+        let sanitized_reply = sanitize_assistant_output_with_entities(
+            &edited_reply,
+            &user_text,
+            &[turn_char_name, turn_persona_name],
+        );
+        let mut final_reply =
+            dedupe_trailing_status_lines_with_inline_tags(&sanitized_reply, &inline_tags);
         if *cancel_rx.borrow() {
             return Err(DirectTurnError::Cancelled);
         }
@@ -1052,6 +1112,9 @@ async fn run_direct_remote_chat(
         state.plugins.end_turn(false).await;
     }
     state.modules.end_turn().await;
+    if res.is_ok() {
+        crate::module_routes::refresh_display_snapshot(&state).await;
+    }
     finish_direct_run(&state, &run_id, "chat", res, None).await;
 }
 
@@ -1150,9 +1213,7 @@ async fn run_direct_remote_reroll(
             chat_obj_opt = Some(chat);
         }
 
-        let before_idx = if saved_reroll_tail.is_some() {
-            None
-        } else if msg_index >= 0 {
+        let before_idx = if msg_index >= 0 {
             Some(msg_index as usize)
         } else {
             None
@@ -1220,9 +1281,10 @@ async fn run_direct_remote_reroll(
             ooc_thread_entries: &[],
         });
 
-        let (_msgs, final_json) =
+        let (post_msgs, final_json) =
             build_final_direct_messages(&state, built_msgs, "", "", true, use_plugins, &profile)
                 .await;
+        let inline_tags = infer_inline_story_tag_names_from_prompt(&post_msgs);
 
         let result = execute_direct_model_turn(
             &state,
@@ -1259,7 +1321,30 @@ async fn run_direct_remote_reroll(
             .as_str()
             .map(str::to_string)
             .unwrap_or(raw_reply_text);
-        let mut final_reply = dedupe_trailing_status_lines(&edited_reply);
+        let reroll_user_text = prior
+            .last()
+            .filter(|m| m.role == "user")
+            .map(|m| m.body_raw())
+            .unwrap_or("");
+        let reroll_char_name = prompt_snap
+            .char_context
+            .as_ref()
+            .map(|c| c.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(prompt_snap.char_name.as_str());
+        let reroll_persona_name = prompt_snap
+            .char_context
+            .as_ref()
+            .map(|c| c.persona_name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("User");
+        let sanitized_reply = sanitize_assistant_output_with_entities(
+            &edited_reply,
+            reroll_user_text,
+            &[reroll_char_name, reroll_persona_name],
+        );
+        let mut final_reply =
+            dedupe_trailing_status_lines_with_inline_tags(&sanitized_reply, &inline_tags);
         if *cancel_rx.borrow() {
             return Err(DirectTurnError::Cancelled);
         }
@@ -1415,6 +1500,9 @@ async fn run_direct_remote_reroll(
         state.plugins.end_turn(false).await;
     }
     state.modules.end_turn().await;
+    if res.is_ok() {
+        crate::module_routes::refresh_display_snapshot(&state).await;
+    }
     finish_direct_run(
         &state,
         &run_id,

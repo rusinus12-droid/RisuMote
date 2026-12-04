@@ -13,6 +13,7 @@ use crate::cbs::{
 use crate::guards::{
     detect_leave_model_adapter_code, normalize_chat_obj_messages_for_history, preset_defines_toggle,
 };
+use crate::guards::build_pattern_guard_from_history;
 use crate::lorebook::{
     evaluate_lorebook_entries, expand_identity_cbs, parse_lore_decorators, regex_replace_all,
     EvaluateLorebookParams, EvaluatedLoreItem, LoreBuckets,
@@ -133,11 +134,12 @@ pub fn resolve_effective_intimate_asset_mode(
         }
     }
     let vars = resolve_effective_toggle_vars(preset, snap, remote_toggle_values);
+    // Default-ON checkbox: only an explicit "0" disables it (matches the preset's `notequal::…::0` gate).
     let sub_intimacy = vars
         .get("toggle_sub_intimacy")
         .map(|s| s.trim())
-        .unwrap_or("0")
-        == "1";
+        .unwrap_or("1")
+        != "0";
     let sub_asset = vars
         .get("toggle_sub_intimacy_asset")
         .map(|s| s.trim())
@@ -573,10 +575,23 @@ pub fn build_direct_prompt_messages(input: &DirectPromptInput<'_>) -> Vec<Prompt
     } else {
         String::new()
     };
-    let post_author_ooc_block = if !ooc_director_block.is_empty() {
-        ooc_director_block
+    let pattern_guard_block = if !is_ooc_request {
+        build_pattern_guard_from_history(input.history_messages).prompt
     } else {
-        ooc_thread_block
+        String::new()
+    };
+    let post_author_ooc_block = {
+        let base_ooc = if !ooc_director_block.is_empty() {
+            ooc_director_block
+        } else {
+            ooc_thread_block
+        };
+        match (base_ooc.is_empty(), pattern_guard_block.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => base_ooc,
+            (true, false) => pattern_guard_block,
+            (false, false) => format!("{base_ooc}\n\n{pattern_guard_block}"),
+        }
     };
 
     let Some(preset) = input.preset.filter(|p| !p.prompt_template.is_empty()) else {
@@ -1100,9 +1115,53 @@ mod tests {
             .join("\n");
         assert!(all_text.contains("서연 lives in Seoul with 민수."));
         assert!(all_text.contains("우산 챙겼어?"));
+        assert!(all_text.contains("Entity-Bound Memory & New-Character Isolation"));
+        assert!(all_text.contains("NEW-CHARACTER & OFF-SCENE ISOLATION LOCK"));
         assert!(!all_text.contains("{{char}}"));
         assert!(!all_text.contains("{{user}}"));
         assert!(msgs.iter().any(|m| m.cache_point == Some(true)));
+
+        // Verify English (1) and Japanese (2) modes emit zero Hangul characters from Leave preset
+        for lang in ["1", "2"] {
+            let en_snap = PromptSnapshot {
+                char_index: Some(0),
+                char_name: "Alice".to_string(),
+                char_context: Some(CharContext {
+                    name: "Alice".into(),
+                    desc: "{{char}} works at a cafe.".into(),
+                    persona_name: "Leo".into(),
+                    persona_prompt: "Regular visitor.".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut lang_remote = BTreeMap::new();
+            lang_remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            lang_remote.insert("toggle_writing_mode".to_string(), "1".to_string());
+            lang_remote.insert("toggle_pipeline_mode".to_string(), "2".to_string());
+            lang_remote.insert("toggle_nsfw_mode".to_string(), "3".to_string());
+            lang_remote.insert("toggle_sub_intimacy".to_string(), "1".to_string());
+            lang_remote.insert("toggle_sub_intimacy_asset".to_string(), "1".to_string());
+            let lang_msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&en_snap),
+                history_messages: &[],
+                user_text: "Hello.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&lang_remote),
+                model_name: "claude-3-7-sonnet",
+                ..Default::default()
+            });
+            let joined = lang_msgs
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                "unexpected Hangul leak in output_lang={lang}"
+            );
+        }
     }
 
     #[test]
@@ -1245,6 +1304,37 @@ mod tests {
             joined.contains("Iroha") && joined.contains("Music producer living in Tokyo."),
             "missing persona prompt"
         );
+    }
+
+    #[test]
+    fn select_source_history_excludes_rerolled_turn_when_chat_obj_truncated() {
+        let truncated_chat = serde_json::json!({
+            "message": [
+                { "role": "user", "data": "첫 인사", "chatId": "u0" },
+                { "role": "char", "data": "응답 1", "chatId": "c1" },
+                { "role": "user", "data": "과자 골라주세요", "chatId": "u2" }
+            ]
+        });
+        // Real snapshot still contains the old assistant message being rerolled at index 2 (or 3)
+        // plus an opening greeting at index -1.
+        let snap_json = serde_json::json!({
+            "charName": "세령",
+            "fmIndex": -1,
+            "messages": [
+                { "index": -1, "role": "char", "text": "오프닝", "raw": "오프닝", "isFirstMessage": true },
+                { "index": 0, "role": "user", "text": "첫 인사", "raw": "첫 인사", "chatId": "u0" },
+                { "index": 1, "role": "char", "text": "응답 1", "raw": "응답 1", "chatId": "c1" },
+                { "index": 2, "role": "user", "text": "과자 골라주세요", "raw": "과자 골라주세요", "chatId": "u2" },
+                { "index": 3, "role": "char", "text": "리롤될 이전 응답", "raw": "리롤될 이전 응답", "chatId": "c3" }
+            ]
+        });
+        let snap: PromptSnapshot = serde_json::from_value(snap_json).expect("snap deserializes");
+
+        // Reroll at msg_index = 3: truncated chat_obj has 3 messages (0,1,2) while snap has 5 (-1,0,1,2,3)
+        let selected = select_source_history_for_turn(Some(&truncated_chat), Some(&snap), Some(3));
+        let texts: Vec<&str> = selected.iter().map(|m| m.body_raw()).collect();
+        assert_eq!(texts, vec!["오프닝", "첫 인사", "응답 1", "과자 골라주세요"]);
+        assert!(!texts.contains(&"리롤될 이전 응답"));
     }
 
     #[test]
@@ -1424,33 +1514,67 @@ mod tests {
                 .join("\n")
         };
 
+        // NSFW off (default): speech physics stays, but only with non-sexual examples.
         let ko_sys = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "1")]);
-        assert!(ko_sys.contains("Deep Oral / Throat Obstruction (irrumatio"));
+        assert!(ko_sys.contains("Full Obstruction (gag"));
         assert!(ko_sys.contains("Lip-Locked Kiss"));
         assert!(ko_sys.contains("ORAL & SPEECH PHYSICS LOCK:"));
-        assert!(ko_sys.contains("목구멍 깊숙이 밀어 넣자"));
+        assert!(ko_sys.contains("재갈이 물린 채"));
+        for banned in ["irrumatio", "deepthroat", "목구멍 깊숙이", "climax vocals", "Involuntary Climax Vocalization"] {
+            assert!(!ko_sys.contains(banned), "NSFW-off build leaked `{banned}`");
+        }
         assert!(!ko_sys.contains("{{#if"));
         assert!(!ko_sys.contains("{{/if}}"));
 
+        // NSFW on: the deep-oral examples and climax vocalization come back.
+        let ko_nsfw = run_case(&[
+            ("toggle_output_lang", "0"),
+            ("toggle_pipeline_mode", "1"),
+            ("toggle_nsfw_mode", "3"),
+        ]);
+        assert!(ko_nsfw.contains("deep oral/throat insertion"));
+        assert!(ko_nsfw.contains("목구멍 깊숙이 밀어 넣자"));
+        assert!(ko_nsfw.contains("Involuntary Climax Vocalization"));
+
         let en_sys = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
         assert!(en_sys.contains("ORAL & SPEECH PHYSICS LOCK:"));
-        assert!(en_sys.contains("While thrusting deep down her throat"));
+        assert!(en_sys.contains("Gagged, she shouted clearly"));
+        assert!(!en_sys.contains("While thrusting deep down her throat"));
         assert!(
             !en_sys
                 .chars()
                 .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
             "EN Leave system messages leaked Hangul"
         );
+        let en_nsfw = run_case(&[
+            ("toggle_output_lang", "1"),
+            ("toggle_pipeline_mode", "1"),
+            ("toggle_nsfw_mode", "3"),
+        ]);
+        assert!(en_nsfw.contains("While thrusting deep down her throat"));
+        assert!(
+            !en_nsfw
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "EN NSFW Leave system messages leaked Hangul"
+        );
 
         let jp_sys = run_case(&[("toggle_output_lang", "2"), ("toggle_pipeline_mode", "1")]);
         assert!(jp_sys.contains("ORAL & SPEECH PHYSICS LOCK:"));
-        assert!(jp_sys.contains("喉奥まで押し込まれたまま"));
+        assert!(jp_sys.contains("猿ぐつわ"));
+        assert!(!jp_sys.contains("喉奥まで押し込まれたまま"));
         assert!(
             !jp_sys
                 .chars()
                 .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
             "JP Leave system messages leaked Hangul"
         );
+        let jp_nsfw = run_case(&[
+            ("toggle_output_lang", "2"),
+            ("toggle_pipeline_mode", "1"),
+            ("toggle_nsfw_mode", "3"),
+        ]);
+        assert!(jp_nsfw.contains("喉奥まで押し込まれたまま"));
 
         let off_sys = run_case(&[("toggle_sub_dialogue", "0")]);
         assert!(!off_sys.contains("ORAL & SPEECH PHYSICS LOCK:"));
@@ -1533,6 +1657,22 @@ mod tests {
                 "missing adversarial intimacy rule for lang={lang}"
             );
             assert!(
+                sys.contains("Hostile / Repulsed Target"),
+                "missing hostile target clause for lang={lang}"
+            );
+            assert!(
+                sys.contains("Vengeful / Dominant / Status-Reversal Aggressor"),
+                "missing vengeful aggressor clause for lang={lang}"
+            );
+            assert!(
+                sys.contains("diverges from mental resistance"),
+                "missing physiological reflex clause for lang={lang}"
+            );
+            assert!(
+                !sys.contains("Consent & Halt (binds every rule below)"),
+                "unexpected Consent & Halt override for lang={lang}"
+            );
+            assert!(
                 sys.contains("multi-partner/group/3P/MFM/FFM/gangbang/DP"),
                 "missing group clause in recency lock for lang={lang}"
             );
@@ -1550,6 +1690,16 @@ mod tests {
             ("toggle_sub_intimacy_asset", "0"),
         ]);
         assert!(!off_sys.contains("Group & Multi-Participant Asset Alignment"));
+
+        // Level 1 (soft) keeps staging but drops physiological mechanics and Level 2+ deep-oral/climax speech cues.
+        let l1_sys = run_case(&[("toggle_nsfw_mode", "1"), ("toggle_sub_intimacy", "1")]);
+        assert!(l1_sys.contains("[SUB-AIDE: Intimacy Staging]"));
+        assert!(l1_sys.contains("Level 1 stays with sensation and interiority"));
+        assert!(!l1_sys.contains("Individual Male Arousal Buildup & Natural Ejaculation"));
+        assert!(!l1_sys.contains("Individual Female Arousal, Erogenous Sensitivity"));
+        for l2_only in ["deep oral/throat", "Involuntary Climax Vocalization", "목구멍 깊숙이"] {
+            assert!(!l1_sys.contains(l2_only), "Level 1 leaked `{l2_only}`");
+        }
     }
 
     #[test]
@@ -1807,6 +1957,10 @@ mod tests {
             let mut remote = BTreeMap::new();
             remote.insert("toggle_writing_mode".to_string(), writing_mode.to_string());
             remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            remote.insert("toggle_pipeline_mode".to_string(), "2".to_string());
+            remote.insert("toggle_target_length".to_string(), "2".to_string());
+            remote.insert("toggle_sub_intimacy_asset".to_string(), "1".to_string());
+            remote.insert("toggle_nsfw_mode".to_string(), "2".to_string());
             let built = build_direct_prompt_messages(&DirectPromptInput {
                 preset: Some(&preset),
                 snap: Some(&snap),
@@ -1830,6 +1984,9 @@ mod tests {
         let rp_ko = run_case("0", "0");
         assert!(rp_ko.contains("Prior-Turn Impersonation Carryover Override"));
         assert!(rp_ko.contains("RP USER AGENCY LOCK:"));
+        assert!(rp_ko.contains("In RP Mode, NEVER fabricate"));
+        assert!(rp_ko.contains("RP: zero unauthored"));
+        assert!(!rp_ko.contains("NOVEL MODE LOCK:"));
         assert!(rp_ko.contains("Speaker Clarity & Anti-Ping-Pong Banter"));
         assert!(rp_ko.contains("SPEAKER CLARITY LOCK:"));
         assert!(!rp_ko.contains("{{#if"));
@@ -1838,59 +1995,115 @@ mod tests {
         // 2) Novel Mode KO (writing_mode=1, lang=0)
         let novel_ko = run_case("1", "0");
         assert!(novel_ko.contains("LEAVE NOVEL MODE"));
+        assert!(novel_ko.contains("NOVEL MODE LOCK:"));
+        assert!(novel_ko.contains("active full-cast presence (Novel:"));
         assert!(novel_ko.contains("SPEAKER CLARITY LOCK:"));
         assert!(!novel_ko.contains("RP USER AGENCY LOCK:"));
+        assert!(!novel_ko.contains("In RP Mode, NEVER fabricate"));
+        assert!(!novel_ko.contains("RP: zero unauthored"));
+        assert!(!novel_ko.contains("in RP mode, treat this as an upper ceiling"));
         assert!(!novel_ko.contains("{{#if"));
         assert!(!novel_ko.contains("{{/if}}"));
 
-        // 3) EN (lang=1) & JP (lang=2) in RP Mode -> contain both locks & ZERO Hangul in system text
+        // 3) EN (lang=1) & JP (lang=2) in both RP and Novel Mode -> contain expected locks & ZERO Hangul in system text
         for lang in ["1", "2"] {
-            // Use neutral English char/persona names so [CHARACTER] slot checks only preset Hangul leaks
-            let mut remote = BTreeMap::new();
-            remote.insert("toggle_writing_mode".to_string(), "0".to_string());
-            remote.insert("toggle_output_lang".to_string(), lang.to_string());
-            let neutral_snap = PromptSnapshot {
-                char_index: Some(0),
-                char_name: "Bomi".to_string(),
-                char_context: Some(CharContext {
-                    name: "Bomi".into(),
-                    desc: "Neighbor across the hall.".into(),
-                    persona_name: "Puding".into(),
-                    persona_prompt: "Friendly neighbor.".into(),
+            for writing_mode in ["0", "1"] {
+                // Use neutral English char/persona names so [CHARACTER] slot checks only preset Hangul leaks
+                let mut remote = BTreeMap::new();
+                remote.insert("toggle_writing_mode".to_string(), writing_mode.to_string());
+                remote.insert("toggle_output_lang".to_string(), lang.to_string());
+                remote.insert("toggle_pipeline_mode".to_string(), "2".to_string());
+                remote.insert("toggle_target_length".to_string(), "2".to_string());
+                let neutral_snap = PromptSnapshot {
+                    char_index: Some(0),
+                    char_name: "Bomi".to_string(),
+                    char_context: Some(CharContext {
+                        name: "Bomi".into(),
+                        desc: "Neighbor across the hall.".into(),
+                        persona_name: "Puding".into(),
+                        persona_prompt: "Friendly neighbor.".into(),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let neutral_history = vec![ChatHistoryMessage {
-                index: Some(0),
-                role: "char".into(),
-                raw: Some("Bomi opened her eyes.".into()),
-                chat_id: Some("c0".into()),
-                ..Default::default()
-            }];
-            let built = build_direct_prompt_messages(&DirectPromptInput {
-                preset: Some(&preset),
-                snap: Some(&neutral_snap),
-                history_messages: &neutral_history,
-                user_text: "Are you okay?",
-                staged_user_chat_id: "u1",
-                remote_toggle_values: Some(&remote),
-                config_direct_preset_id: LEAVE_PRESET_ID,
-                model_name: "deepseek-v4.1-flash:1017-cloud",
-                ..Default::default()
-            });
-            let sys = built
-                .iter()
-                .filter(|m| m.role == "system")
-                .map(|m| m.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(sys.contains("RP USER AGENCY LOCK:"));
-            assert!(sys.contains("SPEAKER CLARITY LOCK:"));
-            assert!(
-                !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
-                "lang={lang} Leave system messages leaked Hangul"
-            );
+                };
+                let neutral_history = vec![ChatHistoryMessage {
+                    index: Some(0),
+                    role: "char".into(),
+                    raw: Some("Bomi opened her eyes.".into()),
+                    chat_id: Some("c0".into()),
+                    ..Default::default()
+                }];
+                let built = build_direct_prompt_messages(&DirectPromptInput {
+                    preset: Some(&preset),
+                    snap: Some(&neutral_snap),
+                    history_messages: &neutral_history,
+                    user_text: "Are you okay?",
+                    staged_user_chat_id: "u1",
+                    remote_toggle_values: Some(&remote),
+                    config_direct_preset_id: LEAVE_PRESET_ID,
+                    model_name: "deepseek-v4.1-flash:1017-cloud",
+                    ..Default::default()
+                });
+                let sys = built
+                    .iter()
+                    .filter(|m| m.role == "system")
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if writing_mode == "0" {
+                    assert!(sys.contains("RP USER AGENCY LOCK:"));
+                    assert!(!sys.contains("NOVEL MODE LOCK:"));
+                } else {
+                    assert!(sys.contains("NOVEL MODE LOCK:"));
+                    assert!(!sys.contains("RP USER AGENCY LOCK:"));
+                }
+                assert!(sys.contains("SPEAKER CLARITY LOCK:"));
+                assert!(
+                    !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                    "lang={lang} writing_mode={writing_mode} Leave system messages leaked Hangul"
+                );
+            }
+        }
+
+        // 4) Regression check: generalized Leave preset contains none of the removed card-specific tokens
+        let removed_tokens = [
+            "◈ HBM",
+            "◈CG",
+            "[☀️][7°C]",
+            "[ MM/DD",
+            "masturbation2",
+            "breast_caress",
+            "조별과제",
+            "교복",
+            "27주",
+            "6인실",
+            "302호",
+            "11층",
+            "26층",
+        ];
+        for (label, text) in [("rp_ko", &rp_ko), ("novel_ko", &novel_ko)] {
+            for tok in removed_tokens {
+                assert!(
+                    !text.contains(tok),
+                    "{label} rendered system text still contains hardcoded token `{tok}`"
+                );
+            }
+        }
+        for item in &preset.prompt_template {
+            let item_text = item.text.as_deref().unwrap_or("");
+            let item_name = item.name.as_deref().unwrap_or("");
+            if item_name.starts_with("08-B.")
+                || item_name.starts_with("08-C.")
+                || item_name.starts_with("09-P.")
+            {
+                continue;
+            }
+            for tok in removed_tokens {
+                assert!(
+                    !item_text.contains(tok),
+                    "Leave preset item `{item_name}` still contains hardcoded token `{tok}`",
+                );
+            }
         }
     }
 
@@ -1905,7 +2118,14 @@ mod tests {
             .and_then(|v| v.as_array())
             .expect("regex array present")
             .clone();
-        let ooc_rx = &regex_arr[5];
+        let ooc_rx = regex_arr
+            .iter()
+            .find(|r| {
+                r.get("comment")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("<ooc>"))
+            })
+            .expect("Leave OOC card regex present");
         assert_eq!(ooc_rx.get("flag").and_then(|v| v.as_str()), Some("gsi"));
         assert!(ooc_rx
             .get("out")
@@ -2007,6 +2227,338 @@ mod tests {
                         .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
                     "LIB backend lang={lang} leaked Hangul"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn leave_preset_dialogue_referent_and_premise_logic_i18n() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Alice".to_string(),
+            char_context: Some(CharContext {
+                name: "Alice".into(),
+                desc: "Neighbor across the hall.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Friendly neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Alice paused near the shelf.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |pairs: &[(&str, &str)]| -> String {
+            let mut remote = BTreeMap::new();
+            for (k, v) in pairs {
+                remote.insert((*k).to_string(), (*v).to_string());
+            }
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Pick one for me.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-v4.1-flash:1017-cloud",
+                ..Default::default()
+            });
+            msgs.iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let ko_light = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "1")]);
+        assert!(ko_light.contains("Dialogue Referent, Target & Premise-Logic Clarity"));
+        assert!(ko_light.contains("취향이 까다로운"));
+        assert!(ko_light.contains("dialogue referent/premise logic"));
+        assert!(ko_light.contains("SPEAKER CLARITY LOCK:"));
+        assert!(ko_light.contains("actor, addressee/target, and experiencer"));
+
+        let ko_full = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "2")]);
+        assert!(ko_full.contains("referent/target & premise logic"));
+
+        let en_sys = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
+        assert!(en_sys.contains("Dialogue Referent, Target & Premise-Logic Clarity"));
+        assert!(en_sys.contains("picky about gifts"));
+        assert!(
+            !en_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "EN Leave system messages leaked Hangul"
+        );
+
+        let jp_sys = run_case(&[("toggle_output_lang", "2"), ("toggle_pipeline_mode", "2")]);
+        assert!(jp_sys.contains("Dialogue Referent, Target & Premise-Logic Clarity"));
+        assert!(jp_sys.contains("こだわりが強い"));
+        assert!(
+            !jp_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "JP Leave system messages leaked Hangul"
+        );
+
+        let off_sys = run_case(&[("toggle_sub_dialogue", "0")]);
+        assert!(!off_sys.contains("Dialogue Referent, Target & Premise-Logic Clarity"));
+    }
+
+    #[test]
+    fn leave_preset_prose_tone_bianca_and_polish_isolation_i18n() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Alice".to_string(),
+            char_context: Some(CharContext {
+                name: "Alice".into(),
+                desc: "Neighbor across the hall.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Friendly neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Alice paused by the door.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |pairs: &[(&str, &str)]| -> String {
+            let mut remote = BTreeMap::new();
+            for (k, v) in pairs {
+                remote.insert((*k).to_string(), (*v).to_string());
+            }
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Hello.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "claude-3-7-sonnet",
+                ..Default::default()
+            });
+            msgs.iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1) aide_prose_polish=0 must hide BOTH the prose-polish header, item 4, and Tone Authority (no orphan items)
+        let no_polish = run_case(&[("toggle_aide_prose_polish", "0")]);
+        assert!(!no_polish.contains("[LEAVE AIDE — PROSE POLISH"));
+        assert!(!no_polish.contains("4. Speaker Grounding"));
+        assert!(!no_polish.contains("4. Tone Authority Over Polish Cadence"));
+
+        let with_polish = run_case(&[("toggle_aide_prose_polish", "1")]);
+        assert!(with_polish.contains("4. Tone Authority Over Polish Cadence"));
+
+        // 1b) Null/empty toggles fall back to the preset defaults instead of half-enabling features
+        let null_vars = run_case(&[
+            ("toggle_bianca_inject", "null"),
+            ("toggle_pipeline_mode", "null"),
+            ("toggle_sub_dialogue", "null"),
+        ]);
+        assert!(!null_vars.contains("[PROSE VOICE PRIORITY"));
+        assert!(null_vars.contains("[LEAVE PROSE TONE — CHARACTER CARD / ORIGINAL VOICE (DEFAULT)]"));
+        assert!(null_vars.contains("[PROCEDURAL PIPELINE — LIGHTWEIGHT 4-STEP CHECK]"));
+        assert!(null_vars.contains("[SUB-AIDE: Dialogue & Speechcraft]"));
+
+        // 2) prose_tone=0 emits CHARACTER CARD / ORIGINAL VOICE authority + Rhythm & Paragraphing, drops PROSE TONE LOCK & "그녀는"
+        let tone0_ko = run_case(&[("toggle_output_lang", "0"), ("toggle_prose_tone", "0")]);
+        assert!(tone0_ko.contains("[LEAVE PROSE TONE — CHARACTER CARD / ORIGINAL VOICE (DEFAULT)]"));
+        assert!(tone0_ko.contains("Rhythm & Paragraphing:"));
+        assert!(!tone0_ko.contains("PROSE TONE LOCK ("));
+        assert!(!tone0_ko.contains("그녀는 대답 대신"));
+
+        // 3) prose_tone=1..4 across KO/EN/JP emit exact headers, recency PROSE TONE LOCK, and pipeline check with ZERO Hangul in EN/JP
+        let expected_headers = [
+            ("1", "[LEAVE PROSE TONE — BRISK WEB-NOVEL]", "PROSE TONE LOCK (Brisk Web-Novel):"),
+            ("2", "[LEAVE PROSE TONE — SENSORY & LYRICAL LITERARY]", "PROSE TONE LOCK (Sensory & Lyrical Literary):"),
+            ("3", "[LEAVE PROSE TONE — DRY & HARDBOILED RESTRAINT]", "PROSE TONE LOCK (Dry & Hardboiled):"),
+            ("4", "[LEAVE PROSE TONE — LIVELY LIGHT-NOVEL]", "PROSE TONE LOCK (Lively Light-Novel):"),
+        ];
+        for (tone_code, header, lock_prefix) in expected_headers {
+            for lang in ["0", "1", "2"] {
+                let sys = run_case(&[("toggle_output_lang", lang), ("toggle_prose_tone", tone_code)]);
+                assert!(sys.contains(header), "missing {header} for lang={lang}");
+                assert!(sys.contains(lock_prefix), "missing {lock_prefix} for lang={lang}");
+                assert!(sys.contains("match active prose tone"), "missing pipeline prose tone check for tone={tone_code} lang={lang}");
+                if lang == "1" || lang == "2" {
+                    assert!(
+                        !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                        "prose_tone={tone_code} lang={lang} leaked Hangul"
+                    );
+                }
+            }
+        }
+
+        // 3b) Bianca x Prose Tone separation:
+        // - Default prose_tone=0: Bianca narration register leads (while preserving card POV/pronoun structural rules)
+        // - Explicit prose_tone=1..4: User's chosen prose tone + PROSE TONE LOCK apply while Bianca §1/§2 narration drops out (keeping §8/§9/§10/§11)
+        for bianca in ["1", "2"] {
+            let bianca_default = run_case(&[
+                ("toggle_bianca_inject", bianca),
+                ("toggle_prose_tone", "0"),
+            ]);
+            assert!(bianca_default.contains("[PROSE VOICE PRIORITY — BIANCA NARRATION REGISTER]"));
+            assert!(bianca_default.contains("card-defined structural rules (POV, pronoun rules"));
+            assert!(!bianca_default.contains("PROSE TONE LOCK ("));
+            assert!(!bianca_default.contains("match active prose tone"));
+            if bianca == "1" {
+                assert!(bianca_default.contains("### Voice & Rhythm (§2 Core)"));
+            } else {
+                assert!(bianca_default.contains("## 1. IDENTITY (OFF-PAGE WRITER)"));
+                assert!(bianca_default.contains("## 2. NARRATION REGISTER"));
+            }
+
+            for (tone_code, header, lock_prefix) in [
+                ("1", "[LEAVE PROSE TONE — BRISK WEB-NOVEL]", "PROSE TONE LOCK (Brisk Web-Novel):"),
+                ("2", "[LEAVE PROSE TONE — SENSORY & LYRICAL LITERARY]", "PROSE TONE LOCK (Sensory & Lyrical Literary):"),
+                ("4", "[LEAVE PROSE TONE — LIVELY LIGHT-NOVEL]", "PROSE TONE LOCK (Lively Light-Novel):"),
+            ] {
+                for lang in ["0", "1", "2"] {
+                    let combo = run_case(&[
+                        ("toggle_output_lang", lang),
+                        ("toggle_bianca_inject", bianca),
+                        ("toggle_prose_tone", tone_code),
+                    ]);
+                    assert!(combo.contains(header), "bianca={bianca} tone={tone_code} missing {header}");
+                    assert!(combo.contains(lock_prefix), "bianca={bianca} tone={tone_code} missing {lock_prefix}");
+                    assert!(combo.contains("match active prose tone"), "bianca={bianca} tone={tone_code} missing pipeline tone check");
+                    assert!(
+                        combo.contains("Checks Before Committing a Scene")
+                            || combo.contains("CHECKS BEFORE COMMITTING A SCENE"),
+                        "bianca={bianca} tone={tone_code} lost §8 checks"
+                    );
+                    assert!(!combo.contains("[PROSE VOICE PRIORITY"), "bianca={bianca} tone={tone_code} kept Bianca priority");
+                    assert!(!combo.contains("### Voice & Rhythm (§2 Core)"), "bianca={bianca} tone={tone_code} kept Mode 1 §2");
+                    assert!(!combo.contains("## 1. IDENTITY (OFF-PAGE WRITER)"), "bianca={bianca} tone={tone_code} kept Mode 2 §1");
+                    assert!(!combo.contains("## 2. NARRATION REGISTER"), "bianca={bianca} tone={tone_code} kept Mode 2 §2");
+                    if lang == "1" || lang == "2" {
+                        assert!(
+                            !combo.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                            "bianca={bianca} tone={tone_code} lang={lang} leaked Hangul"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3c) Genre lens (0 off vs 1..9 active) emits recency GENRE LENS LOCK and pipeline check cleanly without EN/JP Hangul leak
+        let no_genre = run_case(&[("toggle_genre", "0"), ("toggle_pipeline_mode", "1")]);
+        assert!(!no_genre.contains("[GENRE LENS —"));
+        assert!(!no_genre.contains("GENRE LENS LOCK ("));
+        assert!(!no_genre.contains("active genre lens"));
+
+        for genre_code in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+            for pipe in ["1", "2"] {
+                for lang in ["0", "1", "2"] {
+                    let sys = run_case(&[
+                        ("toggle_genre", genre_code),
+                        ("toggle_pipeline_mode", pipe),
+                        ("toggle_output_lang", lang),
+                    ]);
+                    assert!(sys.contains("[GENRE LENS —"), "missing genre slot for genre={genre_code}");
+                    assert!(sys.contains("GENRE LENS LOCK ("), "missing recency genre lock for genre={genre_code}");
+                    assert!(sys.contains("active genre lens"), "missing pipeline genre check for genre={genre_code} pipe={pipe}");
+                    if lang == "1" || lang == "2" {
+                        assert!(
+                            !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                            "genre={genre_code} pipe={pipe} lang={lang} leaked Hangul"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4) bianca_inject=1 & 2 with nsfw_mode=0 must NOT emit adult/mature sections or explicit terms
+        for bianca in ["1", "2"] {
+            let safe_bianca = run_case(&[
+                ("toggle_output_lang", "0"),
+                ("toggle_bianca_inject", bianca),
+                ("toggle_nsfw_mode", "0"),
+            ]);
+            assert!(safe_bianca.contains("[PROSE VOICE PRIORITY — BIANCA NARRATION REGISTER]"));
+            assert!(safe_bianca.contains("Narrator Self-Explanation"));
+            assert!(!safe_bianca.contains("### Mature Material"));
+            assert!(!safe_bianca.contains("## 9. MATURE MATERIAL"));
+            assert!(!safe_bianca.contains("power exchange"));
+            assert!(!safe_bianca.contains("보지"));
+            assert!(!safe_bianca.contains("가버렷"));
+            assert!(!safe_bianca.contains("dark triumph of conquest"));
+            for sexual in ["Threshold Fade", "Boundary Erosion", "Is the intimacy sanitized", "See §9"] {
+                assert!(!safe_bianca.contains(sexual), "bianca={bianca} nsfw=0 leaked `{sexual}`");
+            }
+            for persona_only in ["## 0. THE NOTE", "Novelpia", "Scrivener", "Pitch Calibration"] {
+                assert!(!safe_bianca.contains(persona_only), "bianca={bianca} kept persona-only `{persona_only}`");
+            }
+
+            // 4b) bianca_inject=1 & 2 with nsfw_mode=1 keeps Level 1 register and hides Level 2/3 & anal/irrumatio specifics
+            let l1_bianca = run_case(&[
+                ("toggle_output_lang", "0"),
+                ("toggle_bianca_inject", bianca),
+                ("toggle_nsfw_mode", "1"),
+            ]);
+            assert!(l1_bianca.contains("Level 1"));
+            for l2_plus in ["Level 2", "Level 3", "보지", "가버렷", "irrumatio", "Anal Depiction", "~20 min"] {
+                assert!(!l1_bianca.contains(l2_plus), "bianca={bianca} nsfw=1 leaked `{l2_plus}`");
+            }
+            if bianca == "2" {
+                let l3_bianca = run_case(&[
+                    ("toggle_output_lang", "0"),
+                    ("toggle_bianca_inject", "2"),
+                    ("toggle_nsfw_mode", "3"),
+                ]);
+                assert!(l3_bianca.contains("Zero Unsolicited Hedging"));
+                assert!(l3_bianca.contains("power exchange"));
+            }
+
+            // 5) bianca_inject=1 & 2 with nsfw_mode=3 in EN & JP must emit Mature Material with ZERO Hangul/Chinese
+            for lang in ["1", "2"] {
+                let nsfw_bianca = run_case(&[
+                    ("toggle_output_lang", lang),
+                    ("toggle_bianca_inject", bianca),
+                    ("toggle_nsfw_mode", "3"),
+                ]);
+                assert!(
+                    nsfw_bianca.contains("Mature Material") || nsfw_bianca.contains("## 9. MATURE MATERIAL"),
+                    "missing mature section for bianca={bianca} lang={lang}"
+                );
+                assert!(
+                    !nsfw_bianca.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                    "bianca={bianca} lang={lang} nsfw=3 leaked Hangul"
+                );
+                if lang == "1" {
+                    assert!(!nsfw_bianca.contains("阴道"), "EN leaked Chinese");
+                }
             }
         }
     }
