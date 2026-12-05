@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="RisuStand Remote">
+  <!-- Menu icon: a phone carrying the brand mark's two signal arcs (outer arc at 60%, as in the mark). -->
+  <rect x="3.5" y="8" width="9" height="13" rx="2.2"/>
+  <path d="M7 17.8H9"/>
+  <path d="M13.5 6.47A5.5 5.5 0 0 1 17.03 10"/>
+  <path d="M14.74 2.67A9.5 9.5 0 0 1 20.83 8.76" opacity="0.6"/>
+</svg>

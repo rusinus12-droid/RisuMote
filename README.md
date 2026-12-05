@@ -42,14 +42,14 @@ RisuAI 원본 소스는 한 줄도 고치지 않습니다. 공식 **Plugin API v
 ### 1단계 — PC RisuAI에 플러그인 설치
 1. [최신 릴리즈](https://github.com/rusinus12-droid/RisuStand/releases/latest)에서 OS에 맞는 패키지(`RisuStand-x.y.z-windows-x86_64.zip`, `linux-x86_64.zip`, `macos-arm64.zip`, `macos-x86_64.zip`)를 받아 압축을 풉니다.
 2. PC RisuAI → **설정 → 플러그인 → 플러그인 추가**에서 `risustand.js`를 불러옵니다.
-3. 햄버거 메뉴(☰)에 **`📖 RisuStand 설정`**, **`📖 RisuStand 전용 뷰`**, **`📡 RisuStand 원격 접속`**이 생기면 완료입니다.
+3. 햄버거 메뉴(☰)에 RisuStand 아이콘 3개(독서대 = 설정, 두 쪽 화면 = 전용 뷰, 휴대폰 = 원격 접속)가 생기고, 설정 목록에 **`RisuStand (리수 독서대)`**와 **`RisuStand 원격 접속 (Remote)`**이 보이면 완료입니다.
 
 ### 2단계 — PC에서 중계 서버 켜기
 1. 압축을 푼 폴더에서 `01-start-risustand-remote.bat`(macOS/Linux는 `./01-start-risustand-remote.sh`) 또는 `./risustand serve`를 실행합니다.
    - 기본 포트는 `8787`이며, `04-change-risustand-port` 또는 `risustand admin port set 9000`으로 변경할 수 있습니다.
    - 토큰 관리는 `05-rotate-risustand-token` 또는 `risustand admin token --rotate`를 사용합니다.
 2. 창에 표시되는 **`Security Token`**을 복사합니다.
-3. PC RisuAI → **`📡 RisuStand 원격 접속`** → `원격 브릿지 활성화` ON, 주소 `http://127.0.0.1:8787` 및 토큰 입력 후 **저장 및 연결**을 누릅니다.
+3. PC RisuAI → 설정 → **`RisuStand 원격 접속 (Remote)`**(햄버거 메뉴의 휴대폰 아이콘도 같은 화면) → `원격 브릿지 활성화` ON, 주소 `http://127.0.0.1:8787` 및 토큰 입력 후 **저장 및 연결**을 누릅니다.
 
 ### 3단계 — Tailscale로 휴대폰 연결하기
 1. PC와 휴대폰에 [Tailscale](https://tailscale.com/download)을 설치하고 **같은 계정**으로 로그인합니다.

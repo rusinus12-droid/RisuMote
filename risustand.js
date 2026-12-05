@@ -11,6 +11,13 @@
     const RISUSTAND_VERSION = '2.0.0';
     // Brand mark glyph (source: docs/brand/risustand-mark.svg), tinted via currentColor.
     const RS_MARK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false" fill="currentColor"><g transform="translate(0 -2.5)"><g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M27.76 20.26 A6 6 0 0 1 36.24 20.26"/><path d="M24.22 16.72 A11 11 0 0 1 39.78 16.72" opacity="0.6"/></g><path d="M30.8 26.3C24.6 22.8 18.2 22.3 13 23.2V41C18.5 40.4 24.9 41.1 30.8 44.3Z"/><path d="M33.2 26.3C39.4 22.8 45.8 22.3 51 23.2V41C45.5 40.4 39.1 41.1 33.2 44.3Z"/><g fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 43.5L32 49L53.5 43.5"/><path d="M32 49V54"/><path d="M25 54H39"/></g></g></svg>';
+    // RisuAI menu icons (sources: docs/brand/risustand-icon-stand.svg, -remote.svg, -view.svg).
+    // RisuAI shows plugin icons in a 20px box and runs them through DOMPurify, which drops
+    // style/class attributes, so these are plain presentation-attribute SVGs tinted via currentColor.
+    const RS_MENU_ICON_ATTRS = 'xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+    const RS_STAND_ICON_SVG = `<svg ${RS_MENU_ICON_ATTRS}><path d="M12 5.8C10.3 4.5 7.6 4 4.5 4.2V12.6C7.6 12.4 10.3 12.9 12 14.2C13.7 12.9 16.4 12.4 19.5 12.6V4.2C16.4 4 13.7 4.5 12 5.8Z"/><path d="M12 5.8V14.2"/><path d="M3 15.6L12 18.3L21 15.6"/><path d="M12 18.3V21"/><path d="M8 21H16"/></svg>`;
+    const RS_REMOTE_ICON_SVG = `<svg ${RS_MENU_ICON_ATTRS}><rect x="3.5" y="8" width="9" height="13" rx="2.2"/><path d="M7 17.8H9"/><path d="M13.5 6.47A5.5 5.5 0 0 1 17.03 10"/><path d="M14.74 2.67A9.5 9.5 0 0 1 20.83 8.76" opacity="0.6"/></svg>`;
+    const RS_VIEW_ICON_SVG = `<svg ${RS_MENU_ICON_ATTRS}><rect x="2.5" y="4" width="19" height="16" rx="2.2"/><path d="M12 4V20"/><path d="M6 8.5H9"/><path d="M6 12H9"/><path d="M6 15.5H8"/><path d="M15 8.5H18"/><path d="M15 12H18"/><path d="M15 15.5H17"/></svg>`;
     const STORAGE_KEY = 'risustand_v1';
     const LEGACY_STORAGE_KEY = 'risu_ultra_custom_shell_v2';
     const STYLE_ATTR = 'x-risustand-style';
@@ -4189,7 +4196,7 @@
         await risuai.registerButton(
             {
                 name: 'RisuStand 설정',
-                icon: '📖',
+                icon: RS_STAND_ICON_SVG,
                 iconType: 'html',
                 location: 'hamburger',
                 id: 'risustand-studio-btn',
@@ -4200,7 +4207,7 @@
         await risuai.registerButton(
             {
                 name: 'RisuStand 전용 뷰 (EPUB·공홈)',
-                icon: '📖',
+                icon: RS_VIEW_ICON_SVG,
                 iconType: 'html',
                 location: 'hamburger',
                 id: 'risustand-clone-btn',
@@ -4280,7 +4287,7 @@
     await risuai.registerSetting(
         'RisuStand (리수 독서대)',
         openStudio,
-        '🚀',
+        RS_STAND_ICON_SVG,
         'html',
         'risustand-setting'
     );
@@ -10965,7 +10972,8 @@
                     ${buildPanelChromeCSS()}
                     .wrap { max-width:560px; margin:28px auto; background:var(--bg1); border:1px solid var(--line); border-radius:20px; padding:22px; box-shadow:0 30px 80px -20px rgba(0,0,0,0.7); }
                     .ttl { display:flex; align-items:center; gap:12px; margin-bottom:16px; }
-                    .ttl .logo { width:38px; height:38px; border-radius:11px; display:flex; align-items:center; justify-content:center; font-size:19px; background:var(--acc-soft); border:1px solid var(--acc-line); flex-shrink:0; }
+                    .ttl .logo { width:38px; height:38px; border-radius:11px; display:flex; align-items:center; justify-content:center; color:var(--acc); background:var(--acc-soft); border:1px solid var(--acc-line); flex-shrink:0; }
+                    .ttl .logo svg { width:24px; height:24px; display:block; }
                     h2 { margin:0; font-size:17px; font-weight:800; letter-spacing:-0.01em; }
                     .sub { font-size:12px; color:var(--tx2); margin-top:2px; line-height:1.5; }
                     .status { padding:11px 13px; border-radius:12px; background:var(--bg0); border:1px solid var(--line); font-size:13px; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; gap:10px; }
@@ -10987,7 +10995,7 @@
                 </style>
                 <div class="wrap">
                     <div class="ttl">
-                        <span class="logo">📡</span>
+                        <span class="logo">${RS_REMOTE_ICON_SVG}</span>
                         <div>
                             <h2>RisuStand Remote Bridge</h2>
                             <div class="sub">봇/방 전환 · 모듈 · 페르소나 · 파라미터 · 릴레이 모델 라우터 연동</div>
@@ -11071,7 +11079,7 @@
         await risuai.registerButton(
             {
                 name: 'RisuStand 원격 접속',
-                icon: '📡',
+                icon: RS_REMOTE_ICON_SVG,
                 iconType: 'html',
                 location: 'hamburger',
                 id: 'risustand-remote-btn',
@@ -11082,10 +11090,10 @@
             }
         );
     
-        await risuai.registerSetting('📡 RisuStand 원격 접속 (Remote)', async () => {
+        await risuai.registerSetting('RisuStand 원격 접속 (Remote)', async () => {
             renderSettingsUI();
             await risuai.showContainer('fullscreen');
-        }, '📡', 'html');
+        }, RS_REMOTE_ICON_SVG, 'html', 'risustand-remote-setting');
     
         const remoteChatOutputListener = async () => {
             try {
