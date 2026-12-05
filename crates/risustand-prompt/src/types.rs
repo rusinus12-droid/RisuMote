@@ -400,6 +400,7 @@ pub struct DirectPromptInput<'a> {
     pub model_name: &'a str,
     pub selected_ooc_entries: &'a [OocThreadEntry],
     pub ooc_thread_entries: &'a [OocThreadEntry],
+    pub disable_guards: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

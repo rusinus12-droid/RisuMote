@@ -11,7 +11,8 @@ use crate::cbs::{
     CbsContext,
 };
 use crate::guards::{
-    detect_leave_model_adapter_code, normalize_chat_obj_messages_for_history, preset_defines_toggle,
+    detect_leave_model_adapter_code, neutralize_rp_agency_clauses_for_novel_mode,
+    normalize_chat_obj_messages_for_history, preset_defines_toggle,
 };
 use crate::guards::build_pattern_guard_from_history;
 use crate::lorebook::{
@@ -28,8 +29,8 @@ use crate::types::{
     StandaloneOocInput,
 };
 
-pub const LEAVE_PRESET_ID: &str = "preset-leave-r1.2";
-pub const LEGACY_LEAVE_PRESET_IDS: &[&str] = &["preset-leave-r1.1"];
+pub const LEAVE_PRESET_ID: &str = "preset-leave-r2";
+pub const LEGACY_LEAVE_PRESET_IDS: &[&str] = &["preset-leave-r1.2", "preset-leave-r1.1"];
 
 pub fn is_leave_preset_id(id: &str) -> bool {
     id == LEAVE_PRESET_ID || LEGACY_LEAVE_PRESET_IDS.contains(&id)
@@ -306,6 +307,11 @@ pub fn build_direct_prompt_messages(input: &DirectPromptInput<'_>) -> Vec<Prompt
         }
     }
 
+    let is_ooc_request = is_ooc_mode_active_from_vars(&global_vars);
+    let is_novel_mode = !is_ooc_request
+        && resolve_effective_writing_rp_mode(input.preset, input.snap, input.remote_toggle_values)
+            == Some(false);
+
     let mut chat_vars = BTreeMap::new();
     for (k, v) in &s.chat_variables {
         if !k.is_empty() {
@@ -397,11 +403,21 @@ pub fn build_direct_prompt_messages(input: &DirectPromptInput<'_>) -> Vec<Prompt
         clean_preset_prompt_text(&step2)
     };
 
-    let sys_prompt_text = eval_field(&raw_ctx.system_prompt, &mut base_ctx);
+    let mut sys_prompt_text = eval_field(&raw_ctx.system_prompt, &mut base_ctx);
     base_ctx.desc = eval_field(&raw_ctx.desc, &mut base_ctx);
     base_ctx.personality = eval_field(&raw_ctx.personality, &mut base_ctx);
     base_ctx.scenario = eval_field(&raw_ctx.scenario, &mut base_ctx);
     base_ctx.persona_prompt = eval_field(&raw_ctx.persona_prompt, &mut base_ctx);
+    if is_novel_mode && !input.disable_guards {
+        let p_name = base_ctx.persona_name.clone();
+        sys_prompt_text = neutralize_rp_agency_clauses_for_novel_mode(&sys_prompt_text, &p_name);
+        base_ctx.desc = neutralize_rp_agency_clauses_for_novel_mode(&base_ctx.desc, &p_name);
+        base_ctx.personality =
+            neutralize_rp_agency_clauses_for_novel_mode(&base_ctx.personality, &p_name);
+        base_ctx.scenario = neutralize_rp_agency_clauses_for_novel_mode(&base_ctx.scenario, &p_name);
+        base_ctx.persona_prompt =
+            neutralize_rp_agency_clauses_for_novel_mode(&base_ctx.persona_prompt, &p_name);
+    }
     base_ctx.note = eval_field(&raw_ctx.note, &mut base_ctx);
     let memory_text = eval_field(&raw_ctx.memory, &mut base_ctx);
 
@@ -489,6 +505,23 @@ pub fn build_direct_prompt_messages(input: &DirectPromptInput<'_>) -> Vec<Prompt
         }
     }
 
+    if is_novel_mode && !input.disable_guards {
+        let p_name = base_ctx.persona_name.as_str();
+        let sanitize_bucket = |items: &mut Vec<EvaluatedLoreItem>| {
+            for item in items.iter_mut() {
+                item.content = neutralize_rp_agency_clauses_for_novel_mode(&item.content, p_name);
+            }
+            items.retain(|item| !item.content.trim().is_empty());
+        };
+        sanitize_bucket(&mut lore_buckets.normal);
+        sanitize_bucket(&mut lore_buckets.before_desc);
+        sanitize_bucket(&mut lore_buckets.after_desc);
+        sanitize_bucket(&mut lore_buckets.personality);
+        sanitize_bucket(&mut lore_buckets.scenario);
+        sanitize_bucket(&mut lore_buckets.depth_entries);
+        sanitize_bucket(&mut lore_buckets.post_everything);
+    }
+
     let normal_lore_text = lore_buckets
         .normal
         .iter()
@@ -564,7 +597,6 @@ pub fn build_direct_prompt_messages(input: &DirectPromptInput<'_>) -> Vec<Prompt
         }
     }
 
-    let is_ooc_request = is_ooc_mode_active_from_vars(&global_vars);
     let ooc_director_block = if !is_ooc_request {
         format_selected_ooc_context_block(input.selected_ooc_entries)
     } else {
@@ -575,7 +607,7 @@ pub fn build_direct_prompt_messages(input: &DirectPromptInput<'_>) -> Vec<Prompt
     } else {
         String::new()
     };
-    let pattern_guard_block = if !is_ooc_request {
+    let pattern_guard_block = if !is_ooc_request && !input.disable_guards {
         build_pattern_guard_from_history(input.history_messages).prompt
     } else {
         String::new()
@@ -1006,6 +1038,7 @@ pub fn build_standalone_ooc_prompt_messages(input: &StandaloneOocInput<'_>) -> V
         model_name: "",
         selected_ooc_entries: &[],
         ooc_thread_entries: input.ooc_thread_entries,
+        disable_guards: false,
     });
 
     let persona_line = if p_code == "1" {
@@ -1676,6 +1709,86 @@ mod tests {
                 sys.contains("multi-partner/group/3P/MFM/FFM/gangbang/DP"),
                 "missing group clause in recency lock for lang={lang}"
             );
+            assert!(
+                sys.contains("Direct Spoken Outcries & Calls (No Narration-Only Summary)"),
+                "missing direct spoken outcries rule for lang={lang}"
+            );
+            assert!(
+                sys.contains("Render pivotal shouts, screams, protests, and urgent calls by an unobstructed speaker directly inside quotation marks"),
+                "missing recency direct outcry clause for lang={lang}"
+            );
+            assert!(
+                sys.contains("Body-Part Ownership & Target Clarity"),
+                "missing body-part ownership rule for lang={lang}"
+            );
+            assert!(
+                sys.contains("Acute Crisis & Visceral Urgency"),
+                "missing acute crisis rule for lang={lang}"
+            );
+            assert!(
+                sys.contains("ACUTE CRISIS REALISM LOCK:"),
+                "missing recency acute crisis lock for lang={lang}"
+            );
+            assert!(
+                sys.contains("Mid-Act & Involuntary Climax Vocalization"),
+                "missing mid-act vocalization rule for lang={lang}"
+            );
+            assert!(
+                sys.contains("FAIL (smooth mid-thrust dialogue):"),
+                "missing mid-thrust FAIL example for lang={lang}"
+            );
+            assert!(
+                sys.contains("FIX (intra-sentence breath/moan fracture):"),
+                "missing mid-thrust FIX example for lang={lang}"
+            );
+            assert!(
+                sys.contains("INTIMATE VOCAL & SENSATION LOCK:"),
+                "missing recency intimate vocal & sensation lock for lang={lang}"
+            );
+            assert!(
+                sys.contains("one separate standalone moan line elsewhere does NOT excuse clean mid-thrust dialogue"),
+                "missing intra-sentence recency clause for lang={lang}"
+            );
+            assert!(
+                sys.contains("FAIL (erotic moan during resistance/straining):"),
+                "missing resistance moan mismatch FAIL example for lang={lang}"
+            );
+            assert!(
+                sys.contains("FIX (effort/strain register):"),
+                "missing resistance effort/strain FIX example for lang={lang}"
+            );
+            assert!(
+                sys.contains("Match vocalization register strictly to physical cause"),
+                "missing vocal register separation recency clause for lang={lang}"
+            );
+            if lang == "0" {
+                assert!(
+                    sys.contains("지금 여기선… 윽, 안 돼요…!"),
+                    "missing KO intra-sentence fracture example"
+                );
+                assert!(
+                    sys.contains("놔요, 이거…… 윽, 손 놓으라고요! 으으, 당장 비켜요!"),
+                    "missing KO resistance effort/strain example"
+                );
+            } else if lang == "1" {
+                assert!(
+                    sys.contains("Not— ngh, here...!"),
+                    "missing EN intra-sentence fracture example"
+                );
+                assert!(
+                    sys.contains("Let go— ghh, get your hands off me! Urgh, back off right now!"),
+                    "missing EN resistance effort/strain example"
+                );
+            } else if lang == "2" {
+                assert!(
+                    sys.contains("ここじゃ……っ、だ、め……っ！"),
+                    "missing JP intra-sentence fracture example"
+                );
+                assert!(
+                    sys.contains("離して……ぐっ、手を離せって言ってるでしょ！ うぅっ、今すぐどいて！"),
+                    "missing JP resistance effort/strain example"
+                );
+            }
             if lang == "1" || lang == "2" {
                 assert!(
                     !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
@@ -1697,7 +1810,16 @@ mod tests {
         assert!(l1_sys.contains("Level 1 stays with sensation and interiority"));
         assert!(!l1_sys.contains("Individual Male Arousal Buildup & Natural Ejaculation"));
         assert!(!l1_sys.contains("Individual Female Arousal, Erogenous Sensitivity"));
-        for l2_only in ["deep oral/throat", "Involuntary Climax Vocalization", "목구멍 깊숙이"] {
+        for l2_only in [
+            "deep oral/throat",
+            "Involuntary Climax Vocalization",
+            "INTIMATE VOCAL & SENSATION LOCK:",
+            "목구멍 깊숙이",
+            "smooth mid-thrust dialogue",
+            "intra-sentence breath/moan fracture",
+            "erotic moan during resistance/straining",
+            "effort/strain register",
+        ] {
             assert!(!l1_sys.contains(l2_only), "Level 1 leaked `{l2_only}`");
         }
     }
@@ -1757,7 +1879,7 @@ mod tests {
         let ko_sys = run_case("0");
         assert!(ko_sys.contains("Timestamp Drift Override"));
         assert!(ko_sys.contains("Past-Event Actor/Target Fidelity"));
-        assert!(ko_sys.contains("Hostile / Captor Register Separation"));
+        assert!(ko_sys.contains("Adversarial / Coercive Register Separation"));
         assert!(ko_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
         assert!(ko_sys.contains("Calendar System, Weekday & Story-Day Format (Always Anchored)"));
         assert!(ko_sys.contains("Recalled Past-Event Distance Cap"));
@@ -1772,7 +1894,7 @@ mod tests {
         let en_sys = run_case("1");
         assert!(en_sys.contains("Timestamp Drift Override"));
         assert!(en_sys.contains("Past-Event Actor/Target Fidelity"));
-        assert!(en_sys.contains("Hostile / Captor Register Separation"));
+        assert!(en_sys.contains("Adversarial / Coercive Register Separation"));
         assert!(en_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
         assert!(en_sys.contains("Calendar System, Weekday & Story-Day Format (Always Anchored)"));
         assert!(en_sys.contains("Recalled Past-Event Distance Cap"));
@@ -1792,7 +1914,7 @@ mod tests {
         let jp_sys = run_case("2");
         assert!(jp_sys.contains("Timestamp Drift Override"));
         assert!(jp_sys.contains("Past-Event Actor/Target Fidelity"));
-        assert!(jp_sys.contains("Hostile / Captor Register Separation"));
+        assert!(jp_sys.contains("Adversarial / Coercive Register Separation"));
         assert!(jp_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
         assert!(jp_sys.contains("Calendar System, Weekday & Story-Day Format (Always Anchored)"));
         assert!(jp_sys.contains("Recalled Past-Event Distance Cap"));
@@ -2286,7 +2408,7 @@ mod tests {
 
         let ko_light = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", "1")]);
         assert!(ko_light.contains("Dialogue Referent, Target & Premise-Logic Clarity"));
-        assert!(ko_light.contains("취향이 까다로운"));
+        assert!(ko_light.contains("주체·전제 역전"));
         assert!(ko_light.contains("dialogue referent/premise logic"));
         assert!(ko_light.contains("SPEAKER CLARITY LOCK:"));
         assert!(ko_light.contains("actor, addressee/target, and experiencer"));
@@ -2296,7 +2418,7 @@ mod tests {
 
         let en_sys = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
         assert!(en_sys.contains("Dialogue Referent, Target & Premise-Logic Clarity"));
-        assert!(en_sys.contains("picky about gifts"));
+        assert!(en_sys.contains("referent/premise inversion"));
         assert!(
             !en_sys
                 .chars()
@@ -2306,7 +2428,7 @@ mod tests {
 
         let jp_sys = run_case(&[("toggle_output_lang", "2"), ("toggle_pipeline_mode", "2")]);
         assert!(jp_sys.contains("Dialogue Referent, Target & Premise-Logic Clarity"));
-        assert!(jp_sys.contains("こだわりが強い"));
+        assert!(jp_sys.contains("主語・前提の逆転"));
         assert!(
             !jp_sys
                 .chars()
@@ -2558,6 +2680,693 @@ mod tests {
                 );
                 if lang == "1" {
                     assert!(!nsfw_bianca.contains("阴道"), "EN leaked Chinese");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn novel_mode_neutralizes_card_rp_agency_bans_while_rp_mode_preserves_them() {
+        use crate::lorebook::LoreEntry;
+        use risustand_core::risup::decode_risup_preset;
+        use std::path::PathBuf;
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let narration_entry = LoreEntry {
+            key: "".to_string(),
+            secondkey: "".to_string(),
+            insertorder: 100,
+            comment: "Narration — third-person omniscient".to_string(),
+            content: concat!(
+                "[Narration — third-person omniscient]\n",
+                "- Point of view: third-person omniscient.\n",
+                "- The author-written first message is the only exception; after it, NEVER invent {{user}}'s dialogue, thoughts, feelings, decisions or actions. {{user}} appears only as far as the user wrote, through what can be seen and through the impression Seryeong forms.\n",
+                "- Style: contemporary Korean literary fiction."
+            )
+            .to_string(),
+            mode: "normal".to_string(),
+            always_active: true,
+            selective: false,
+            use_regex: false,
+            ..Default::default()
+        };
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "세령, 휴학 중".to_string(),
+            char_context: Some(CharContext {
+                name: "세령, 휴학 중".into(),
+                desc: "서울 오피스텔에 사는 20세.".into(),
+                persona_name: "푸딩".into(),
+                persona_prompt: concat!(
+                    "- Puding is male.\n",
+                    "- Do not decide 세령, 휴학 중's feelings, consent, initiative, final choices, or private thoughts.\n",
+                    "- Do not decide Puding's final actions or private thoughts in a way that removes player agency."
+                )
+                .into(),
+                lore_entries: Some(vec![narration_entry]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("세령이 엘리베이터 앞에 섰다.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let build_sys = |writing_mode: &str| -> String {
+            let mut remote = BTreeMap::new();
+            remote.insert("toggle_writing_mode".to_string(), writing_mode.to_string());
+            remote.insert("toggle_output_lang".to_string(), "0".to_string());
+            let built = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "“남자랑 나갔다 왔다고 말해보는 건 어때요?”",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                ..Default::default()
+            });
+            built
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1) Novel mode (toggle_writing_mode=1): user RP-agency bans stripped, NPC autonomy & world lore intact
+        let novel_sys = build_sys("1");
+        assert!(!novel_sys.contains("NEVER invent 푸딩's dialogue"));
+        assert!(!novel_sys.contains("only as far as the user wrote"));
+        assert!(!novel_sys.contains("removes player agency"));
+        assert!(novel_sys.contains("Do not decide 세령, 휴학 중's feelings, consent"));
+        assert!(novel_sys.contains("Point of view: third-person omniscient."));
+        assert!(novel_sys.contains("direct quoted spoken lines"));
+
+        // 2) RP mode (toggle_writing_mode=0): card/persona RP-agency bans stay intact
+        let rp_sys = build_sys("0");
+        assert!(rp_sys.contains("NEVER invent 푸딩's dialogue"));
+        assert!(rp_sys.contains("removes player agency"));
+        assert!(rp_sys.contains("Do not decide 세령, 휴학 중's feelings, consent"));
+    }
+
+    #[test]
+    fn leave_preset_deepseek_anti_counting_adapter_and_no_pink_elephant() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Alice".to_string(),
+            char_context: Some(CharContext {
+                name: "Alice".into(),
+                desc: "Quiet librarian.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Visitor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Alice closed the ledger.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        for lang in ["0", "1", "2"] {
+            let mut remote = BTreeMap::new();
+            remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Look out the window.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-v4.1-flash:1017-cloud",
+                ..Default::default()
+            });
+            let sys = msgs
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            assert!(
+                sys.contains("[MODEL ADAPTER — DEEPSEEK]"),
+                "missing DeepSeek adapter for lang={lang}"
+            );
+            assert!(
+                sys.contains("NO INVENTED COUNTING HABITS:"),
+                "missing anti-counting adapter rule for lang={lang}"
+            );
+            assert!(
+                sys.contains("DEEPSEEK ANTI-COUNTING LOCK:"),
+                "missing trailing DeepSeek anti-counting lock for lang={lang}"
+            );
+            assert!(
+                !sys.contains("seconds, steps, centimeters, repetitions"),
+                "old pink-elephant list persisted for lang={lang}"
+            );
+            assert!(
+                !sys.contains("unless the scene itself is genuinely about counting"),
+                "old counting loophole persisted for lang={lang}"
+            );
+            assert!(
+                !sys.contains("stopwatch or ruler precision such as seconds, centimeters, or step counts"),
+                "old Block 6 pink-elephant phrasing persisted for lang={lang}"
+            );
+            if lang == "1" || lang == "2" {
+                assert!(
+                    !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                    "EN/JP DeepSeek prompt leaked Hangul for lang={lang}"
+                );
+            }
+        }
+
+        let claude_msgs = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &history,
+            user_text: "Look out the window.",
+            staged_user_chat_id: "u1",
+            config_direct_preset_id: LEAVE_PRESET_ID,
+            model_name: "claude-3-7-sonnet",
+            ..Default::default()
+        });
+        let claude_sys = claude_msgs
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!claude_sys.contains("DEEPSEEK ANTI-COUNTING LOCK:"));
+        assert!(!claude_sys.contains("NO INVENTED COUNTING HABITS:"));
+    }
+
+    #[test]
+    fn leave_preset_r2_collocation_and_anti_motif_blending_i18n() {
+        assert_eq!(LEAVE_PRESET_ID, "preset-leave-r2");
+        assert!(is_leave_preset_id("preset-leave-r2"));
+        assert!(is_leave_preset_id("preset-leave-r1.2"));
+        assert!(is_leave_preset_id("preset-leave-r1.1"));
+
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        assert_eq!(
+            decoded.get("name").and_then(Value::as_str),
+            Some("Leave — Wandering Librarian Engine r2")
+        );
+        let toggle_syntax = decoded
+            .get("customPromptTemplateToggle")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(toggle_syntax.contains("r2"));
+        assert!(!toggle_syntax.contains("r1.2"));
+
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Alice".to_string(),
+            char_context: Some(CharContext {
+                name: "Alice".into(),
+                desc: "Neighbor across the hall.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Friendly neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Alice folded the snack bag.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |pairs: &[(&str, &str)]| -> String {
+            let mut remote = BTreeMap::new();
+            for (k, v) in pairs {
+                remote.insert((*k).to_string(), (*v).to_string());
+            }
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Let's get coffee.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-v4.1-flash:1017-cloud",
+                ..Default::default()
+            });
+            msgs.iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for mode in ["1", "2"] {
+            let ko_sys = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", mode)]);
+            assert!(ko_sys.contains("Idiomatic Collocation & Anti-Motif-Blending Sanity"));
+            assert!(ko_sys.contains("incompatible sensory or abstract noun"));
+            assert!(ko_sys.contains("IDIOMATIC KOREAN COLLOCATION & SEMANTIC SANITY"));
+            assert!(ko_sys.contains("idiomatic collocation sanity"));
+            assert!(ko_sys.contains("A가 아니라 B였다"));
+            assert!(ko_sys.contains("never fuse unrelated earlier motifs into nonsensical verb pairings"));
+            for legacy in [
+                "접어서 고르",
+                "살이 아니라 고무줄",
+                "rubber band",
+                "소리가 접혀",
+                "10:49",
+                "user_doing",
+                "negligee",
+                "씨발",
+            ] {
+                assert!(!ko_sys.contains(legacy), "unexpected hardcoded artifact `{legacy}`");
+            }
+        }
+
+        let en_sys = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
+        assert!(en_sys.contains("Idiomatic Collocation & Anti-Motif-Blending Sanity"));
+        assert!(en_sys.contains("incompatible sensory or abstract noun"));
+        assert!(en_sys.contains("IDIOMATIC COLLOCATION & SEMANTIC SANITY"));
+        assert!(en_sys.contains("not A, it was B"));
+        assert!(
+            !en_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "EN Leave system messages leaked Hangul"
+        );
+
+        let jp_sys = run_case(&[("toggle_output_lang", "2"), ("toggle_pipeline_mode", "2")]);
+        assert!(jp_sys.contains("Idiomatic Collocation & Anti-Motif-Blending Sanity"));
+        assert!(jp_sys.contains("incompatible sensory or abstract noun"));
+        assert!(jp_sys.contains("IDIOMATIC COLLOCATION & SEMANTIC SANITY"));
+        assert!(jp_sys.contains("「AではなくBだった」"));
+        assert!(
+            !jp_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "JP Leave system messages leaked Hangul"
+        );
+
+        let no_dialogue = run_case(&[("toggle_sub_dialogue", "0")]);
+        assert!(!no_dialogue.contains("Idiomatic Collocation & Anti-Motif-Blending Sanity"));
+
+        let no_polish = run_case(&[("toggle_aide_prose_polish", "0")]);
+        assert!(!no_polish.contains("IDIOMATIC KOREAN COLLOCATION & SEMANTIC SANITY"));
+    }
+
+    #[test]
+    fn leave_preset_r2_forward_schedule_24h_clock_math_i18n() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Alice".to_string(),
+            char_context: Some(CharContext {
+                name: "Alice".into(),
+                desc: "Neighbor across the hall.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Friendly neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Alice checked the cake shop sign.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        let run_case = |pairs: &[(&str, &str)]| -> String {
+            let mut remote = BTreeMap::new();
+            for (k, v) in pairs {
+                remote.insert((*k).to_string(), (*v).to_string());
+            }
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "How about a movie before 8 PM?",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-v4.1-flash:1017-cloud",
+                ..Default::default()
+            });
+            msgs.iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for mode in ["1", "2"] {
+            let ko_sys = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", mode)]);
+            assert!(ko_sys.contains("Forward Schedule & 24-Hour Clock Arithmetic"));
+            assert!(ko_sys.contains("일정·남은 시간 오산"));
+            assert!(ko_sys.contains("target(24h) − now(24h)"));
+            assert!(ko_sys.contains("target(24h) − NOW(24h)"));
+        }
+
+        let en_sys = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
+        assert!(en_sys.contains("Forward Schedule & 24-Hour Clock Arithmetic"));
+        assert!(en_sys.contains("FAIL (schedule math): Miscounting remaining hours"));
+        assert!(!en_sys.contains("10:49"));
+        assert!(!en_sys.contains("18:30"));
+        assert!(
+            !en_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "EN Leave system messages leaked Hangul"
+        );
+
+        let jp_sys = run_case(&[("toggle_output_lang", "2"), ("toggle_pipeline_mode", "2")]);
+        assert!(jp_sys.contains("Forward Schedule & 24-Hour Clock Arithmetic"));
+        assert!(jp_sys.contains("予定・残り時間の誤算"));
+        assert!(
+            !jp_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "JP Leave system messages leaked Hangul"
+        );
+    }
+
+    #[test]
+    fn leave_preset_r2_mounted_continuity_and_rp_no_forced_exit_i18n() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Alice".to_string(),
+            char_context: Some(CharContext {
+                name: "Alice".into(),
+                desc: "Neighbor across the hall.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Friendly neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Alice stayed pinned against the floor.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        for lang in ["0", "1", "2"] {
+            let mut remote = BTreeMap::new();
+            remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            remote.insert("toggle_writing_mode".to_string(), "0".to_string());
+            remote.insert("toggle_nsfw_mode".to_string(), "3".to_string());
+            remote.insert("toggle_bianca_inject".to_string(), "2".to_string());
+
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &history,
+                user_text: "Touches her chest.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-v4.1-flash:1017-cloud",
+                ..Default::default()
+            });
+            let sys = msgs
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            assert!(sys.contains("Zero Possessive/Body-Part Disengagement & No Forced Scene Exit"));
+            assert!(sys.contains("Mounted / Pinned Weight Continuity"));
+            assert!(sys.contains("NEVER enforce a refusal by unilaterally lifting"));
+            assert!(sys.contains("never use possessive body-part phrasing"));
+            if lang == "1" || lang == "2" {
+                assert!(
+                    !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                    "EN/JP Leave RP system messages leaked Hangul for lang={lang}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leave_preset_r2_biomech_and_disable_guards_bypass() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Alice".to_string(),
+            char_context: Some(CharContext {
+                name: "Alice".into(),
+                desc: "NEVER invent Minho's dialogue or actions.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Friendly neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let repeated_history = vec![
+            ChatHistoryMessage {
+                index: Some(0),
+                role: "char".into(),
+                raw: Some("Alice lowered her gaze. Her breath hitched. She tapped the edge of the desk.".into()),
+                chat_id: Some("c0".into()),
+                ..Default::default()
+            },
+            ChatHistoryMessage {
+                index: Some(1),
+                role: "user".into(),
+                raw: Some("Take off her clothes.".into()),
+                chat_id: Some("u0".into()),
+                ..Default::default()
+            },
+            ChatHistoryMessage {
+                index: Some(2),
+                role: "char".into(),
+                raw: Some("Alice lowered her gaze. Her breath hitched. She tapped the edge of the desk.".into()),
+                chat_id: Some("c1".into()),
+                ..Default::default()
+            },
+        ];
+
+        for lang in ["0", "1", "2"] {
+            let mut remote = BTreeMap::new();
+            remote.insert("toggle_output_lang".to_string(), lang.to_string());
+            remote.insert("toggle_writing_mode".to_string(), "0".to_string());
+
+            let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                preset: Some(&preset),
+                snap: Some(&snap),
+                history_messages: &repeated_history,
+                user_text: "Strip her and spread her legs.",
+                staged_user_chat_id: "u1",
+                remote_toggle_values: Some(&remote),
+                config_direct_preset_id: LEAVE_PRESET_ID,
+                model_name: "deepseek-v4.1-flash:1017-cloud",
+                ..Default::default()
+            });
+            let sys = msgs
+                .iter()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(sys.contains("Necessary Biomechanical Prerequisite vs. Auto-Remount"));
+            assert!(sys.contains("Biomechanical Repositioning & No Auto-Remount"));
+            assert!(sys.contains("never auto-remount"));
+            if lang == "1" || lang == "2" {
+                assert!(
+                    !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                    "EN/JP Leave biomech system messages leaked Hangul for lang={lang}"
+                );
+            }
+        }
+
+        // Novel mode + repetitive history: guards ON vs guards OFF (disable_guards: true)
+        let mut novel_remote = BTreeMap::new();
+        novel_remote.insert("toggle_writing_mode".to_string(), "1".to_string());
+
+        let guards_on = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &repeated_history,
+            user_text: "Talk to her.",
+            staged_user_chat_id: "u2",
+            remote_toggle_values: Some(&novel_remote),
+            config_direct_preset_id: LEAVE_PRESET_ID,
+            disable_guards: false,
+            ..Default::default()
+        });
+        let on_all = guards_on
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(on_all.contains("[Pattern Guard]"));
+        assert!(!on_all.contains("NEVER invent Minho's dialogue or actions."));
+
+        let guards_off = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &repeated_history,
+            user_text: "Talk to her.",
+            staged_user_chat_id: "u2",
+            remote_toggle_values: Some(&novel_remote),
+            config_direct_preset_id: LEAVE_PRESET_ID,
+            disable_guards: true,
+            ..Default::default()
+        });
+        let off_all = guards_off
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!off_all.contains("[Pattern Guard]"));
+        assert!(off_all.contains("NEVER invent Minho's dialogue or actions."));
+    }
+
+    #[test]
+    fn leave_preset_r2_love_frame_interleaved_inline_visuals_i18n() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../prompt/Leave_RisuAI_Preset.risup");
+        let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+        let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+        let mut preset: PresetData =
+            serde_json::from_value(decoded).expect("deserialize leave preset");
+        preset.id = LEAVE_PRESET_ID.to_string();
+
+        let snap = PromptSnapshot {
+            char_index: Some(0),
+            char_name: "Alice".to_string(),
+            char_context: Some(CharContext {
+                name: "Alice".into(),
+                desc: "Quiet pianist.".into(),
+                persona_name: "Minho".into(),
+                persona_prompt: "Friendly neighbor.".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let history = vec![ChatHistoryMessage {
+            index: Some(0),
+            role: "char".into(),
+            raw: Some("Alice set down her cup.".into()),
+            chat_id: Some("c0".into()),
+            ..Default::default()
+        }];
+
+        for love_frame in ["1", "2"] {
+            for lang in ["0", "1", "2"] {
+                let mut remote = BTreeMap::new();
+                remote.insert("toggle_output_lang".to_string(), lang.to_string());
+                remote.insert("toggle_bianca_love_frame".to_string(), love_frame.to_string());
+
+                let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                    preset: Some(&preset),
+                    snap: Some(&snap),
+                    history_messages: &history,
+                    user_text: "Look at her.",
+                    staged_user_chat_id: "u1",
+                    remote_toggle_values: Some(&remote),
+                    config_direct_preset_id: LEAVE_PRESET_ID,
+                    disable_guards: true,
+                    ..Default::default()
+                });
+
+                let sys = msgs
+                    .iter()
+                    .filter(|m| m.role == "system")
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let asst_tail = msgs
+                    .iter()
+                    .filter(|m| m.role == "assistant")
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                assert!(
+                    sys.contains("never hold back and drop only a single visual directive at the very end"),
+                    "missing 08-C inline visual reminder for love_frame={love_frame} lang={lang}"
+                );
+                assert!(
+                    sys.contains("Weave any card-defined inline visual/asset directives between story paragraphs"),
+                    "missing working-posture inline visual reminder for love_frame={love_frame} lang={lang}"
+                );
+                assert!(
+                    sys.contains("beats & inline visual placements (when card-defined)."),
+                    "missing SHADOW PLAN inline visual check for love_frame={love_frame} lang={lang}"
+                );
+                assert!(
+                    sys.contains("weave 2–3 varied visual beats"),
+                    "missing STEP 1 / INLINE VISUAL multi-beat rule for love_frame={love_frame} lang={lang}"
+                );
+
+                if love_frame == "2" {
+                    assert!(
+                        asst_tail.contains("Prose with interleaved inline visuals ->"),
+                        "missing 09-P interleaved visual order for lang={lang}"
+                    );
+                    assert!(
+                        asst_tail.contains("rather than saving a single tag for the very end"),
+                        "missing 09-P anti-trailing-tag clause for lang={lang}"
+                    );
+                }
+
+                if lang == "1" || lang == "2" {
+                    let all_preset = format!("{sys}\n{asst_tail}");
+                    assert!(
+                        !all_preset.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                        "EN/JP Love Frame preset leaked Hangul for love_frame={love_frame} lang={lang}"
+                    );
                 }
             }
         }

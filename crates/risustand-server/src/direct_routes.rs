@@ -219,8 +219,9 @@ async fn execute_direct_model_turn(
         Some(args.prompt_snap),
         Some(&cfg_snapshot.remote_toggle_values),
     );
-    let is_two_pass = normalize_direct_pipeline_mode(&cfg_snapshot.direct_pipeline_mode)
-        == "two_pass"
+    let guards_enabled = cfg_snapshot.direct_guards_enabled;
+    let is_two_pass = guards_enabled
+        && normalize_direct_pipeline_mode(&cfg_snapshot.direct_pipeline_mode) == "two_pass"
         && args.preset.is_some()
         && !is_ooc_mode_active_from_vars(&eff_vars);
     let is_korean_output = eff_vars
@@ -304,6 +305,7 @@ async fn execute_direct_model_turn(
                 user_text: &eff_audit_user,
                 persona_name,
                 is_rp_mode: is_rp_mode == Some(true),
+                is_novel_mode: is_rp_mode == Some(false),
                 intimate_asset_mode,
                 registered_assets: Some(&registered_assets),
             },
@@ -384,7 +386,7 @@ async fn execute_direct_model_turn(
             }
         }
     }
-    if !final_res.text.is_empty() {
+    if guards_enabled && !final_res.text.is_empty() {
         final_res.text = sanitize_assistant_output_with_entities(
             &final_res.text,
             &audit_user_final,
@@ -615,6 +617,7 @@ async fn prepare_prompt_messages_pre_plugin(
     staged_user_chat_id: &str,
     user_text: &str,
     use_modules: bool,
+    guards_enabled: bool,
 ) -> Vec<PromptMessage> {
     let mut pre_edit: Vec<PromptMessage> = Vec::new();
     let edited = if use_modules {
@@ -628,15 +631,29 @@ async fn prepare_prompt_messages_pre_plugin(
             .as_array()
             .map(|arr| arr.iter().map(json_to_prompt_message).collect())
             .unwrap_or_else(|| msgs.clone());
-        restore_sliding_stripped_assistant_tags(&pre_edit, &next_msgs)
+        if guards_enabled {
+            restore_sliding_stripped_assistant_tags(&pre_edit, &next_msgs)
+        } else {
+            next_msgs
+        }
     } else {
         msgs
     };
-    normalize_post_chat_bot_injections(&edited, &pre_edit, staged_user_chat_id, user_text)
+    if guards_enabled {
+        normalize_post_chat_bot_injections(&edited, &pre_edit, staged_user_chat_id, user_text)
+    } else {
+        edited
+    }
 }
 
-fn finalize_prompt_messages_post_plugin(raw_json: &[Value]) -> Vec<PromptMessage> {
+fn finalize_prompt_messages_post_plugin(
+    raw_json: &[Value],
+    guards_enabled: bool,
+) -> Vec<PromptMessage> {
     let typed: Vec<PromptMessage> = raw_json.iter().map(json_to_prompt_message).collect();
+    if !guards_enabled {
+        return typed;
+    }
     let pruned = prune_stale_araya_pending_hooks(&typed);
     let isolated = isolate_araya_scene_entities(&pruned);
     reconcile_leave_hayaku_footer_contract(&isolated)
@@ -649,6 +666,7 @@ async fn build_final_direct_messages(
     user_text: &str,
     use_modules: bool,
     use_plugins: bool,
+    guards_enabled: bool,
     profile: &ModelProfile,
 ) -> (Vec<PromptMessage>, Vec<Value>) {
     let pre_msgs = prepare_prompt_messages_pre_plugin(
@@ -657,13 +675,14 @@ async fn build_final_direct_messages(
         staged_user_chat_id,
         user_text,
         use_modules,
+        guards_enabled,
     )
     .await;
     let mut plugin_json: Vec<Value> = pre_msgs.iter().map(PromptMessage::to_json).collect();
     if use_plugins {
         plugin_json = state.plugins.run_before_request(plugin_json, "model").await;
     }
-    let post_msgs = finalize_prompt_messages_post_plugin(&plugin_json);
+    let post_msgs = finalize_prompt_messages_post_plugin(&plugin_json, guards_enabled);
     let post_json: Vec<Value> = post_msgs.iter().map(PromptMessage::to_json).collect();
     let final_json = apply_prompt_override(&post_json, profile);
     (post_msgs, final_json)
@@ -895,6 +914,7 @@ async fn run_direct_remote_chat(
             model_name: &profile.model,
             selected_ooc_entries: &selected_ooc,
             ooc_thread_entries: &[],
+            disable_guards: !cfg.direct_guards_enabled,
         });
 
         let (post_msgs, final_json) = build_final_direct_messages(
@@ -904,6 +924,7 @@ async fn run_direct_remote_chat(
             &user_text,
             true,
             use_plugins,
+            cfg.direct_guards_enabled,
             &profile,
         )
         .await;
@@ -956,13 +977,16 @@ async fn run_direct_remote_chat(
             .map(|c| c.persona_name.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("User");
-        let sanitized_reply = sanitize_assistant_output_with_entities(
-            &edited_reply,
-            &user_text,
-            &[turn_char_name, turn_persona_name],
-        );
-        let mut final_reply =
-            dedupe_trailing_status_lines_with_inline_tags(&sanitized_reply, &inline_tags);
+        let mut final_reply = if cfg.direct_guards_enabled {
+            let sanitized_reply = sanitize_assistant_output_with_entities(
+                &edited_reply,
+                &user_text,
+                &[turn_char_name, turn_persona_name],
+            );
+            dedupe_trailing_status_lines_with_inline_tags(&sanitized_reply, &inline_tags)
+        } else {
+            edited_reply
+        };
         if *cancel_rx.borrow() {
             return Err(DirectTurnError::Cancelled);
         }
@@ -1279,11 +1303,21 @@ async fn run_direct_remote_reroll(
             model_name: &profile.model,
             selected_ooc_entries: &selected_ooc,
             ooc_thread_entries: &[],
+            disable_guards: !cfg.direct_guards_enabled,
         });
 
         let (post_msgs, final_json) =
-            build_final_direct_messages(&state, built_msgs, "", "", true, use_plugins, &profile)
-                .await;
+            build_final_direct_messages(
+                &state,
+                built_msgs,
+                "",
+                "",
+                true,
+                use_plugins,
+                cfg.direct_guards_enabled,
+                &profile,
+            )
+            .await;
         let inline_tags = infer_inline_story_tag_names_from_prompt(&post_msgs);
 
         let result = execute_direct_model_turn(
@@ -1338,13 +1372,16 @@ async fn run_direct_remote_reroll(
             .map(|c| c.persona_name.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("User");
-        let sanitized_reply = sanitize_assistant_output_with_entities(
-            &edited_reply,
-            reroll_user_text,
-            &[reroll_char_name, reroll_persona_name],
-        );
-        let mut final_reply =
-            dedupe_trailing_status_lines_with_inline_tags(&sanitized_reply, &inline_tags);
+        let mut final_reply = if cfg.direct_guards_enabled {
+            let sanitized_reply = sanitize_assistant_output_with_entities(
+                &edited_reply,
+                reroll_user_text,
+                &[reroll_char_name, reroll_persona_name],
+            );
+            dedupe_trailing_status_lines_with_inline_tags(&sanitized_reply, &inline_tags)
+        } else {
+            edited_reply
+        };
         if *cancel_rx.borrow() {
             return Err(DirectTurnError::Cancelled);
         }
@@ -1683,6 +1720,7 @@ async fn run_direct_ooc_turn(
                         model_name: &profile.model,
                         selected_ooc_entries: &[],
                         ooc_thread_entries: &ooc_thread_entries,
+                        disable_guards: !cfg.direct_guards_enabled,
                     })
                 } else {
                     build_standalone_ooc_prompt_messages(&StandaloneOocInput {
@@ -1707,6 +1745,7 @@ async fn run_direct_ooc_turn(
                     clean_q,
                     false,
                     use_plugins,
+                    cfg.direct_guards_enabled,
                     &profile,
                 )
                 .await;

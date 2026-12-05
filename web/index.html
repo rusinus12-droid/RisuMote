@@ -2256,7 +2256,7 @@
       </h3>
       <div class="leave-preset-bar" id="leavePresetBar">
         <div class="leave-preset-info">
-          <b>🍃 Leave · 방랑 사서의 서가 r1.2</b>
+          <b>🍃 Leave · 방랑 사서의 서가 r2</b>
           <span>내장 AI 프리셋 토글 · RisuAI 임포트 RISUP · 가이드</span>
         </div>
         <div class="leave-preset-btns">
@@ -2270,7 +2270,7 @@
           원격 프롬으로 등록된 프리셋의 자체 토글은 선택 시 <b>자동 등록·연동</b>됩니다. 수동으로 추가할 때는 아래에 커스텀 토글 텍스트를 붙여넣고 필요 시 부모 원격 프롬을 지정하세요.
         </div>
         <select class="f-inp" id="ptParentPreset" style="margin-bottom:6px;"></select>
-        <input class="f-inp" id="ptName" placeholder="프리셋 이름 (예: Leave · 방랑 사서의 서가 r1.2)" style="margin-bottom:6px;" />
+        <input class="f-inp" id="ptName" placeholder="프리셋 이름 (예: Leave · 방랑 사서의 서가 r2)" style="margin-bottom:6px;" />
         <textarea class="f-inp" id="ptSyntax" rows="5" placeholder="RisuAI 프리셋의 커스텀 토글 텍스트를 그대로 붙여넣기..."></textarea>
         <div class="btn-row">
           <button class="btn" onclick="savePresetToggle()">저장</button>
@@ -2519,6 +2519,15 @@
           </select>
         </div>
       </div>
+      <label class="chk-row" style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border); border-bottom:none;">
+        <span>
+          <b>🛡️ RisuStand 자체 보정 가드 (<code>guards.rs</code>)</b>
+          <div style="font-size:11.5px; color:var(--sub); margin-top:2px;">
+            끄면 2-Pass 감사·패턴 가드·ARAYA 격리·출력 후처리를 비활성화해 PC RisuAI와 가까운 순정 환경으로 테스트합니다.
+          </div>
+        </span>
+        <input type="checkbox" id="directGuardsEnabledChk" checked />
+      </label>
       <div class="hint" id="directPresetHint" style="margin-top:6px;">
         PC에서 <code>risuai.sendChat()</code>을 쓸 수 없는 <code>원격 라우팅</code>에서는 이 프리셋과 <b>[🧩 모듈/설정]</b> 토글·로어북이 반영되며, <b>백엔드 플러그인 어댑터</b>에 켠 RisuAI v3 플러그인도 RisuAI <code>pluginStorage</code>·<code>DB</code>에 직접 연결되어 함께 동작합니다. (어댑터에 켜지 않은 다른 RisuAI 플러그인은 <b>PC 활성</b> 상태에서 동작합니다.)
       </div>
@@ -9785,18 +9794,18 @@
       if (!Array.isArray(routerCfg.presetToggles)) routerCfg.presetToggles = [];
       const activeDp = (routerCfg && typeof routerCfg.directPresetId === 'string') ? routerCfg.directPresetId : 'bundled:leave';
       const entry = {
-        id: data.id || 'preset-leave-r1.2',
+        id: data.id || 'preset-leave-r2',
         parentPresetId: 'bundled:leave',
-        name: '🍃 ' + (data.name || 'Leave · 방랑 사서의 서가 r1.2'),
+        name: '🍃 ' + (data.name || 'Leave · 방랑 사서의 서가 r2'),
         enabled: activeDp === 'bundled:leave',
         syntax: data.toggleSyntax,
       };
-      const idx = routerCfg.presetToggles.findIndex((x) => x && (x.id === entry.id || x.id === 'preset-leave-r1.1' || x.parentPresetId === 'bundled:leave'));
+      const idx = routerCfg.presetToggles.findIndex((x) => x && (x.id === entry.id || x.id === 'preset-leave-r1.2' || x.id === 'preset-leave-r1.1' || x.parentPresetId === 'bundled:leave'));
       if (idx >= 0) routerCfg.presetToggles[idx] = entry;
       else routerCfg.presetToggles.unshift(entry);
       routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify(routerCfg) });
       renderCustomToggles(true);
-      toast('🍃 Leave r1.2 프리셋 토글이 동기화되었습니다');
+      toast('🍃 Leave r2 프리셋 토글이 동기화되었습니다');
     } catch (e) {
       toast('Leave 토글 등록 오류: ' + (e && e.message ? e.message : '실패'));
     }
@@ -9882,7 +9891,7 @@
     const presetBlocks = ((routerCfg && routerCfg.presetToggles) || [])
       .filter((p) => {
         if (!p || p.enabled === false) return false;
-        const isBundledLeaveEntry = p.id === 'preset-leave-r1.2' || p.id === 'preset-leave-r1.1';
+        const isBundledLeaveEntry = p.id === 'preset-leave-r2' || p.id === 'preset-leave-r1.2' || p.id === 'preset-leave-r1.1';
         const parentId = p.parentPresetId || (isBundledLeaveEntry ? 'bundled:leave' : (knownCustomToggleIds.has(p.id) ? ('custom:' + p.id.slice(3)) : ''));
         if (parentId && parentId !== curDirectId) return false;
         if (parentId && modKeySet.size > 0) {
@@ -9899,7 +9908,7 @@
         source: p.name,
         syntax: p.syntax,
         isPreset: true,
-        isAutoManaged: Boolean(p.id === 'preset-leave-r1.2' || p.id === 'preset-leave-r1.1' || knownCustomToggleIds.has(p.id)),
+        isAutoManaged: Boolean(p.id === 'preset-leave-r2' || p.id === 'preset-leave-r1.2' || p.id === 'preset-leave-r1.1' || knownCustomToggleIds.has(p.id)),
         parentPresetId: p.parentPresetId || '',
       }));
     const blocks = [...presetBlocks, ...modBlocks];
@@ -10705,8 +10714,16 @@
       histModeEl.value = routerCfg.directHistoryMode || 'chunked';
     }
     const pipeModeEl = document.getElementById('directPipelineModeSel');
+    const guardsOn = routerCfg.directGuardsEnabled !== false;
     if (pipeModeEl) {
       pipeModeEl.value = routerCfg.directPipelineMode || 'single';
+      pipeModeEl.disabled = !guardsOn;
+      pipeModeEl.style.opacity = guardsOn ? '' : '0.55';
+      pipeModeEl.title = guardsOn ? '' : '자체 보정 가드가 꺼져 있어 단일 패스로 동작합니다';
+    }
+    const guardsChk = document.getElementById('directGuardsEnabledChk');
+    if (guardsChk) {
+      guardsChk.checked = guardsOn;
     }
   }
   const directHistoryModeSelEl = document.getElementById('directHistoryModeSel');
@@ -10735,6 +10752,25 @@
         renderRouterUI();
         toast('원격 생성 파이프라인 모드 변경됨');
       } catch (e) {
+        toast('설정 저장 실패: ' + (e && e.message ? e.message : '오류'));
+      }
+    };
+  }
+  const directGuardsEnabledChk = document.getElementById('directGuardsEnabledChk');
+  if (directGuardsEnabledChk) {
+    directGuardsEnabledChk.onchange = async () => {
+      const want = Boolean(directGuardsEnabledChk.checked);
+      try {
+        routerCfg = await api('/api/router/config', {
+          method: 'POST',
+          body: JSON.stringify({ directGuardsEnabled: want }),
+        });
+        renderRouterUI();
+        toast(routerCfg.directGuardsEnabled !== false
+          ? '🛡️ RisuStand 자체 보정 가드 켜짐'
+          : '🧪 자체 보정 가드 꺼짐 (RisuAI 순정 테스트 모드)');
+      } catch (e) {
+        directGuardsEnabledChk.checked = !want;
         toast('설정 저장 실패: ' + (e && e.message ? e.message : '오류'));
       }
     };

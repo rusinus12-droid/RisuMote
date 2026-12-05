@@ -61,6 +61,7 @@ async fn spawn_relay(
 struct MockOpenAiState {
     requests: Mutex<Vec<Value>>,
     ooc_mode: Mutex<bool>,
+    raw_override: Mutex<Option<String>>,
 }
 
 async fn spawn_mock_openai() -> (String, Arc<MockOpenAiState>, tokio::task::JoinHandle<()>) {
@@ -72,10 +73,13 @@ async fn spawn_mock_openai() -> (String, Arc<MockOpenAiState>, tokio::task::Join
         if msgs_str.contains("SLEEP_FOR_CANCEL") {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
+        let custom_reply = ms.raw_override.lock().unwrap().clone();
         let content =
             if *ms.ooc_mode.lock().unwrap() || msgs_str.contains("[LIBRARIAN_OOC_MODE:ACTIVE]") {
                 "<thinking>check</thinking>\n<ooc>Verified turn 1: Rain started at 21:00.</ooc>"
                     .to_string()
+            } else if let Some(ov) = custom_reply {
+                ov
             } else if msgs_str.contains("[TWO-PASS DRAFT ENGINE") {
                 "First draft prose advancing cleanly.".to_string()
             } else if msgs_str.contains("[TWO-PASS EDITORIAL POLISH") {
@@ -176,15 +180,24 @@ async fn presets_leave_custom_upload_switch_and_delete() {
 
     h1.abort();
 
-    // Verify legacy preset-leave-r1.1 toggle entry migrates cleanly to preset-leave-r1.2 without duplicates
+    // Verify legacy preset-leave-r1.1 and preset-leave-r1.2 toggle entries migrate cleanly to preset-leave-r2 without duplicates
     let legacy_cfg = RelayConfig {
-        preset_toggles: vec![json!({
-            "id": "preset-leave-r1.1",
-            "name": "Old Leave r1.1",
-            "enabled": true,
-            "syntax": "old_syntax",
-            "parentPresetId": "bundled:leave"
-        })],
+        preset_toggles: vec![
+            json!({
+                "id": "preset-leave-r1.1",
+                "name": "Old Leave r1.1",
+                "enabled": true,
+                "syntax": "old_syntax_1",
+                "parentPresetId": "bundled:leave"
+            }),
+            json!({
+                "id": "preset-leave-r1.2",
+                "name": "Old Leave r1.2",
+                "enabled": true,
+                "syntax": "old_syntax_2",
+                "parentPresetId": "bundled:leave"
+            }),
+        ],
         ..RelayConfig::default()
     };
     let (base_mig, _sm, hm) = spawn_relay(&repo_root, token, true, legacy_cfg).await;
@@ -204,10 +217,10 @@ async fn presets_leave_custom_upload_switch_and_delete() {
         .filter(|pt| pt["parentPresetId"] == "bundled:leave")
         .collect();
     assert_eq!(leave_entries.len(), 1);
-    assert_eq!(leave_entries[0]["id"], "preset-leave-r1.2");
+    assert_eq!(leave_entries[0]["id"], "preset-leave-r2");
     assert_eq!(
         leave_entries[0]["name"],
-        "🍃 Leave — Wandering Librarian Engine r1.2"
+        "🍃 Leave — Wandering Librarian Engine r2"
     );
     hm.abort();
 
@@ -1843,6 +1856,131 @@ async fn chat_journal_synthetic_id_matching_journal_commits_and_eviction() {
             );
         }
     }
+
+    handle.abort();
+    mock_h.abort();
+}
+
+#[tokio::test]
+async fn direct_guards_toggle_disables_two_pass_and_output_sanitizers_for_risuai_parity() {
+    let dir = temp_test_dir("risustand_p3_guards_toggle");
+    let _guard = DirCleanup(dir.clone());
+    let (mock_base, mock_state, mock_h) = spawn_mock_openai().await;
+    let token = "tok-guards-toggle";
+    let (base, _relay_state, handle) =
+        spawn_relay(&dir, token, false, make_cfg_for_mock(&mock_base)).await;
+    let client = Client::new();
+
+    // Default config exposes directGuardsEnabled = true
+    let initial_cfg: Value = client
+        .get(format!("{base}/api/router/config"))
+        .header("x-risustand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial_cfg["directGuardsEnabled"], true);
+
+    // Disable guards + enable two_pass to verify guards-off forces single-pass & skips output sanitizers
+    let updated_cfg: Value = client
+        .post(format!("{base}/api/router/config"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "directPipelineMode": "two_pass",
+            "directGuardsEnabled": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_cfg["directPipelineMode"], "two_pass");
+    assert_eq!(updated_cfg["directGuardsEnabled"], false);
+
+    // Register a custom preset + snapshot
+    client
+        .post(format!("{base}/api/presets/custom"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "filename": "vanilla.json",
+            "jsonObject": {
+                "name": "Vanilla Parity Preset",
+                "promptTemplate": [
+                    { "type": "plain", "role": "system", "text": "System rules" },
+                    { "type": "description" },
+                    { "type": "chat", "rangeStart": 0, "rangeEnd": "end" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    client
+        .post(format!("{base}/api/pc/poll"))
+        .header("x-risustand-token", token)
+        .json(&json!({
+            "snapshot": {
+                "charIndex": 0,
+                "chatIndex": 0,
+                "chatUuid": "chat-guards-off",
+                "charName": "Seoyeon",
+                "charContext": {
+                    "charId": "cha-guards-off",
+                    "name": "Seoyeon",
+                    "desc": "{{char}} smiles.",
+                    "personaName": "Minho"
+                },
+                "messages": [
+                    { "index": 0, "role": "user", "raw": "Hello", "chatId": "m0" }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    *mock_state.raw_override.lock().unwrap() = Some("1 번째로 문을 열었다.".to_string());
+    mock_state.requests.lock().unwrap().clear();
+
+    client
+        .post(format!("{base}/api/chat/send"))
+        .header("x-risustand-token", token)
+        .json(&json!({ "charIndex": 0, "chatIndex": 0, "text": "Open the door" }))
+        .send()
+        .await
+        .unwrap();
+
+    let mut got_cmd = None;
+    for _ in 0..40 {
+        let poll: Value = client
+            .post(format!("{base}/api/pc/poll"))
+            .header("x-risustand-token", token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if poll["command"].is_object() {
+            got_cmd = Some(poll["command"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let cmd = got_cmd.expect("append_messages command queued");
+    // Must NOT apply normalize_after_request_counter_spacing ("1 번째" -> "1번째") when guards are OFF
+    assert_eq!(cmd["payload"]["messages"][1]["data"], "1 번째로 문을 열었다.");
+    // Must perform only 1 LLM call (bypassing Pass 1/Pass 2 even though directPipelineMode == "two_pass")
+    let captured = mock_state.requests.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert!(!captured[0]["messages"]
+        .to_string()
+        .contains("[TWO-PASS DRAFT ENGINE"));
 
     handle.abort();
     mock_h.abort();

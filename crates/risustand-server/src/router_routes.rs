@@ -186,12 +186,17 @@ pub(crate) async fn post_v1_chat_completions(
         );
     };
 
+    let guards_enabled = state.config.read().await.direct_guards_enabled;
     let raw_msgs = req_body
         .get("messages")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let sanitized_msgs = sanitize_araya_openai_messages(&raw_msgs);
+    let sanitized_msgs = if guards_enabled {
+        sanitize_araya_openai_messages(&raw_msgs)
+    } else {
+        raw_msgs
+    };
     let messages = apply_prompt_override(&sanitized_msgs, &profile);
     let want_stream = req_body
         .get("stream")
@@ -528,6 +533,9 @@ pub(crate) async fn post_router_config(
         }
         if let Some(pm) = body.get("directPipelineMode").and_then(|v| v.as_str()) {
             cfg.direct_pipeline_mode = normalize_direct_pipeline_mode(pm);
+        }
+        if let Some(ge) = body.get("directGuardsEnabled").and_then(|v| v.as_bool()) {
+            cfg.direct_guards_enabled = ge;
         }
         if let Some(rtv) = body.get("remoteToggleValues").and_then(|v| v.as_object()) {
             cfg.remote_toggle_values.clear();

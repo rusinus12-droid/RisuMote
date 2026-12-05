@@ -130,7 +130,7 @@ impl PresetStore {
             .get("name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Leave — Wandering Librarian Engine r1.2")
+            .unwrap_or("Leave — Wandering Librarian Engine r2")
             .to_string();
         let toggle_syntax = parsed
             .get("customPromptTemplateToggle")

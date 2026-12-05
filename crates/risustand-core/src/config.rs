@@ -273,6 +273,8 @@ pub struct RelayConfig {
     pub direct_history_mode: String,
     #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub direct_pipeline_mode: String,
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
+    pub direct_guards_enabled: bool,
     #[serde(deserialize_with = "lenient_serde::btree_map_string_or_default")]
     pub remote_toggle_values: BTreeMap<String, String>,
     #[serde(deserialize_with = "lenient_serde::btree_map_vec_string_or_default")]
@@ -306,6 +308,7 @@ impl Default for RelayConfig {
             direct_preset_id: "bundled:leave".to_string(),
             direct_history_mode: "chunked".to_string(),
             direct_pipeline_mode: "single".to_string(),
+            direct_guards_enabled: true,
             remote_toggle_values: BTreeMap::new(),
             disabled_lore_entries: BTreeMap::new(),
             enabled_module_lore_entries: BTreeMap::new(),
@@ -598,6 +601,7 @@ pub fn sanitize_config_for_client(cfg: &RelayConfig) -> Value {
         "directPresetId": if cfg.direct_preset_id.is_empty() { "bundled:leave" } else { &cfg.direct_preset_id },
         "directHistoryMode": normalize_direct_history_mode(&cfg.direct_history_mode),
         "directPipelineMode": normalize_direct_pipeline_mode(&cfg.direct_pipeline_mode),
+        "directGuardsEnabled": cfg.direct_guards_enabled,
         "directPresets": [],
         "presetDefaultToggleValues": {},
         "remoteToggleValues": cfg.remote_toggle_values,
@@ -715,6 +719,12 @@ mod tests {
         assert_eq!(cfg.active_profile_id, "p-groq");
         assert_eq!(cfg.aux_profile_id, "inherit");
         assert!(cfg.remote_direct_only);
+        assert!(cfg.direct_guards_enabled);
+        assert!(RelayConfig::default().direct_guards_enabled);
+
+        let guards_off_val = serde_json::json!({ "directGuardsEnabled": false });
+        let guards_off_cfg: RelayConfig = serde_json::from_value(guards_off_val).unwrap();
+        assert!(!guards_off_cfg.direct_guards_enabled);
         assert_eq!(cfg.image_gen.width, 1024);
         assert_eq!(cfg.image_gen.steps, 28);
         assert!((cfg.image_gen.scale - 5.5).abs() < 1e-6);

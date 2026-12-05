@@ -299,6 +299,34 @@ mod tests {
             matches!((idx_cnt_out, idx_cot_out, idx_card), (Some(cnt), Some(cot), Some(c)) if cnt < c && cot < c),
             "Leave counter-spacing and CoT-header cleanup regexes must appear before <statusdata> card renderer"
         );
+        let idx_secret_out = regexes.iter().position(|r| {
+            r.get("type").and_then(|v| v.as_str()) == Some("editoutput")
+                && r.get("in")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("비밀|secret") && s.contains("[\\s\\S]*?"))
+        });
+        let idx_secret_disp = regexes.iter().position(|r| {
+            r.get("type").and_then(|v| v.as_str()) == Some("editdisplay")
+                && r.get("in")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("비밀|secret") && s.contains("[\\s\\S]*?"))
+        });
+        assert!(
+            matches!((idx_secret_out, idx_secret_disp, idx_card), (Some(so), Some(sd), Some(c)) if so < c && sd < c),
+            "Leave [[비밀]]/[[secret]] editoutput and editdisplay regexes must appear before <statusdata> card renderer"
+        );
+        assert!(
+            !regexes.iter().any(|r| {
+                matches!(
+                    r.get("type").and_then(|v| v.as_str()),
+                    Some("editinput" | "editprocess")
+                ) && r
+                    .get("in")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("비밀|secret"))
+            }),
+            "Secret hiding regexes must never rewrite editinput or editprocess"
+        );
 
         let reencoded = encode_risup_preset(&decoded).expect("re-encode .risup");
         let redecoded = decode_risup_preset(&reencoded).expect("decode re-encoded .risup");

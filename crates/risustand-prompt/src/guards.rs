@@ -2310,11 +2310,96 @@ where
     String::new()
 }
 
+/// Strips RP-only anti-user-impersonation / anti-puppeteering clauses from card lore,
+/// system prompts, or user persona blocks when Novel Mode is active, while preserving
+/// NPC-autonomy rules (e.g. "Do not decide Seryeong's feelings") and world lore.
+pub fn neutralize_rp_agency_clauses_for_novel_mode(text: &str, persona_name: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+    let prohibit_re = Regex::with_flags(
+        r"(?:\b(?:never|do\s+not|don't|must\s+not|avoid|forbid|prohibit)\b|only\s+as\s+far\s+as\s+the\s+user\s+wrote|removes?\s+player\s+agency|without\s+removing\s+player\s+agency|anti-?puppeteering|\bno\s+(?:godmoding|puppeting)\b|금지|하지\s*마|하지\s*말|작성하지|묘사하지|결정하지|대신\s*(?:쓰|말|행동)하지|임의로\s*(?:작성|생성|결정|묘사)|사칭\s*(?:금지|하지)|조종\s*(?:금지|하지)|禁止|勝手に|書かない|代弁しない)",
+        "i",
+    )
+    .expect("re");
+
+    let clean_persona = persona_name.trim();
+    let target_pat = if clean_persona.chars().count() >= 2
+        && !clean_persona.eq_ignore_ascii_case("user")
+    {
+        let escaped = escape_regexp_str(clean_persona);
+        format!(
+            r"(?:\{{\{{user\}}\}}|\b(?:the\s+)?user(?:'s)?\b|\bplayer(?:'s)?\b|player\s+agency|user\s+agency|유저|사용자|플레이어|ユーザー|プレイヤー|{escaped})"
+        )
+    } else {
+        r"(?:\{\{user\}\}|\b(?:the\s+)?user(?:'s)?\b|\bplayer(?:'s)?\b|player\s+agency|user\s+agency|유저|사용자|플레이어|ユーザー|プレイヤー)".to_string()
+    };
+    let target_re = Regex::with_flags(&target_pat, "i").expect("re");
+
+    let object_re = Regex::with_flags(
+        r"(?:\b(?:dialogue|dialog|speech|words|lines|thoughts|feelings|decisions|actions|control|agency)\b|(?:act|speak|write)\s+for|puppet|godmod|impersonat|as\s+far\s+as\s+the\s+user\s+wrote|대사|발언|행동|생각|감정|내면|결정|사칭|조종|주도권|セリフ|台詞|発言|行動|思考|感情|代弁)",
+        "i",
+    )
+    .expect("re");
+
+    let is_rp_agency_clause = |segment: &str| -> bool {
+        prohibit_re.find(segment).is_some()
+            && target_re.find(segment).is_some()
+            && object_re.find(segment).is_some()
+    };
+
+    let sent_split_re = Regex::new(r"(?<=[.!?。！？])\s+").expect("re");
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for raw_line in text.split('\n') {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        if trimmed.chars().count() <= 420 {
+            if is_rp_agency_clause(trimmed) {
+                changed = true;
+                continue;
+            }
+            out_lines.push(raw_line.to_string());
+        } else {
+            let sentences = split_with_regex(&sent_split_re, raw_line);
+            let mut kept = Vec::new();
+            let mut line_changed = false;
+            for sent in sentences {
+                if !sent.trim().is_empty() && is_rp_agency_clause(sent) {
+                    line_changed = true;
+                    changed = true;
+                } else if !sent.trim().is_empty() {
+                    kept.push(sent.trim());
+                }
+            }
+            if !line_changed {
+                out_lines.push(raw_line.to_string());
+            } else if !kept.is_empty() {
+                out_lines.push(kept.join(" "));
+            }
+        }
+    }
+
+    if !changed {
+        return text.to_string();
+    }
+    let joined = out_lines.join("\n");
+    let multi_nl = Regex::new(r"\n{3,}").expect("re");
+    regex_replace_all(&multi_nl, &joined, "\n\n")
+        .trim()
+        .to_string()
+}
+
 pub struct DeterministicAuditOptions<'a> {
     pub prev_assistant_text: &'a str,
     pub user_text: &'a str,
     pub persona_name: &'a str,
     pub is_rp_mode: bool,
+    pub is_novel_mode: bool,
     pub intimate_asset_mode: bool,
     pub registered_assets: Option<&'a [String]>,
 }
@@ -2333,6 +2418,54 @@ fn split_with_regex<'a>(re: &Regex, input: &'a str) -> Vec<&'a str> {
     }
     out.push(&input[last..]);
     out
+}
+
+fn user_prompt_requests_counting(user_text: &str) -> bool {
+    let re = Regex::with_flags(
+        r"(?:(?:숫자|초|숨|호흡|박자|걸음|계단|횟수|손가락|몇\s*개|몇\s*번)(?:을|를)?\s*)?(?:세어|세고|세는|세라|세봐|세\s*봐|세기|카운트)|\b(?:count|counting|tally)\b|(?:数え|カウント)",
+        "i",
+    )
+    .expect("re");
+    re.find(user_text).is_some()
+}
+
+fn detect_counting_habit_cliches(text: &str) -> Vec<String> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let patterns = [
+        Regex::new(
+            r"(?:숫자|호흡|박자|리듬|걸음|계단|손가락|횟수|순서|촉감|의자|창문|타일|마디|멈춤|(?:^|[^가-힣])(?:초|숨|문|칸))(?:을|를)?\s*(?:세(?:고|었|며|기|려|는|어|다)|셌다|센다)",
+        )
+        .expect("re"),
+        Regex::new(
+            r"세는\s*(?:습관|버릇|사람|얼굴|모양)|(?:숫자|손가락)\s*세기(?:\s*(?:습관|버릇|실패|중단|포기|고착))?",
+        )
+        .expect("re"),
+        Regex::new(
+            r"(?:속으로|입속으로|습관처럼|습관적으로|무의식적으로)\s*(?:숫자를?\s*)?(?:세(?:고|었|며|기|려|는|어|다)|셌다|센다)|(?:무엇|무언가|뭔가)를?\s*(?:세(?:고|었|며|는)|셌다|센다)",
+        )
+        .expect("re"),
+        Regex::with_flags(
+            r"\b(?:silently\s+|habitually\s+|mentally\s+)?(?:counting|counted|tallying)\s+(?:the\s+)?(?:seconds|breaths|beats|steps|tiles|fingers|numbers|repetitions|chairs|doors)\b|\bhabit\s+of\s+counting\b",
+            "i",
+        )
+        .expect("re"),
+        Regex::new(r"(?:数字|秒|息|呼吸|歩数|階段|指|回数)を(?:数え|かぞえ)").expect("re"),
+    ];
+    let mut matches = Vec::new();
+    for re in &patterns {
+        for m in re.find_iter(text) {
+            let snippet = normalize_spaces(text[m.range()].trim());
+            if !snippet.is_empty() && !matches.contains(&snippet) {
+                matches.push(snippet);
+                if matches.len() >= 5 {
+                    return matches;
+                }
+            }
+        }
+    }
+    matches
 }
 
 /// Runs all 10 deterministic guards on a Pass 1 draft before Pass 2 polish.
@@ -2384,7 +2517,13 @@ pub fn audit_draft_with_deterministic_guards(
             let persona_patterns = [
                 (
                     format!(
-                        r"{escaped}(?:은|는|이|가)\s+[^.!?\n]{{0,32}}(?:했다|말했다|물었다|되물었다|내뱉었다|중얼거렸다|속삭였다|외쳤다|덧붙였다|받았다|들었다|웃었다|움직였다|대답했다|일어났다|일어섰다|내려놓았다|집어\s*들었다|잡았다|뻗었다|돌아섰다|걸어갔다|나갔다|돌아왔다|앉았다|누웠다|고개를\s*(?:저었|끄덕였|돌렸|들었|숙였)|입을\s*열었|손을\s*(?:뻗|내밀|잡|올렸))"
+                        r"{escaped}(?:은|는|이|가)\s+[^.!?\n]{{0,32}}(?:했다|말했다|물었다|되물었다|내뱉었다|중얼거렸다|속삭였다|외쳤다|덧붙였다|받았다|들었다|웃었다|움직였다|대답했다|일어났다|일어섰다|내려놓았다|집어\s*들었다|잡았다|뻗었다|돌아섰다|걸어갔다|나갔다|돌아왔다|앉았다|누웠다|물러났다|물러섰다|내려왔다|비켰다|떼었다|떼어냈다|풀었다|멈췄다|고개를\s*(?:저었|끄덕였|돌렸|들었|숙였)|입을\s*열었|손을\s*(?:뻗|내밀|잡|올렸|떼었|풀었))"
+                    ),
+                    "",
+                ),
+                (
+                    format!(
+                        r"{escaped}의\s+(?:손|양손|손바닥|손가락|손목|팔|몸|무릎|체중|어깨|고개|입술)(?:이|가)\s+[^.!?\n]{{0,16}}(?:떨어졌|물러났|물러섰|풀렸|비켰|내려왔|내려갔|떼어졌|움직였|멈췄|거둬졌|빠져나갔|올라갔|돌아갔)"
                     ),
                     "",
                 ),
@@ -2396,17 +2535,57 @@ pub fn audit_draft_with_deterministic_guards(
                 ),
                 (
                     format!(
+                        r"\b{escaped}'s\s+(?:hand|hands|arm|arms|grip|fingers|body|weight)\s+(?:pulled\s+back|lifted|dropped|loosened|let\s+go|moved\s+away|shifted\s+off|fell\s+away)\b"
+                    ),
+                    "i",
+                ),
+                (
+                    format!(
                         r"{escaped}(?:は|が)[^。！？\n]{{0,20}}(?:言った|聞いた|答えた|受け取った|拾った|笑った|頷いた|立ち上がった|歩いた|掴んだ)"
                     ),
                     "",
                 ),
+                (
+                    format!(
+                        r"{escaped}の(?:手|腕|指|体|膝|体重)が[^。！？\n]{{0,12}}(?:離れた|引いた|緩んだ|どいた|下りた|止まった)"
+                    ),
+                    "",
+                ),
             ];
+            let user_enacted_phys_re = Regex::with_flags(
+                r"벗기|벌리|앉|눕|일어나|다가가|물러|돌아|안|끌어|옮기|올리|내리|열|닫|꺼내|잡|\b(?:strip|undress|spread|sit|lie|stand|move|approach|step|hug|pull|lift|open|close|take)\b",
+                "i",
+            )
+            .expect("re");
+            let user_has_phys_cmd = user_enacted_phys_re.find(opts.user_text).is_some();
+            let phys_exec_re = Regex::with_flags(
+                r"내려와|내려왔|내려앉|물러나|물러났|옮겨|옮겼|비켜|비켰|무릎|다리\s*사이|발치|벗기|벗겼|벌리|벌렸|풀었|열었|닫았|\b(?:shifted|moved|slid|kneel|unhook|removed|spread|opened|closed)\b",
+                "i",
+            )
+            .expect("re");
+            let unprompted_withdraw_re = Regex::with_flags(
+                r"떨어졌|거둬졌|멈췄|\b(?:pulled\s+back|fell\s+away|loosened|let\s+go)\b",
+                "i",
+            )
+            .expect("re");
+            let dialogue_verb_re = Regex::with_flags(
+                r"말했|물었|되물었|내뱉었|중얼거렸|속삭였|외쳤|덧붙였|대답했|\b(?:said|asked|replied|answered)\b|言った|聞いた|答えた",
+                "i",
+            )
+            .expect("re");
             for (pat, flags) in persona_patterns {
                 if let Ok(re) = Regex::with_flags(&pat, flags) {
                     if let Some(m) = re.find(&visible_draft) {
                         let snippet = normalize_spaces(&visible_draft[m.start()..m.end()]);
                         let head = truncate_chars(&snippet, 14).to_lowercase();
                         if !user_norm_lower.contains(&head) {
+                            if user_has_phys_cmd
+                                && phys_exec_re.find(&snippet).is_some()
+                                && dialogue_verb_re.find(&snippet).is_none()
+                                && unprompted_withdraw_re.find(&snippet).is_none()
+                            {
+                                continue;
+                            }
                             impersonated = true;
                             break;
                         }
@@ -2431,8 +2610,213 @@ pub fn audit_draft_with_deterministic_guards(
         if impersonated {
             issues.push(DraftAuditIssue {
                 code: "rp_impersonation".into(),
-                message: "RP agency violation detected (inventing {{user}} actions/dialogue or third-person proxying via 그가/그녀가 / he/she / 彼/彼女). Delete every invented {{user}} beat and stop cleanly at the NPC/world reaction.".into(),
+                message: "RP agency violation detected (inventing {{user}} actions/dialogue, possessive body-part disengagement like `{{user}}의 손이 떨어졌다`, or third-person proxying via 그가/그녀가 / he/she / 彼/彼女). Delete every invented {{user}} beat, preserve any mounted/pinned physical posture instead of teleporting a pinned NPC away, and stop cleanly at the NPC/world reaction.".into(),
             });
+        }
+    }
+
+    // 2b) Novel Mode silent-protagonist & pronoun-only check
+    if opts.is_novel_mode && !opts.is_rp_mode && visible_draft.chars().count() >= 120 {
+        let user_silence_re = Regex::with_flags(
+            r"(?:아무\s*말도\s*(?:하지|안)|말\s*없이|말없이|입을\s*다물|침묵(?:을|만|하며|한\s*채)|대답하지\s*않|묵묵히|혼자\s*있는|단독\s*시점|자고\s*있|잠든|기절|재갈|stay\s+silent|say\s+nothing|without\s+speaking|doesn'?t\s+speak|remains?\s+silent|off-?scene|solo\s+scene|黙ったまま|何も言わ|無言で)",
+            "i",
+        )
+        .expect("re");
+        if user_silence_re.find(opts.user_text).is_none() {
+            let mut paras: Vec<String> = Vec::new();
+            for raw_line in visible_draft.split('\n') {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if (lower.starts_with('<') && lower.ends_with('>'))
+                    || (trimmed.starts_with("{{") && trimmed.ends_with("}}"))
+                    || trimmed.starts_with("◈CG")
+                    || trimmed.starts_with("⏱️")
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with("---")
+                    || is_emoji_status_bracket_line(trimmed)
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                {
+                    continue;
+                }
+                paras.push(trimmed.to_string());
+            }
+
+            let quote_span_re =
+                Regex::new(r"“[^”\n]+”|\x22[^\x22\n]+\x22|「[^」\n]+」|『[^』\n]+』").expect("re");
+            let quote_strip_re =
+                Regex::new(r"“[^”\n]*”|\x22[^\x22\n]*\x22|「[^」\n]*」|『[^』\n]*』").expect("re");
+            let sent_split_re = Regex::new(r"(?<=[.!?…。！？])\s+").expect("re");
+
+            let clean_persona = opts.persona_name.trim();
+            let has_named_persona =
+                clean_persona.chars().count() >= 2 && !clean_persona.eq_ignore_ascii_case("user");
+            let persona_label = if has_named_persona {
+                clean_persona
+            } else {
+                "{{user}}"
+            };
+
+            let persona_speech_re = if has_named_persona {
+                let escaped = escape_regexp_str(clean_persona);
+                let pat = format!(
+                    r"(?:(?:^|[.!?…”’\x22\n]\s*){escaped}(?:은|는|이|가|도)\s+[^.!?\n]{{0,45}}(?:말했|물었|되물었|답했|대답했|받아쳤|덧붙였|내뱉었|웃으며|피식|씩\s*웃|입을\s*열|중얼거렸|속삭였|외쳤|건넸|던졌|찔렀|놀렸|받았|응수했|대꾸했|끼어들었|말을\s*이|입을\s*뗐|꺼냈|물어봤|웃었|농담|장난|대꾸|응수|반박|제안|부탁|청했|투덜|소리쳤|대답|질문)|{escaped}의\s*(?:목소리|말투|대답|웃음소리|음성)|(?:^|\s){escaped}\s*[:：]|\b{escaped}\s+(?:said|asked|replied|answered|retorted|teased|added|murmured|whispered|laughed|chuckled|grinned|smiled|shrugged|leaned|stepped|cut\s+in|shot\s+back|chimed\s+in|offered|countered|spoke|called|rejoined|sighed|quipped|protested|insisted|interjected)\b|(?:^|[。！？「」『』\n]\s*){escaped}(?:は|が|も)(?!\s*(?:言った言葉|の言葉))[^。！？\n]{{0,24}}(?:言っ|聞い|答え|返し|笑っ|呟い|囁い|口を開|尋ね|からかっ))"
+                );
+                Regex::with_flags(&pat, "i").ok()
+            } else {
+                None
+            };
+            let persona_start_re = if has_named_persona {
+                let escaped = escape_regexp_str(clean_persona);
+                let pat = format!(
+                    r"^(?:{escaped}(?:은|는|이|가|도)\b|{escaped}\s+\w|{escaped}(?:は|が|も))"
+                );
+                Regex::with_flags(&pat, "i").ok()
+            } else {
+                None
+            };
+            let any_speech_verb_re = Regex::with_flags(
+                r"(?:말했|물었|되물었|답했|대답했|받아쳤|덧붙였|내뱉었|속삭였|중얼거렸|외쳤|대꾸했|응수했|\b(?:said|asked|replied|answered|whispered|murmured|retorted)\b|言った|聞いた|答えた)",
+                "i",
+            )
+            .expect("re");
+
+            let pronoun_speech_re = Regex::with_flags(
+                r"(?:(?:^|[.!?…”’\x22\n]\s*)(?:그가|그는|그도|그녀가|그녀는|그녀도)\s+[^.!?\n]{0,40}(?:말했|물었|되물었|답했|대답했|받아쳤|덧붙였|내뱉었|웃으며|피식|씩\s*웃|입을\s*열|중얼거렸|속삭였|외쳤|건넸|던졌|찔렀|놀렸|받았|응수했|대꾸했|끼어들었|말을\s*이|입을\s*뗐|꺼냈|물어봤|웃었|농담|장난|대꾸|응수|반박|제안)|(?:^|[.!?…”’\x22\n]\s*)(?:he|she)\s+(?:said|asked|replied|answered|retorted|teased|added|murmured|whispered|laughed|chuckled|grinned|shot\s+back|cut\s+in|offered|countered|spoke|quipped)\b|(?:^|[。！？「」『』\n]\s*)(?:彼|彼女)(?:は|が|も)[^。！？\n]{0,20}(?:言った|聞いた|答えた|返した|笑った|呟いた|囁いた|口を開いた|尋ねた|からかった)|(?:^|[.!?…”’\x22\n]\s*)(?:내가|나는|나도)\s+[^.!?\n]{0,36}(?:말했|물었|되물었|답했|대답했|받아쳤|덧붙였|웃으며|입을\s*열|중얼거렸|건넸|던졌|응수했|대꾸했|물어봤|웃었)|(?:^|[.!?…”’\x22\n]\s*)I\s+(?:said|asked|replied|answered|retorted|teased|added|murmured|laughed|chuckled|grinned|quipped)\b|(?:^|[。！？「」『』\n]\s*)(?:俺|僕|私)(?:は|が|も)[^。！？\n]{0,20}(?:言った|聞いた|答えた|返した|笑った|呟いた|尋ねた))",
+                "i",
+            )
+            .expect("re");
+
+            let is_protagonist_speech_seg = |seg: &str, allow_action_beat: bool| -> bool {
+                let s = seg.trim();
+                if s.is_empty() {
+                    return false;
+                }
+                if persona_speech_re
+                    .as_ref()
+                    .is_some_and(|re| re.find(s).is_some())
+                {
+                    return true;
+                }
+                if pronoun_speech_re.find(s).is_some() {
+                    return true;
+                }
+                if allow_action_beat
+                    && persona_start_re
+                        .as_ref()
+                        .is_some_and(|re| re.find(s).is_some())
+                    && any_speech_verb_re.find(s).is_none()
+                {
+                    return true;
+                }
+                false
+            };
+
+            let mut quote_para_count = 0usize;
+            let mut protagonist_spoken_beats = 0usize;
+            let mut narration_parts: Vec<String> = Vec::with_capacity(paras.len());
+            let mut stripped_paras: Vec<String> = Vec::with_capacity(paras.len());
+            let mut has_quote: Vec<bool> = Vec::with_capacity(paras.len());
+
+            for p in &paras {
+                let q = quote_span_re.find(p).is_some();
+                let stripped = regex_replace_all(&quote_strip_re, p, " ")
+                    .trim()
+                    .to_string();
+                has_quote.push(q);
+                narration_parts.push(stripped.clone());
+                stripped_paras.push(stripped);
+            }
+
+            for i in 0..paras.len() {
+                if !has_quote[i] {
+                    continue;
+                }
+                quote_para_count += 1;
+                let cur_narration = &stripped_paras[i];
+                let mut matched = is_protagonist_speech_seg(cur_narration, true);
+
+                if !matched && i > 0 && !stripped_paras[i - 1].is_empty() {
+                    let indirect_speech_re =
+                        Regex::new(r"(?:다고|라고|냐고|자고)[.!?…]*(?:\s|$)").expect("re");
+                    if indirect_speech_re.find(&stripped_paras[i - 1]).is_none() {
+                        let prev_sents = split_with_regex(&sent_split_re, &stripped_paras[i - 1]);
+                        if let Some(last_sent) =
+                            prev_sents.iter().rev().find(|s| !s.trim().is_empty())
+                        {
+                            if is_protagonist_speech_seg(last_sent, !has_quote[i - 1]) {
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+                if !matched
+                    && cur_narration.is_empty()
+                    && i + 1 < paras.len()
+                    && !stripped_paras[i + 1].is_empty()
+                {
+                    let indirect_speech_re =
+                        Regex::new(r"(?:다고|라고|냐고|자고)[.!?…]*(?:\s|$)").expect("re");
+                    if indirect_speech_re.find(&stripped_paras[i + 1]).is_none() {
+                        let next_sents =
+                            split_with_regex(&sent_split_re, &stripped_paras[i + 1]);
+                        if let Some(first_sent) =
+                            next_sents.iter().find(|s| !s.trim().is_empty())
+                        {
+                            if is_protagonist_speech_seg(first_sent, false) {
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+                if matched {
+                    protagonist_spoken_beats += 1;
+                }
+            }
+
+            let narration_all = narration_parts.join("\n");
+            let persona_mentions = if has_named_persona {
+                let escaped = escape_regexp_str(clean_persona);
+                Regex::with_flags(&escaped, "i")
+                    .ok()
+                    .map(|re| re.find_iter(&narration_all).count())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
+            if quote_para_count >= 2 && protagonist_spoken_beats == 0 {
+                let name_note = if has_named_persona && persona_mentions == 0 {
+                    format!(" and never refers to {persona_label} by name in narration")
+                } else {
+                    String::new()
+                };
+                issues.push(DraftAuditIssue {
+                    code: "novel_silent_protagonist".into(),
+                    message: format!(
+                        "Novel Mode silent-protagonist violation: the draft has {quote_para_count} quoted dialogue paragraphs but 0 direct quoted spoken lines attributed to {persona_label}{name_note}. Rewrite the scene so {persona_label} actively speaks in at least 2-3 natural direct quoted lines (\"...\") — NOT indirect speech summaries or mute backdrop — with explicit name grounding ({persona_label}) and physical/verbal reactions matching [USER PERSONA], overriding any RP-agency bans in card lorebook or persona."
+                    ),
+                });
+            } else if has_named_persona
+                && visible_draft.chars().count() >= 300
+                && persona_mentions == 0
+            {
+                let bare_pronoun_re = Regex::new(
+                    r"(?:그가|그는|그의|그를|그에게|그녀가|그녀는|그녀의|그녀를|그녀에게)",
+                )
+                .expect("re");
+                let pronoun_count = bare_pronoun_re.find_iter(&narration_all).count();
+                if pronoun_count >= 2 {
+                    issues.push(DraftAuditIssue {
+                        code: "novel_protagonist_pronoun_only".into(),
+                        message: format!(
+                            "Novel Mode protagonist-grounding issue: {persona_label} is referred to only via third-person pronouns ({pronoun_count} times) with 0 explicit name mentions in narration. Anchor {persona_label} explicitly by name in narration while keeping unknown NPC dialogue free of {persona_label}'s name if unintroduced."
+                        ),
+                    });
+                }
+            }
         }
     }
 
@@ -2455,6 +2839,44 @@ pub fn audit_draft_with_deterministic_guards(
             code: "crutch_adverb_overuse".into(),
             message: format!("Repetitive crutch intensifier adverbs detected ({crutch_count} matches). Keep at most 1 per scene and replace the rest with concrete physical timing or motion."),
         });
+    }
+
+    // 3b) Invented counting-habit cliche check (prose + <statusdata> HUD)
+    if !user_prompt_requests_counting(opts.user_text) {
+        let mut counting_hits = detect_counting_habit_cliches(&visible_draft);
+        let status_block_re =
+            Regex::with_flags(r"<statusdata\b[^>]*>([\s\S]*?)(?:</statusdata>|$)", "i")
+                .expect("re");
+        let hud_counting_re =
+            Regex::new(r"(?:숫자|손가락)\s*세(?:기|는|고|었)|세는\s*(?:습관|버릇)").expect("re");
+        for sm in status_block_re.find_iter(draft_text) {
+            if let Some(range) = sm.group(1) {
+                let inner = &draft_text[range];
+                for hit in detect_counting_habit_cliches(inner) {
+                    if !counting_hits.contains(&hit) && counting_hits.len() < 5 {
+                        counting_hits.push(hit);
+                    }
+                }
+                for hm in hud_counting_re.find_iter(inner) {
+                    let snippet = normalize_spaces(inner[hm.range()].trim());
+                    if !snippet.is_empty()
+                        && !counting_hits.contains(&snippet)
+                        && counting_hits.len() < 5
+                    {
+                        counting_hits.push(snippet);
+                    }
+                }
+            }
+        }
+        if !counting_hits.is_empty() {
+            let preview = counting_hits.join(", ");
+            issues.push(DraftAuditIssue {
+                code: "counting_habit_cliche".into(),
+                message: format!(
+                    "Invented character counting-habit cliche detected ({preview}). Remove unprompted counting/tallying habits from prose and HUD/status lines unless explicitly defined in the character card or requested by the user; show tension, focus, or endurance through varied physical action, posture, gaze, silence, or surroundings instead."
+                ),
+            });
+        }
     }
 
     // 4) User-quote echo in opening
@@ -2910,6 +3332,265 @@ pub fn audit_draft_with_deterministic_guards(
                     suspect_quotes.join("; ")
                 ),
             });
+        }
+    }
+
+    // 8b) Smooth, calm, uninterrupted spoken dialogue during active thrusting
+    {
+        let sexual_context_re = Regex::with_flags(
+            r"(?:삽입|관통|추삽|허리짓|피스톤|박아|처박|쑤셔|질\s*안|질내|보지|자지|귀두|성기|자궁|애액|정액|사정|전라|나체|알몸|후배위|뒤치기|정상위|기승위|측위|대면좌위|신음|교성|쾌감|절정|질\s*벽|내벽|안쪽\s*벽|\b(?:penetrat(?:ion|ing|ed)|thrust(?:ing|s)?\s+(?:into|inside)|cock|pussy|vagina|cum|ejaculat(?:ion|ed|ing)|orgasm|moan(?:ing|ed)?|doggystyle|missionary|cowgirl|naked|nude)\b|挿入|ピストン|膣|精液|射精|絶頂|喘ぎ|正常位|後背位)",
+            "i",
+        )
+        .expect("re");
+        let has_sexual_context = opts.intimate_asset_mode
+            || sexual_context_re.find(opts.user_text).is_some()
+            || sexual_context_re.find(opts.prev_assistant_text).is_some()
+            || sexual_context_re.find(&visible_draft).is_some();
+
+        if has_sexual_context {
+            let active_thrust_re = Regex::with_flags(
+                r#"(?:허리(?:를|가)\s*(?:[^\s.!?"“”']+\s+){0,3}(?:움직이|흔들|부딪|처박|박아|짓누르|밀어\s*넣|퍼부|격렬)|허리\s*움직임|허리짓|추삽|피스톤|(?:안쪽|질\s*안|보지|자궁|항문|뒤)(?:을|를|에|으로|까지)?\s*(?:[^\s.!?"“”']+\s+){0,2}(?:찌르|찔러|박아|처박|쑤시|쑤셔|관통|파고들|부딪히|밀어\s*넣|쳐올리)|깊숙이\s*(?:찌르|찔러|박아|처박|밀어\s*넣|쳐올리)|\b(?:thrust(?:ing|s)?\s+(?:in(?:to|side)?|deep|hard|faster|again|steadily)|pounding\s+(?:in(?:to)?|her|him)|driving\s+(?:into|deep(?:er)?\s+into)|pumping\s+(?:into|in\s+and\s+out)|slamming\s+(?:into|his\s+hips))\b|腰を(?:動かし|振|打ち付け|叩きつけ|押し付け)|ピストン|奥(?:を|まで|に)(?:突い|突き|貫|押し込))"#,
+                "i",
+            )
+            .expect("re");
+            let thrust_stop_re = Regex::with_flags(
+                r"(?:움직임(?:이|을)\s*(?:멈췄|멈추|멎었|멎고|거두)|허리(?:를|가)\s*(?:멈췄|멈추|멎었)|(?:안에서|몸에서|질에서)\s*(?:빼냈|빠져나왔|뽑아냈)|물러났|물러섰|몸을\s*떼|\b(?:stopped\s+(?:moving|thrusting)|stilled\s+inside|pulled\s+out|slipped\s+out|withdrew\s+from)\b|動きを止め|腰を止め|引き抜い|抜け落ち)",
+                "i",
+            )
+            .expect("re");
+            let para_sep_re = Regex::new(r"\r?\n\s*\r?\n").expect("re");
+            let quote_re =
+                Regex::new(r#"(?:["“]([^"”\n]{2,200})["”]|[「『]([^」』\n]{2,200})[」』])"#)
+                    .expect("re");
+            let vocal_cue_re = Regex::with_flags(
+                r"(?:으으+음|으으+응|으응|으읍|흐읍|흐읏|하읏|아읏|응읏|으읏|으윽|으극|크윽|커억|으으+(?:$|[^가-힣])|아앙|하앙|흐앙|아악|으악|아흐|하아|흐아|하앗|아앗|아아+|으긋|끄응|흐윽|으흑|허억|흐으|아으|하으|(?:^|[^가-힣])(?:읏|앗|흑|흣|헉|윽|악|큿|으(?=[….\-—!,]))(?:$|[^가-힣])|\b(?:ah+|aah+|hah+|ngh+|mgh+|mm+h?|uh+|oh+|ugh+|nngh+|ghk|hngh|ghh+|urgh+|argh+|kgh+|grh+|hn+gh?)\b|あっ|あぁ|んっ|んぁ|はぁ|はっ|ひっ|くっ|うっ|ふぁ|やっ|いっ|ぁっ|ぐっ|ぎっ|あがっ|うぅ)",
+                "i",
+            )
+            .expect("re");
+            let stutter_re = Regex::new(
+                r"(?:([가-힣])[,.…\s-]{1,3}\1|\b([A-Za-z]{1,3})[-—]\2|([ぁ-んァ-ヶ])[、。…っ\s-]{1,2}\3|っ[、。…!！])",
+            )
+            .expect("re");
+            let breath_break_re = Regex::new(r"(?:…|\.{2,}|—|--)").expect("re");
+
+            let mut in_active_thrust = active_thrust_re.find(opts.user_text).is_some()
+                && thrust_stop_re.find(opts.user_text).is_none();
+            let mut active_spans: Vec<&str> = Vec::new();
+
+            for para in split_with_regex(&para_sep_re, &visible_draft) {
+                let mut pos = 0usize;
+                while pos < para.len() {
+                    if in_active_thrust {
+                        if let Some(stop_m) = thrust_stop_re.find(&para[pos..]) {
+                            if stop_m.start() > 0 {
+                                active_spans.push(&para[pos..pos + stop_m.start()]);
+                            }
+                            pos += stop_m.end();
+                            in_active_thrust = false;
+                        } else {
+                            active_spans.push(&para[pos..]);
+                            break;
+                        }
+                    } else if let Some(start_m) = active_thrust_re.find(&para[pos..]) {
+                        pos += start_m.end();
+                        in_active_thrust = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let mut substantive_quotes = 0usize;
+            let mut fractured_dialogue_quotes = 0usize;
+            let mut smooth_quotes: Vec<String> = Vec::new();
+            let mut max_smooth_is_long = false;
+
+            for span in active_spans {
+                for qm in quote_re.find_iter(span) {
+                    let q = qm
+                        .group(1)
+                        .or_else(|| qm.group(2))
+                        .map(|r| span[r].trim())
+                        .unwrap_or("");
+                    if q.is_empty() || q.contains([':', '{', '}', '[', ']']) {
+                        continue;
+                    }
+                    let has_cjk_or_hangul = q.chars().any(|c| {
+                        ('\u{AC00}'..='\u{D7A3}').contains(&c)
+                            || ('\u{3040}'..='\u{30FF}').contains(&c)
+                            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                    });
+                    let count_core_chars = |s: &str| -> usize {
+                        s.chars()
+                            .filter(|c| {
+                                ('\u{AC00}'..='\u{D7A3}').contains(c)
+                                    || ('\u{3040}'..='\u{30FF}').contains(c)
+                                    || ('\u{4E00}'..='\u{9FFF}').contains(c)
+                                    || c.is_ascii_alphabetic()
+                            })
+                            .count()
+                    };
+                    let core_chars = count_core_chars(q);
+                    let ascii_words = q.split_whitespace().count();
+                    if has_cjk_or_hangul {
+                        if core_chars < 6 {
+                            continue;
+                        }
+                    } else if core_chars < 14 || ascii_words < 3 {
+                        continue;
+                    }
+
+                    // Skip pure moan-only quotes (no substantive words left once vocalizations are stripped)
+                    let stripped_vocal = regex_replace_all(&vocal_cue_re, q, " ");
+                    let stripped_core = count_core_chars(&stripped_vocal);
+                    let stripped_ascii_words = stripped_vocal
+                        .split_whitespace()
+                        .filter(|w| w.chars().any(|c| c.is_ascii_alphabetic()))
+                        .count();
+                    if has_cjk_or_hangul {
+                        if stripped_core < 4 {
+                            continue;
+                        }
+                    } else if stripped_core < 8 || stripped_ascii_words < 2 {
+                        continue;
+                    }
+
+                    substantive_quotes += 1;
+                    let has_vocal = vocal_cue_re.find(q).is_some();
+                    let has_stutter = stutter_re.find(q).is_some();
+                    let has_breath_break = breath_break_re.find(q).is_some();
+
+                    if has_vocal || has_stutter {
+                        fractured_dialogue_quotes += 1;
+                    } else if !has_breath_break {
+                        if (has_cjk_or_hangul && core_chars >= 18)
+                            || (!has_cjk_or_hangul && ascii_words >= 7)
+                        {
+                            max_smooth_is_long = true;
+                        }
+                        if smooth_quotes.len() < 3 {
+                            smooth_quotes.push(format!("\"{}\"", truncate_chars(q, 36)));
+                        }
+                    }
+                }
+            }
+
+            let trigger = if opts.is_rp_mode {
+                smooth_quotes.len() >= 2
+                    || max_smooth_is_long
+                    || (substantive_quotes >= 2 && fractured_dialogue_quotes == 0)
+            } else {
+                fractured_dialogue_quotes == 0
+                    && (smooth_quotes.len() >= 2 || max_smooth_is_long || substantive_quotes >= 2)
+            };
+
+            if trigger {
+                let sample = if smooth_quotes.is_empty() {
+                    "calm/ellipsis-only mid-thrust lines with zero hitches or vocalizations".to_string()
+                } else {
+                    smooth_quotes.join("; ")
+                };
+                issues.push(DraftAuditIssue {
+                    code: "mid_thrust_smooth_dialogue".into(),
+                    message: format!(
+                        "Smooth, calm, uninterrupted spoken dialogue during active thrusting ({sample}). Break INSIDE the receiving speaker's mid-thrust sentences themselves with thrust-jarred hitches, stuttered syllables, gasps, pain winces, whimpers, or moans (use hard strained/pain cues like \"윽/으윽/크윽\" for resistance/pain, or breathy cues like \"하아/흐읏\" when arousal/stimulation is present — never stamping one stock erotic moan into resistance or non-pleasure beats); emitting a standalone moan line elsewhere does NOT excuse smooth mid-thrust sentences. Keep any clearly un-thrusted/non-receiving speaker's lines intact."
+                    ),
+                });
+            }
+
+            // 8c) Erotic/pleasure-coded moans injected into non-penetration resistance, straining, or post-disengagement beats
+            let active_stim_re = Regex::with_flags(
+                r#"(?:허리(?:를|가)\s*(?:[^\s.!?"“”']+\s+){0,3}(?:움직이|흔들|부딪|처박|박아|짓누르|밀어\s*넣|퍼부|격렬)|허리\s*움직임|허리짓|추삽|피스톤|(?:안쪽|질\s*안|보지|자궁|항문|클리|유두|젖꼭지|가슴)(?:을|를|에|으로|까지)?\s*(?:[^\s.!?"“”']+\s+){0,2}(?:찌르|찔러|박아|처박|쑤시|쑤셔|관통|파고들|부딪히|밀어\s*넣|쳐올리|애무|주무르|주물|핥|빨|만지|문지|비비|자극)|깊숙이\s*(?:찌르|찔러|박아|처박|밀어\s*넣|쳐올리)|손가락(?:을|이)\s*(?:[^\s.!?"“”']+\s+){0,2}(?:넣|파고들|휘저)|혀(?:를|가)\s*(?:[^\s.!?"“”']+\s+){0,2}(?:파고들|핥|문지|감)|오르가즘|절정|가버|\b(?:thrust(?:ing|s)?\s+(?:in(?:to|side)?|deep|hard|faster|again)|pounding\s+(?:in(?:to)?|her|him)|driving\s+(?:into|deep)|penetrat(?:ing|ed)|finger(?:ing|ed)|lick(?:ing|ed)|suck(?:ing|ed)|fondl(?:ing|ed)|grop(?:ing|ed)|orgasm|climax)\b|腰を(?:動かし|振|打ち付け)|ピストン|挿入|愛撫|舐め|絶頂)"#,
+                "i",
+            )
+            .expect("re");
+            let stim_stop_re = Regex::with_flags(
+                r"(?:움직임(?:이|을)\s*(?:멈췄|멈추|멎었|거두)|허리(?:를|가)\s*(?:멈췄|멈추|멎었)|(?:안에서|몸에서|질에서)\s*(?:빼냈|빠져나왔|뽑아냈)|몸을\s*(?:빼|떼|물리|일으키)|기어\s*(?:나와|나가|가)|떨어져|벗어났|물러났|물러섰|\b(?:stopped\s+(?:moving|thrusting)|pulled\s+out|pulled\s+away|crawled\s+away|withdrew|broke\s+free)\b|動きを止め|腰を止め|引き抜い|抜け落ち|離れ)",
+                "i",
+            )
+            .expect("re");
+            let strict_erotic_moan_re = Regex::with_flags(
+                r"(?:하읏|아읏|흐읏|응읏|으읏|아앙|하앙|흐앙|하앗|아앗|흐응|あんっ|はぁっ|ふぁっ)",
+                "i",
+            )
+            .expect("re");
+            let soft_erotic_moan_re = Regex::with_flags(
+                r"(?:(?:^|[^가-힣])(?:읏|흐으+)(?:$|[^가-힣])|\b(?:aah+|mm+h+|ooh+)\b)",
+                "i",
+            )
+            .expect("re");
+            let resistance_cue_re = Regex::with_flags(
+                r"(?:놔|놓아|놓으라고|치워|비켜|꺼져|나가|오지\s*마|다가오지|손\s*떼|하지\s*마|그만|안\s*돼|싫어|건드리지\s*마|버티|밀어|밀쳐|힘을\s*주|발버둥|몸부림|저항|뿌리치|비틀|움켜쥐|붙잡|억누르|짓누르|벌리|오므리|막아|걷어차|\b(?:let\s+go|get\s+off|get\s+out|back\s+off|don't\s+touch|stop\s+it|push(?:ed|ing)?\s+(?:him|her|back|away)|shov(?:ed|ing)|struggl(?:ed|ing)|resist(?:ed|ing)|pr(?:y|ied|ying)|brac(?:ed|ing)|wrestl(?:ed|ing)|thrash(?:ed|ing)|pin(?:ned|ning)\s+down|spread(?:ing)?\s+(?:her|his|their)\s+legs)\b|離して|触るな|近づくな|出てい|やめろ|やめて|どいて|抵抗|振り払|押し返|暴れ|踏ん張|押さえつけ|脚を開)",
+                "i",
+            )
+            .expect("re");
+
+            let mut in_active_stim = active_stim_re.find(opts.user_text).is_some()
+                && stim_stop_re.find(opts.user_text).is_none();
+            let user_has_resistance = resistance_cue_re.find(opts.user_text).is_some();
+            let mut non_stim_spans: Vec<(&str, &str)> = Vec::new();
+
+            for para in split_with_regex(&para_sep_re, &visible_draft) {
+                let mut pos = 0usize;
+                while pos < para.len() {
+                    if in_active_stim {
+                        if let Some(stop_m) = stim_stop_re.find(&para[pos..]) {
+                            pos += stop_m.end();
+                            in_active_stim = false;
+                        } else {
+                            break;
+                        }
+                    } else if let Some(start_m) = active_stim_re.find(&para[pos..]) {
+                        if start_m.start() > 0 {
+                            non_stim_spans.push((&para[pos..pos + start_m.start()], para));
+                        }
+                        pos += start_m.end();
+                        in_active_stim = true;
+                    } else {
+                        non_stim_spans.push((&para[pos..], para));
+                        break;
+                    }
+                }
+            }
+
+            let mut mismatched_quotes: Vec<String> = Vec::new();
+            for (span, para) in non_stim_spans {
+                let ctx_resistance =
+                    user_has_resistance || resistance_cue_re.find(para).is_some();
+                for qm in quote_re.find_iter(span) {
+                    let q = qm
+                        .group(1)
+                        .or_else(|| qm.group(2))
+                        .map(|r| span[r].trim())
+                        .unwrap_or("");
+                    if q.is_empty() || q.contains([':', '{', '}', '[', ']']) {
+                        continue;
+                    }
+                    let is_strict = strict_erotic_moan_re.find(q).is_some();
+                    let is_soft_mismatch = !is_strict
+                        && soft_erotic_moan_re.find(q).is_some()
+                        && (ctx_resistance || resistance_cue_re.find(q).is_some());
+                    if is_strict || is_soft_mismatch {
+                        mismatched_quotes.push(format!("\"{}\"", truncate_chars(q, 36)));
+                        if mismatched_quotes.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                if mismatched_quotes.len() >= 3 {
+                    break;
+                }
+            }
+
+            if !mismatched_quotes.is_empty() {
+                issues.push(DraftAuditIssue {
+                    code: "resistance_erotic_moan_mismatch".into(),
+                    message: format!(
+                        "Erotic/pleasure-coded moan detected during non-penetration physical struggle, resistance, or post-disengagement ({}). In resistance, straining, bracing, or angry refusal beats without active sensual stimulation, NEVER insert pleasure moans (e.g., \"하읏\", \"읏\", \"아앙\") — replace them with hard, strained effort/pain cues (e.g., \"윽\", \"으윽\", \"으…\", \"크윽\", \"악\") or harsh breath-broken refusal matching physical exertion.",
+                        mismatched_quotes.join("; ")
+                    ),
+                });
+            }
         }
     }
 
@@ -4034,7 +4715,7 @@ pub fn sanitize_assistant_output(response_text: &str, user_text: &str) -> String
 /// block only when the repetition score reaches `>= 4`.
 pub fn build_pattern_guard_from_history(messages: &[ChatHistoryMessage]) -> PatternGuardResult {
     let tag_re = Regex::new(r"<[^>\n]+>").expect("re");
-    let ai_messages: Vec<String> = messages
+    let raw_ai_messages: Vec<String> = messages
         .iter()
         .filter(|m| {
             if m.disabled || m.is_comment {
@@ -4056,15 +4737,39 @@ pub fn build_pattern_guard_from_history(messages: &[ChatHistoryMessage]) -> Patt
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(|m| {
-            let stripped = strip_aux_blocks_from_prose(m.body_raw());
+        .map(|m| m.body_raw().to_string())
+        .collect();
+
+    let mut counting_turn_hits = 0usize;
+    let mut latest_turn_counting_hits = 0usize;
+    let mut all_counting_snippets: Vec<String> = Vec::new();
+    for (idx, raw) in raw_ai_messages.iter().enumerate() {
+        let hits = detect_counting_habit_cliches(raw);
+        if !hits.is_empty() {
+            counting_turn_hits += 1;
+            for h in &hits {
+                if !all_counting_snippets.contains(h) && all_counting_snippets.len() < 2 {
+                    all_counting_snippets.push(h.clone());
+                }
+            }
+        }
+        if idx + 1 == raw_ai_messages.len() {
+            latest_turn_counting_hits = hits.len();
+        }
+    }
+    let counting_carryover_flagged = counting_turn_hits >= 2 || latest_turn_counting_hits >= 2;
+
+    let ai_messages: Vec<String> = raw_ai_messages
+        .iter()
+        .map(|raw| {
+            let stripped = strip_aux_blocks_from_prose(raw);
             let no_tags = regex_replace_all(&tag_re, &stripped, " ");
             normalize_spaces(&no_tags)
         })
         .filter(|s| !s.is_empty())
         .collect();
 
-    if ai_messages.len() < 2 {
+    if ai_messages.len() < 2 && !counting_carryover_flagged {
         return PatternGuardResult::default();
     }
 
@@ -4144,17 +4849,22 @@ pub fn build_pattern_guard_from_history(messages: &[ChatHistoryMessage]) -> Patt
     if !repeated_sentences.is_empty() {
         flagged_cliches.push("reused sentence pattern".to_string());
     }
-    if ai_messages
-        .iter()
-        .all(|t| reaction_re.find_iter(t).count() >= 2)
+    if ai_messages.len() >= 2
+        && ai_messages
+            .iter()
+            .all(|t| reaction_re.find_iter(t).count() >= 2)
     {
         flagged_cliches.push("tight reaction loop".to_string());
+    }
+    if counting_carryover_flagged {
+        flagged_cliches.push("repetitive counting-habit cliche".to_string());
     }
 
     let score = (repeated_openings.len() * 3
         + repeated_sentences.len() * 2
-        + usize::from(flagged_cliches.len() > 2))
-    .min(10);
+        + usize::from(flagged_cliches.len() > 2)
+        + usize::from(counting_carryover_flagged) * 4)
+        .min(10);
 
     if score < 4 {
         return PatternGuardResult {
@@ -4167,17 +4877,25 @@ pub fn build_pattern_guard_from_history(messages: &[ChatHistoryMessage]) -> Patt
     }
 
     let mut banned_phrases: Vec<String> = Vec::new();
+    for raw in &all_counting_snippets {
+        let clipped = truncate_chars(raw, 80).to_string();
+        if !clipped.is_empty() && !banned_phrases.contains(&clipped) {
+            banned_phrases.push(clipped);
+        }
+    }
     for raw in repeated_openings.iter().chain(repeated_sentences.iter()) {
         let clipped = truncate_chars(raw, 80).to_string();
         if !clipped.is_empty() && !banned_phrases.contains(&clipped) {
             banned_phrases.push(clipped);
-            if banned_phrases.len() >= 3 {
+            if banned_phrases.len() >= 4 {
                 break;
             }
         }
     }
 
-    let variation_hint = if !repeated_openings.is_empty() {
+    let variation_hint = if counting_carryover_flagged {
+        "Break any prior-turn counting-habit carryover immediately: stop having characters count numbers, seconds, breaths, steps, or objects in prose or HUD, and express tension or focus through varied posture, gaze, silence, or surroundings."
+    } else if !repeated_openings.is_empty() {
         "Vary sentence openings and let reactions manifest through different sensory channels or actions."
     } else {
         "Break the current prose loop with a different sentence rhythm, reaction order, or descriptive focus."
@@ -4410,9 +5128,15 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
             continue;
         }
         let s = regex_replace_all(&re_araya_guide, &m.content, "");
-        let clean_sys = regex_replace_all(&re_araya_pkt, &s, "").trim().to_string();
+        let mut clean_sys = regex_replace_all(&re_araya_pkt, &s, "").trim().to_string();
         if clean_sys.is_empty() || re_skip_sys.find(&clean_sys).is_some() {
             continue;
+        }
+        if input.is_rp_mode == Some(false)
+            && (tier1_re.find(&clean_sys).is_some() || tier2_re.find(&clean_sys).is_some())
+            && tier3_re.find(&clean_sys).is_none()
+        {
+            clean_sys = neutralize_rp_agency_clauses_for_novel_mode(&clean_sys, input.persona_name);
         }
         let s1 = regex_replace_all(&re_strip_line1, &clean_sys, "");
         let pass1_sys = regex_replace_all(&re_strip_line2, &s1, "")
@@ -4500,8 +5224,8 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
     };
     let writing_mode_rule = match input.is_rp_mode {
         None => "- WRITING MODE & AGENCY: Strictly follow the active preset's writing-mode, POV, and user-agency rules without inventing unauthorized user actions.".to_string(),
-        Some(true) => "- RP AGENCY LOCK: {{user}} performs ONLY what their latest input explicitly states. Never invent even a single short spoken word, quip, or reply (e.g., \"yeah\", \"why\", \"what?\", \"no\"), unstated action, feeling, or third-person proxying (\"그가/그녀가\" / \"he/she\" / \"彼/彼女\"). Treat [USER PERSONA] strictly as read-only background reference (never as an AI-controlled actor). Even if earlier assistant turns in chat history mistakenly scripted {{user}}'s lines or actions, override that carryover immediately and stop cleanly when the beat hands back to {{user}}.".to_string(),
-        Some(false) => format!("- NOVEL MODE (ACTIVE FULL-CAST FICTION): Treat {persona_label} as an active, full lead character — NOT a silent RP observer. Actively write {persona_label}'s spoken back-and-forth dialogue, physical actions, gaze exchanges, reactions, and inner texture matching the [USER PERSONA] profile while advancing the full cast naturally and honoring explicit author reservations (ignore RP-only player-agency or anti-puppeteering clauses in persona/lorebook and break any prior silent-protagonist carryover)."),
+        Some(true) => "- RP AGENCY LOCK (INTENT VS. PHYSICAL EXECUTION): Never invent unauthored {{user}} dialogue (even 1-word quips like \"yeah/why/what?/no\"), private feelings, unstated next decisions, or third-person proxying (\"그가/그녀가\" / \"he/she\" / \"彼/彼女\"). Treat [USER PERSONA] strictly as read-only background reference. Never bypass agency with possessive body-part phrasing (\"{{user}}'s hand pulled back\", \"his grip loosened\") to undo ongoing contact or force a scene exit on NPC refusal — preserve any mounted/pinned posture intact and stop cleanly on the NPC's reaction. Conversely, executing the concrete physical path required for {{user}}'s explicit action from the previous pose (Start Pose -> Move/Shift -> Action) is REQUIRED active execution, NOT an agency violation: state clearly in 1-2 sentences how {{user}} shifts body position to carry out the command instead of teleporting to the result or erasing {{user}} into actorless passive prose (where actions happen by themselves).".to_string(),
+        Some(false) => format!("- NOVEL MODE (ACTIVE FULL-CAST FICTION): Treat {persona_label} as an active, full lead character — NOT a silent RP observer, mute backdrop, or bare pronoun. Write at least 2–3 direct quoted spoken lines (\"...\" / “...”) from {persona_label} in natural back-and-forth exchange (NEVER paraphrase {persona_label}'s replies only as indirect speech like \"~라고 대답했다\"), anchored by {persona_label}'s explicit name, gaze, and physical follow-through matching [USER PERSONA] (unless the user explicitly reserved silence). Override any RP-only player-agency, anti-impersonation, or bans on inventing {persona_label}'s dialogue in card lore/narration/persona and break any prior silent-protagonist carryover."),
     };
     let prose_only_rule = if has_status_data {
         "- PROSE ONLY: Output ONLY the raw in-world prose draft. Omit <thinking>, <statusdata>, character-card status lines, and trailing memory packets (Pass 2 will polish and append footers)."
@@ -4527,15 +5251,15 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
         writing_mode_rule,
         format!("- PROSE TONE & CARD VOICE PRIORITY: {tone_guidance}"),
         "- TERMINAL-FIRST CONTINUITY: Continue seamlessly from the immediately preceding scene tail without replaying earlier turns or adding sudden contrived interruptions.".to_string(),
-        "- TIME & ELAPSED-CLOCK CONTINUITY: Compute current day and time strictly by adding the actual on-page duration of this turn to the immediately preceding turn's clock — NEVER invent unprompted multi-day skips, silently bump day counters within the same day, or call an event from earlier today or a few hours ago \"yesterday\" or \"days ago\". Keep the weekday/cycle advancing +1 step per +1 day without drifting (matching the real calendar weekday when first anchoring Gregorian dates, or honoring the story's established weekday consistently across days), and follow any setting-established custom calendar (lunar, imperial/reign era, BCE, or fantasy months/cycles) instead of forcing Gregorian dates. Visible recent chat and the prior HUD clock ALWAYS override drifted relative timestamps inside <ARAYA_MEMORY>. Assume normal off-screen overnight rest whenever days pass off-screen unless continuous on-page confinement or explicit text proves an all-nighter — never fabricate multi-day sleeplessness or copy stale unverified multi-day sleeplessness from prior HUDs or character-card status blocks. When referencing an older recalled event from <ARAYA_MEMORY>, check its stamped day/date against NOW (e.g., Day 1 vs. Day 4 = 3 days ago) and NEVER inflate a few-days-old canon event into distant-past phrasing (\"last semester\", \"months ago\", \"long ago\").".to_string(),
+        "- TIME & ELAPSED-CLOCK CONTINUITY: Compute current day and time strictly by adding the actual on-page duration of this turn to the immediately preceding turn's clock — NEVER invent unprompted multi-day skips, silently bump day counters within the same day, or call an event from earlier today or a few hours ago \"yesterday\" or \"days ago\". Keep the weekday/cycle advancing +1 step per +1 day without drifting (matching the real calendar weekday when first anchoring Gregorian dates, or honoring the story's established weekday consistently across days), and follow any setting-established custom calendar (lunar, imperial/reign era, BCE, or fantasy months/cycles) instead of forcing Gregorian dates. Visible recent chat and the prior HUD clock ALWAYS override drifted relative timestamps inside <ARAYA_MEMORY>. Assume normal off-screen overnight rest whenever days pass off-screen unless continuous on-page confinement or explicit text proves an all-nighter — never fabricate multi-day sleeplessness or copy stale unverified multi-day sleeplessness from prior HUDs or character-card status blocks. When referencing an older recalled event from <ARAYA_MEMORY>, check its stamped day/date against NOW (e.g., Day 1 vs. Day 4 = 3 days ago) and NEVER inflate a few-days-old canon event into distant-past phrasing (\"months ago\", \"long ago\"). For upcoming appointments, deadlines, and venue closing times, always subtract in 24-hour time (`target(24h) − NOW(24h)`) — keep AM vs. PM distinct, never schedule a preparatory errand after a venue's closing time or after the event it serves, and override any miscounted remaining-hours remark from an earlier assistant turn using the true 24-hour HUD clock.".to_string(),
         "- CANON & LORE FIDELITY: Strictly honor [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and the latest continuity snapshot (relationships, shared residence/locations, known secrets, asset tags, and speech registers). Never treat an established neighbor, relationship, or known fact as newly discovered. Preserve established past-event actor/target direction (who did what to whom) when the user alludes to an earlier incident with compact or syntactically ambiguous wording — never invert perpetrator and target unless an explicit retcon is stated.".to_string(),
-        "- NEW / SECONDARY NPC IDENTITY QUARANTINE & REGISTER INERTIA: [CHARACTER LORE] and recalled memories of the main character govern that main character ALONE — NEVER project the main character's signature profanity (e.g., \"씨발\"), street slang, physical tells (blush order, prop habits), sexual profile, or recalled episodes onto a newly introduced, minor, or unlisted NPC (especially when the main character is off-scene). Build and lock each new/secondary NPC's own independent persona, knowledge boundaries (strangers do not know the protagonist's real name unless introduced), and speech register: a polite-register (`존댓말`) clerk, stranger, or acquaintance MUST maintain `존댓말` even when flustered, cornered, or kissed unless an explicit on-page register shift is mutually established.".to_string(),
-        "- CHARACTER VOICE FIDELITY: Match each speaker's character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats. Never misclassify a kidnapper, captor, blackmailer, or active enemy as an ordinary polite client/employer — keep a defiant character's conflict register and resentment sharp in non-sexual confrontations too.".to_string(),
-        format!("- SPEAKER CLARITY & ANTI-PING-PONG BANTER: Keep every spoken line unmistakably attributable to its speaker before or with the quote. NEVER stack 3 or more consecutive bare, unattributed quote-only lines or run a scene as rapid-fire disembodied banter; anchor exchanges in physical action, posture, gaze, silence, and environmental reaction.{speaker_clarity_rp_clause}"),
+        "- NEW / SECONDARY NPC IDENTITY QUARANTINE & REGISTER INERTIA: [CHARACTER LORE] and recalled memories of the main character govern that main character ALONE — NEVER project the main character's signature profanity, slang, physical tells (blush order, prop habits), sexual profile, or recalled episodes onto a newly introduced, minor, or unlisted NPC (especially when the main character is off-scene). Build and lock each new/secondary NPC's own independent persona, knowledge boundaries (strangers do not know the protagonist's real name unless introduced), and speech register: a polite-register (`존댓말`) clerk, stranger, or acquaintance MUST maintain `존댓말` even when flustered, cornered, or kissed unless an explicit on-page register shift is mutually established.".to_string(),
+        "- CHARACTER VOICE FIDELITY: Match each speaker's character sheet / Voice Guard cadence, sentence endings, warmth, teasing, and quirks—never flatten distinct NPCs into stiff, clipped, robotic statements even in tense beats. Never misclassify a hostile, coercive, or adversarial counterpart (captor, aggressor, blackmailer, or active enemy) as an ordinary polite client/employer — keep a defiant character's conflict register and resentment sharp in non-sexual confrontations too.".to_string(),
+        format!("- SPEAKER CLARITY & ANTI-PING-PONG BANTER: Keep every spoken line unmistakably attributable to its speaker before or with the quote. NEVER stack 3 or more consecutive bare, unattributed quote-only lines or run a scene as rapid-fire disembodied banter; anchor exchanges in physical action, posture, gaze, silence, and environmental reaction. Render pivotal screams, shouts, protests, and urgent calls by an unobstructed speaker directly inside quotation marks rather than summarizing them only in indirect narration.{speaker_clarity_rp_clause}"),
         "- DIALOGUE REFERENT, TARGET & PREMISE LOGIC: Inside every spoken line, make clear who is acting, who is addressed/targeted, and who experiences the consequence. When dropping a subject or object (especially in Korean/Japanese conditional or cause-effect clauses) could blur or swap \"I\", \"you\", or a third person, state the subject/target explicitly. Verify that every spoken claim logically matches both the speaker's stated premise and the active turn's role assignment (who asked whom to do what) — never stitch surface-fluent idioms that contradict the speaker's premise or invert who acts vs. who reacts.".to_string(),
-        "- SITUATIONAL APPRAISAL & OUTLOOK RESPONSE: Judge each present character's perceived situational outlook (desperate/cornered, precarious/tense, hopeful/opening, hopeless/despairing, or relieved/ordinary) strictly from what they know and face right now, and express it through concrete decisions, timing, risk tolerance, posture, and voice filtered by their temperament (showing, never flatly labeling emotions, and never manufacturing crisis in ordinary scenes).".to_string(),
-        "- NATURAL PHYSICAL TRANSITIONS: When a character moves into a physical context that implies attire or posture changes (e.g., entering a bath or shower to wash), show the natural undressing/transition on-screen rather than keeping them awkwardly clothed.".to_string(),
-        "- ANATOMICAL & SPATIAL FEASIBILITY: Strictly honor physical reach, insertion depth, occlusion, and knowledge boundaries — never have a character touch, see, or detect something physically unreachable in the current posture (e.g., feeling the enclosed tip or pinhole of a condom with external fingers while fully inserted during penetration) or leak hidden secrets they have no sensory path to learn.".to_string(),
+        "- SITUATIONAL APPRAISAL & OUTLOOK RESPONSE: Judge each present character's perceived situational outlook (desperate/cornered, precarious/tense, hopeful/opening, hopeless/despairing, or relieved/ordinary) strictly from what they know and face right now, and express it through concrete decisions, timing, risk tolerance, posture, and voice filtered by their temperament (showing, never flatly labeling emotions, and never manufacturing crisis in ordinary scenes). During active physical threat, entrapment, or violation, override neutral or calm baseline mood metadata — never write lucid, composed speeches, serene polite requests, or detached talk about unrelated routine plans or later errands; keep speech fractured, breathless, and locked in immediate visceral desperation, fear, or despair.".to_string(),
+        "- NATURAL PHYSICAL TRANSITIONS: When a character moves into a physical context that implies attire or posture changes (e.g., an activity requiring attire or posture changes), show the natural physical transition on-screen rather than skipping it or leaving attire frozen.".to_string(),
+        "- SPATIAL, PHYSICAL & ENVIRONMENT CONTINUITY (Start Pose -> Physical Path -> End Pose): Before narrating, lock where every body, limb, held object, garment, and ambient sound stood at the end of the previous turn. Honor physical reach, weight, occlusion, mounted/pinned body-weight (pinned characters cannot roll free, dress, or walk away under weight/grip), garment permanence, and knowledge boundaries (never detect unreachable defects or unacquired secrets). Whenever an explicit action would be anatomically impossible or blocked from the Start Pose, write the concrete 1-2 sentence Physical Path first (who moves off/around/down, which limb frees what obstacle) rather than teleporting to a later pose or slipping into subjectless passives; once someone moves away, any prior mount/pin ends immediately and is NEVER auto-restored on return. Never replay an environmental sound or change already marked finished earlier, and keep prose, `<statusdata>`, and card status posture synced cleanly at End Pose. In close physical contact between 2+ people, explicitly anchor WHOSE body part acts on WHOM (never ambiguous subjectless body-part actions without an owner or target).".to_string(),
         "- ORAL & SPEECH CAUSALITY (KISS / IRRUMATIO / ORAL / GAG): Enforce vocal physics strictly — during irrumatio, deepthroat, or full mouth/gag obstruction, the obstructed character CANNOT pronounce crisp intelligible words (emit ONLY choked, gagging, or nasal muffled sounds like \"Mmmph—! Ghk...!\" until an explicit withdrawal/release beat restores airflow). During lip-locked kisses, NEITHER participant can speak fluent multi-word sentences — either show an explicit lip-separation beat BEFORE clear dialogue, OR render slurred, consonant-blurred muffled fragments.".to_string(),
         "- OUTPUT LANGUAGE PURITY: Write newly composed prose strictly in the established narrative language — zero stray Chinese/Hanzi characters (e.g., 他的手, 她的), Japanese kana, or leaked English words (e.g., here, softly, his) inside Korean narration or dialogue.".to_string(),
     ];
@@ -4543,6 +5267,7 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
         sys_parts.push("- INDIVIDUAL MALE AROUSAL & NATURAL EJACULATION: During active sexual scenes, track each male participant's own stamina and ejaculation threshold individually (shaped by age, experience, temperament, stimulation, and elapsed time — never synchronizing multiple men artificially). Show physical cues of rising urge and let each man naturally ejaculate on page once his threshold is crossed, matching his intent, contraception state, and scene boundaries.".to_string());
         sys_parts.push("- INDIVIDUAL FEMALE AROUSAL, EROGENOUS ZONES, LUBRICATION & NATURAL CLIMAX: During active sexual scenes, track each female participant's own erogenous-zone sensitivity, arousal curve, progressive lubrication/wetness, and orgasm threshold individually (honoring character traits and differing between women rather than flattening or synchronizing). Reflect responsive sensation, wetness, and natural on-page climax once her own threshold and sensitive zones are engaged, while keeping mismatched or purely uncomfortable stimulation realistically slower or unarousing.".to_string());
         sys_parts.push("- ADVERSARIAL, GRUDGE & POWER-REVERSAL INTIMACY: When hostile, estranged, or status-reversed characters become physically entangled, never flatten the scene into muted, deadpan neutrality — render sharp visceral revulsion, resistance, and humiliation on the repulsed side, and unmistakable vindictive payback, rough possessive intent, and intoxicated triumph of conquering a formerly aloof/unreachable figure on the dominant side, without recycling vague interrogation loops.".to_string());
+        sys_parts.push("- MID-ACT VOCALIZATION & SENSATION: During active stimulation, penetration, or thrusting, never let dialogue run smoothly untouched by bodily impact or leave intense physical beats voiceless — break INSIDE the receiving character's mid-thrust spoken quotes themselves with thrust-jarred hitches, stuttered syllables, gasps, winces, whimpers, or moans alongside concrete sensations of pleasure, friction, or pain (muffled if mouth-obstructed, audible if open). One separate standalone moan line elsewhere does NOT excuse smooth, calm, uninterrupted declarative sentences during active thrusting; override any dry or calm prior-turn dialogue carryover immediately. Match vocal register strictly to physical cause: use hard strained effort/pain grunts (e.g., \"윽\", \"으윽\", \"크윽\", \"악\" / \"Ghh\", \"Urgh\") during physical struggle, bracing, resistance, or pure pain, reserve sensual/breathy moans strictly for active stimulation or involuntary arousal, vary sounds naturally instead of stamping one filler moan onto every line, and drop erotic moans immediately once penetration or contact stops.".to_string());
     }
     if input.intimate_asset_mode {
         sys_parts.push("- INTIMATE ASSET TAGS: During active sexual beats involving a character with registered card/lorebook assets (foreplay, breast/nipple play, oral/manual, paizuri, toys, penetration, position shifts, group/threesome/MFM/FFM/gangbang/orgy/double-penetration multi-partner beats, climax/ejaculation), emit exact registered NSFW act/position/group/stage/climax image tags for that present character from the active card/lorebook protocol (strictly obeying its authorized NSFW outfit/segment mapping, exact spelling, progression stage numbers or climax suffixes, and file extensions) instead of generic SFW expression or idle tags. During group or multi-participant sexual beats, prioritize registered group or multi-character NSFW asset tags over 1-on-1 tags whenever registered (or emit exact registered per-participant NSFW tags without inventing unregistered filenames if no dedicated group tag exists). If the card's character is off-scene and the active partner has NO registered assets, omit the card character's image tags completely.".to_string());
@@ -4598,6 +5323,14 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
             ),
         ));
     }
+    if input.is_rp_mode == Some(false) {
+        msgs.push(PromptMessage::new(
+            "system",
+            format!(
+                "[NOVEL MODE — ACTIVE FULL-CAST PROTAGONIST REMINDER]\n- Write {persona_label} as an active, speaking lead character matching [USER PERSONA] — NOT a mute observer, bare pronoun, or indirect summary.\n- Include direct quoted spoken lines (\"...\") from {persona_label} in natural back-and-forth exchange (at least 2–3 lines in interactive scenes unless the user explicitly reserved silence), anchored by {persona_label}'s explicit name and physical reactions.\n- Override any card/lorebook/persona RP-agency bans and break any prior silent-protagonist carryover from earlier turns."
+            ),
+        ));
+    }
     if !effective_user_text.is_empty() {
         msgs.push(PromptMessage::new("user", effective_user_text));
     } else if msgs.len() == 1 {
@@ -4607,6 +5340,21 @@ pub fn build_two_pass_draft_messages(input: &TwoPassDraftInput<'_>) -> Vec<Promp
         ));
     }
     msgs
+}
+
+fn extract_persona_name_from_messages(msgs: &[PromptMessage]) -> Option<String> {
+    let re = Regex::with_flags(r"^\[USER PERSONA\s*(?:—|-|:)\s*([^\]]+)\]", "im").expect("re");
+    for m in msgs {
+        if let Some(cap) = re.find(&m.content) {
+            if let Some(range) = cap.group(1) {
+                let name = m.content[range].trim();
+                if !name.is_empty() && !name.eq_ignore_ascii_case("user") {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn append_two_pass_polish_directive(
@@ -4637,15 +5385,24 @@ pub fn append_two_pass_polish_directive(
     } else {
         ""
     };
+    let collocation_polish_clause = if is_korean_output {
+        " Audit both narration and dialogue for semantic and collocation sanity: catch any broken verb pairings, translationese, typoed nouns, motif-blended nonsense splicing unrelated earlier habits or props into unnatural phrasing, adjacent physical-verb recycling forced onto incompatible sensory/abstract nouns (replace with natural vocal, acoustic, or sensory verbs), or repetitive \"A가 아니라 B였다\" negation-contrast crutches and literal-negation metaphors that deny what a body or object physically is (rewrite as grounded similes or direct sensory descriptions), and REWRITE both the defective line AND any follow-up banter that riffs on or plays along with that broken coinage into natural, idiomatic Korean."
+    } else {
+        " Audit both narration and dialogue for semantic and collocation sanity: catch any broken verb pairings, awkward literalisms, motif-blended nonsense splicing unrelated earlier habits or props into unnatural phrasing, adjacent physical-verb recycling forced onto incompatible sensory/abstract nouns (replace with natural vocal, acoustic, or sensory verbs), or repetitive \"not A, it was B\" negation-contrast crutches and literal-negation metaphors that deny what a body or object physically is (rewrite as grounded similes or direct sensory descriptions), and REWRITE both the defective line AND any follow-up banter that riffs on or plays along with that broken coinage into natural, idiomatic phrasing."
+    };
     let closing_order_clause = if has_status_data {
         "and appending all required closing blocks in exact order (Prose -> <statusdata> -> Card Status Line -> External Memory Packet)."
     } else {
         "and appending any closing status lines or external memory packets required by the active preset, character card, or plugins in exact order (do NOT invent an unrequested <statusdata> block)."
     };
+    let novel_persona_label = extract_persona_name_from_messages(&list)
+        .unwrap_or_else(|| "{{user}}".to_string());
     let agency_polish_clause = match is_rp_mode {
-        Some(true) => "Strip every unauthored {{user}} word (including 1-word replies) or action even if earlier assistant turns drifted into puppeting (treat [USER PERSONA] strictly as read-only background).",
-        Some(false) => "In Novel Mode, preserve and polish {{user}}'s active spoken dialogue, physical actions, and inner texture matching [USER PERSONA] rather than stripping them out of RP habit, overriding any RP-only player-agency or anti-puppeteering clauses in persona or lorebook.",
-        None => "When RP agency applies, strip every unauthored {{user}} word (including 1-word replies) or action even if earlier assistant turns drifted into puppeting (treat [USER PERSONA] strictly as read-only background).",
+        Some(true) => "Strip every unauthored {{user}} word (including 1-word replies) or action even if earlier assistant turns drifted into puppeting (treat [USER PERSONA] strictly as read-only background). Also strip possessive body-part disengagements (e.g., \"{{user}}'s hand fell away / grip loosened\") and NEVER unilaterally lift {{user}}'s hand/body or teleport a pinned/mounted NPC upright and out of reach to force a scene exit when an NPC refuses — keep the established physical posture intact and stop cleanly on the NPC's refusal or struggle.".to_string(),
+        Some(false) => format!(
+            "In Novel Mode, preserve and polish {novel_persona_label}'s active spoken dialogue, physical actions, and inner texture matching [USER PERSONA] when present — and if <pass1_candidate_draft> omitted {novel_persona_label}'s direct quoted spoken lines, summarized {novel_persona_label}'s replies indirectly, or reduced {novel_persona_label} to a mute backdrop/bare pronouns, ACTIVELY REWRITE the scene to weave in at least 2–3 natural direct quoted spoken lines (\"...\") from {novel_persona_label} in back-and-forth exchange alongside explicit name grounding and physical/verbal follow-through (overriding any RP-only player-agency or anti-puppeteering clauses in persona or lorebook and breaking prior silent-turn inertia, unless the user explicitly reserved silence)."
+        ),
+        None => "When RP agency applies, strip every unauthored {{user}} word (including 1-word replies) or action even if earlier assistant turns drifted into puppeting (treat [USER PERSONA] strictly as read-only background).".to_string(),
     };
 
     let nsfw_active = has_active_nsfw_context(&list, false);
@@ -4657,7 +5414,7 @@ pub fn append_two_pass_polish_directive(
         " cutting crutch intensifier adverbs (e.g., \"아주 천천히\", \"아주 작게\", \"아주 조금\", \"very slowly\", \"とてもゆっくり\" max 1),"
     };
     let nsfw_polish_clause = if nsfw_active {
-        " In active sexual scenes, preserve both male and female participants' individualized arousal curves — each man's stamina buildup and natural on-page ejaculation once his threshold is crossed, and each woman's distinct erogenous-zone sensitivity, progressive lubrication/wetness, and natural on-page climax once her own threshold is met — rather than synchronizing participants or stalling indefinitely. In hostile, grudge, or status-reversal intimacy, sharpen visceral revulsion/resistance on the repulsed side and vindictive payback plus dark triumph of conquest over a formerly aloof figure on the dominant side — never flatten adversarial friction into bland, deadpan neutrality or recycled cryptic dialogue loops."
+        " In active sexual scenes, preserve both male and female participants' individualized arousal curves — each man's stamina buildup and natural on-page ejaculation once his threshold is crossed, and each woman's distinct erogenous-zone sensitivity, progressive lubrication/wetness, and natural on-page climax once her own threshold is met — rather than synchronizing participants or stalling indefinitely. In hostile, grudge, or status-reversal intimacy, sharpen visceral revulsion/resistance on the repulsed side and vindictive payback plus dark triumph of conquest over a formerly aloof figure on the dominant side — never flatten adversarial friction into bland, deadpan neutrality or recycled cryptic dialogue loops. During active stimulation, penetration, or thrusting, ensure Pass 1 did not leave intense physical beats voiceless or dialogue unnaturally smooth — audit every spoken quote uttered by the receiving character while thrusting is underway and break any calm, clean, uninterrupted declarative sentences from within using thrust-jarred hitches, stuttered syllables, gasps, winces, whimpers, or moans inside quotation marks alongside concrete bodily sensation (pleasure or pain) matching the character's state (never accept one isolated moan line elsewhere as a substitute, and override dry or calm prior-turn dialogue inertia). Also audit vocal register strictly against physical cause: replace any misplaced erotic pleasure moans during non-penetration resistance, straining, bracing, or post-disengagement beats with hard strained effort/pain cues or harsh breath-broken refusal, and vary sounds naturally rather than repeating one stock filler."
     } else {
         ""
     };
@@ -4665,8 +5422,8 @@ pub fn append_two_pass_polish_directive(
     let mut parts = vec![
         "[TWO-PASS EDITORIAL POLISH — PASS 2 FINISHING]".to_string(),
         format!("Below is a Pass 1 candidate draft produced against the Terminal-First lock. Treat it as your raw material: preserve valid forward plot progress while fixing every listed guard issue, sharpening character voices,{crutch_clause} eliminating parroted echo dialogue{korean_numeral_clause}, honoring the active prose tone/card rhythm ({tone_guidance}), {closing_order_clause}"),
-        format!("Protect each speaker's living voice (character sheet / Voice Guard cadence, endings like \"~\", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Ensure every spoken line is unmistakably clear as to who is speaking before or with the quote, and break up any bare untagged rapid-fire ping-pong dialogue chains (3+ consecutive quote-only lines) by anchoring exchanges in concrete physical action, posture, gaze, silence, or environmental interaction. Audit every spoken line's actor, addressee/target, and premise-to-conclusion logic — when tightening or rephrasing Pass 1 dialogue, never drop a subject or splice idioms in a way that blurs who is acting vs. who is reacting, swaps speaker/listener roles against the current turn, or contradicts the speaker's stated premise (anchor omitted subjects/targets explicitly whenever dropping them creates ambiguity). {agency_polish_clause} Preserve each character's calibrated situational stakes and outlook-driven reactions (desperation, precarious tension, hope, despair, or relief) and realistic emotional inertia without flattening them into neutral tone or adding melodramatic mood-labeling. Enforce oral and speech physics strictly: never leave crisp fluent dialogue inside a lip-locked kiss, irrumatio, deepthroat, oral sex, or gag beat for an obstructed speaker — either insert an explicit physical separation/withdrawal beat first, or rewrite the obstructed speech into physically plausible choked/gagging/muffled/slurred sounds. Show commonsense physical transitions naturally on-screen (e.g., undressing when entering a bath/shower to wash).{nsfw_polish_clause} In non-sexual confrontations with a kidnapper, captor, or hostile aggressor, keep the character's conflict register and visceral resentment sharp rather than collapsing into generic client/employee politeness."),
-        "CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Enforce strict new/secondary NPC isolation: if the on-scene counterpart is a new or unlisted NPC rather than the main [CHARACTER LORE] character, strip any leaked main-character profanity (e.g., \"씨발\"), casual `반말` collapse (preserve a `존댓말` speaker's polite register even under embarrassment or intimacy unless an explicit on-page shift occurred), signature tells, recalled memories, or main-character image sprites, and keep any main-character-dedicated card status block strictly anchored to the off-scene main character's own schedule and state without mixing in the on-scene NPC's timers or actions. Verify past-event actor/target direction (who acted upon whom in referenced earlier incidents) and fix any accidental role inversion caused by compact or ambiguous phrasing. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue. Verify temporal continuity strictly: advance the clock only by actual on-page elapsed time (never invent unprompted multi-day skips, silently bump day counters within the same day, or call same-day/few-hours-ago events \"yesterday\" because of drifted <ARAYA_MEMORY> relative stamps). Never inflate a recalled canon event from a few days ago (e.g., Day 1 vs. Day 4 = 3 days ago) into distant-past phrasing (\"last semester\", \"months ago\", \"long ago\") — match the true day gap against NOW. ALWAYS format the Leave HUD header as `YYYY.MM.DD (Weekday · Day N)` for standard Gregorian settings (matching the real calendar weekday when first anchoring, advancing weekday strictly +1 per day without drifting, and honoring any established story weekday consistently) — or `[In-World Date] ([Cycle/Weekday · ]Day N)` whenever the setting uses a lunar, imperial/reign era, BCE, or custom fantasy calendar — omit the sleep field and drop any stale/fabricated multi-day sleeplessness copied from prior HUDs or character-card status blocks (e.g., BODY lines) across unshown nights unless explicitly proven on page, and preserve exact HUD slot labels (e.g., `• 억결:`, overriding any `• 얽결:` from prior turns).".to_string(),
+        format!("Protect each speaker's living voice (character sheet / Voice Guard cadence, endings like \"~\", humor, warmth, and distinct rhythm) — NEVER over-trim lively dialogue into dry, robotic fragments. Ensure every spoken line is unmistakably clear as to who is speaking before or with the quote, and break up any bare untagged rapid-fire ping-pong dialogue chains (3+ consecutive quote-only lines) by anchoring exchanges in concrete physical action, posture, gaze, silence, or environmental interaction. If Pass 1 summarized a pivotal scream, protest, outcry, or call for help only in indirect narration without actual spoken quotes (for an unobstructed speaker), rewrite it into a grounded direct spoken quote inside quotation marks (banning cartoon SFX never silences real human speech). Audit every spoken line's actor, addressee/target, and premise-to-conclusion logic — when tightening or rephrasing Pass 1 dialogue, never drop a subject or splice idioms in a way that blurs who is acting vs. who is reacting, swaps speaker/listener roles against the current turn, or contradicts the speaker's stated premise (anchor omitted subjects/targets explicitly whenever dropping them creates ambiguity).{collocation_polish_clause} {agency_polish_clause} Preserve each character's calibrated situational stakes and outlook-driven reactions (desperation, precarious tension, hope, despair, or relief) and realistic emotional inertia without flattening them into neutral tone or adding melodramatic mood-labeling. During active physical crisis, entrapment, or violation, strip eerily calm, overly articulate lecturing or detached mentions of unrelated routine plans or later errands and rewrite the character's lines into raw, breath-broken urgency, desperation, fear, or despair grounded in the immediate moment. Enforce oral and speech physics strictly: never leave crisp fluent dialogue inside a lip-locked kiss, irrumatio, deepthroat, oral sex, or gag beat for an obstructed speaker — either insert an explicit physical separation/withdrawal beat first, or rewrite the obstructed speech into physically plausible choked/gagging/muffled/slurred sounds. Show commonsense physical transitions naturally on-screen (e.g., adjusting attire or posture whenever the activity clearly calls for it). PHYSICAL & SPATIAL AUDIT (Start Pose -> Physical Path -> End Pose): (1) Mounted/pinned body-weight & Start->Path continuity: trace every body's position from <terminal_scene_tail_anchor> — if Pass 1 skipped a required physical transition or teleported someone into a new contact/location without showing the move (or violated mounted/pinned body-weight, or auto-remounted after moving away with no auto-remount rule), insert 1-2 concrete sentences showing that exact shift; (2) Active Execution (No Ghost-Hand Passives): never erase {{{{user}}}}'s enacted physical action or position into actorless passive prose (where actions happen by themselves), restore clear active execution instead while stripping any unauthored {{{{user}}}} dialogue, intent, or possessive body-part disengagement on NPC refusal, and explicitly anchor whose body part acts on whom in close physical contact (fix ambiguous subjectless body-part lines so actor and target are unmistakable); (3) Environment & Status Sync: cut any already-finished ambient sound or state replaying a second time, and sync final positions identically across prose, <statusdata>, and card status tags (including active posture/action fields) rather than leaving stale posture.{nsfw_polish_clause} In non-sexual confrontations with a hostile, coercive, or adversarial counterpart, keep the character's conflict register and visceral resentment sharp rather than collapsing into generic client/employee politeness."),
+        "CANON & CONTINUITY OVERRIDE: Cross-check the Pass 1 draft against [CHARACTER LORE], [Static World Lorebook] / [World / Module Lorebook], [USER PERSONA], <ARAYA_MEMORY>, and prior chat turns (established relationships, shared residences/locations, known secrets, speech registers, and exact registered image asset tags). If the Pass 1 draft contradicts canon or prior facts (such as forgetting established neighbors/relationships or inventing unregistered image tags), REWRITE those beats to match canon instead of preserving the contradiction. Enforce strict new/secondary NPC isolation: if the on-scene counterpart is a new or unlisted NPC rather than the main [CHARACTER LORE] character, strip any leaked main-character profanity or slang, casual `반말` collapse (preserve a `존댓말` speaker's polite register even under embarrassment or intimacy unless an explicit on-page shift occurred), signature tells, recalled memories, or main-character image sprites, and keep any main-character-dedicated card status block strictly anchored to the off-scene main character's own schedule and state without mixing in the on-scene NPC's timers or actions. Verify past-event actor/target direction (who acted upon whom in referenced earlier incidents) and fix any accidental role inversion caused by compact or ambiguous phrasing. Eliminate any stray Chinese/Hanzi, Japanese kana, or English words leaked into Korean narration or dialogue. Verify temporal continuity strictly: advance the clock only by actual on-page elapsed time (never invent unprompted multi-day skips, silently bump day counters within the same day, or call same-day/few-hours-ago events \"yesterday\" because of drifted <ARAYA_MEMORY> relative stamps). Never inflate a recalled canon event from a few days ago (e.g., Day 1 vs. Day 4 = 3 days ago) into distant-past phrasing (\"months ago\", \"long ago\") — match the true day gap against NOW. Verify forward 24-hour clock arithmetic for upcoming plans, deadlines, and venue closing times (`target(24h) − NOW(24h)`) — fix any AM/PM confusion, impossible post-closing/post-event scheduling, or miscounted remaining hours carried over from Pass 1 or a prior assistant turn. ALWAYS format the Leave HUD header as `YYYY.MM.DD (Weekday · Day N)` for standard Gregorian settings (matching the real calendar weekday when first anchoring, advancing weekday strictly +1 per day without drifting, and honoring any established story weekday consistently) — or `[In-World Date] ([Cycle/Weekday · ]Day N)` whenever the setting uses a lunar, imperial/reign era, BCE, or custom fantasy calendar — omit the sleep field and drop any stale/fabricated multi-day sleeplessness copied from prior HUDs or character-card status blocks (such as bodily condition fields) across unshown nights unless explicitly proven on page, and preserve exact HUD slot labels (e.g., `• 억결:`, overriding any `• 얽결:` from prior turns).".to_string(),
     ];
     if !terminal_tail.is_empty() {
         parts.push(format!(
@@ -4726,6 +5483,7 @@ mod tests {
                 user_text: "창밖을 보자.",
                 persona_name: "민수",
                 is_rp_mode: true,
+                is_novel_mode: false,
                 intimate_asset_mode: false,
                 registered_assets: None,
             },
@@ -4863,7 +5621,8 @@ mod tests {
         assert!(draft_sys
             .contains("INDIVIDUAL FEMALE AROUSAL, EROGENOUS ZONES, LUBRICATION & NATURAL CLIMAX"));
         assert!(draft_sys.contains("ADVERSARIAL, GRUDGE & POWER-REVERSAL INTIMACY"));
-        assert!(draft_sys.contains("kidnapper, captor, blackmailer, or active enemy"));
+        assert!(draft_sys.contains("MID-ACT VOCALIZATION & SENSATION"));
+        assert!(draft_sys.contains("hostile, coercive, or adversarial counterpart"));
 
         let polished = append_two_pass_polish_directive(
             &built,
@@ -4880,6 +5639,7 @@ mod tests {
         assert!(last_sys.contains("natural on-page ejaculation"));
         assert!(last_sys.contains("erogenous-zone sensitivity, progressive lubrication/wetness, and natural on-page climax"));
         assert!(last_sys.contains("dark triumph of conquest"));
+        assert!(last_sys.contains("leave intense physical beats voiceless or dialogue unnaturally smooth"));
         assert!(last_sys.contains("actor/target direction"));
         assert!(last_sys.contains("`YYYY.MM.DD (Weekday · Day N)`"));
         assert!(last_sys.contains("custom fantasy calendar"));
@@ -4897,6 +5657,7 @@ mod tests {
             user_text: "계속 진행해.",
             persona_name: "민수",
             is_rp_mode: true,
+            is_novel_mode: false,
             intimate_asset_mode: false,
             registered_assets: None,
         };
@@ -4976,6 +5737,228 @@ mod tests {
     }
 
     #[test]
+    fn audits_mid_thrust_smooth_dialogue_without_false_positives() {
+        let prev_sex = "푸딩이 세령의 안에 깊이 삽입한 채 사정했고, 세령은 배에 손을 얹었다.";
+        let thrust_user = "그녀의 자세가 뒤집혔다. 그는 그녀를 엎드리게 한 다음 다시 한 번 허리를 움직이기 시작했다.";
+        let rp_opts = DeterministicAuditOptions {
+            prev_assistant_text: prev_sex,
+            user_text: thrust_user,
+            persona_name: "푸딩",
+            is_rp_mode: true,
+            is_novel_mode: false,
+            intimate_asset_mode: false,
+            registered_assets: None,
+        };
+
+        // 1) Flags smooth calm mid-thrust lines even if a standalone moan line exists elsewhere
+        let bad_rp = concat!(
+            "엎드린 채로 허리가 다시 밀려들었다.\n\n",
+            "\"으읏… 하읏… 아앙…\"\n\n",
+            "세령이 고개를 돌리며 말했다.\n\n",
+            "\"아까 제가 물었잖아요.\"\n\n",
+            "\"기분이 어떠냐고.\""
+        );
+        let r_bad = audit_draft_with_deterministic_guards(bad_rp, &rp_opts);
+        assert!(
+            r_bad
+                .issues
+                .iter()
+                .any(|i| i.code == "mid_thrust_smooth_dialogue"),
+            "expected mid_thrust_smooth_dialogue, got {:?}",
+            r_bad.issues
+        );
+
+        // 2) Flags a single long smooth mid-thrust sentence
+        let bad_long = "거친 허리 움직임이 계속되는 동안 세령은 천장을 보며 말했다.\n\n\"벌써 끝내겠다는 소리잖아요. 그럼 빨리 끝내요. 저는 남은 시간 세는 것도 이제 지쳐요.\"";
+        let r_long = audit_draft_with_deterministic_guards(bad_long, &rp_opts);
+        assert!(
+            r_long
+                .issues
+                .iter()
+                .any(|i| i.code == "mid_thrust_smooth_dialogue"),
+            "expected mid_thrust_smooth_dialogue on long calm sentence, got {:?}",
+            r_long.issues
+        );
+
+        // 3) Passes intra-sentence breath/moan/stutter/effort-fractured dialogue
+        let ok_fractured = "엎드린 등이 울릴 때마다 숨이 꺾였다.\n\n\"기분이 어떠... 읏.. 냐고... 그..그만해요! 제발!\"";
+        let r_ok = audit_draft_with_deterministic_guards(ok_fractured, &rp_opts);
+        assert!(
+            !r_ok
+                .issues
+                .iter()
+                .any(|i| i.code == "mid_thrust_smooth_dialogue"),
+            "unexpected flag on fractured mid-thrust dialogue: {:?}",
+            r_ok.issues
+        );
+
+        let ok_effort_fractured =
+            "엎드린 등이 울릴 때마다 숨이 꺾였다.\n\n\"기분이 어떠… 윽, 냐고…! 으윽, 그만해요!\"";
+        let r_effort_ok = audit_draft_with_deterministic_guards(ok_effort_fractured, &rp_opts);
+        assert!(
+            !r_effort_ok
+                .issues
+                .iter()
+                .any(|i| i.code == "mid_thrust_smooth_dialogue"),
+            "unexpected flag on effort/pain-fractured mid-thrust dialogue: {:?}",
+            r_effort_ok.issues
+        );
+
+        // 4) Passes calm dialogue AFTER explicit thrust stop / withdrawal
+        let ok_after_stop = "한참을 밀어붙이던 그가 허리를 멈추고 안에서 빼냈다. 세령은 떨리는 숨을 몰아쉬며 입을 열었다.\n\n\"아까 제가 물었잖아요.\"\n\n\"기분이 어떠냐고.\"";
+        let r_stopped = audit_draft_with_deterministic_guards(ok_after_stop, &rp_opts);
+        assert!(
+            !r_stopped
+                .issues
+                .iter()
+                .any(|i| i.code == "mid_thrust_smooth_dialogue"),
+            "unexpected flag after thrust stop/withdrawal: {:?}",
+            r_stopped.issues
+        );
+
+        // 5) Passes non-sexual dance studio scene mentioning waist movement
+        let dance_opts = DeterministicAuditOptions {
+            prev_assistant_text: "합정 연습실 거울 앞에서 세령이 스트레칭을 마쳤다.",
+            user_text: "그녀는 음악에 맞춰 천천히 허리를 움직이기 시작했다.",
+            persona_name: "푸딩",
+            is_rp_mode: true,
+            is_novel_mode: false,
+            intimate_asset_mode: false,
+            registered_assets: None,
+        };
+        let dance_draft = "거울 속 박자를 맞추며 세령이 웃었다.\n\n\"아까 제가 물었잖아요.\"\n\n\"이번 안무 템포가 어떠냐고.\"";
+        let r_dance = audit_draft_with_deterministic_guards(dance_draft, &dance_opts);
+        assert!(
+            !r_dance
+                .issues
+                .iter()
+                .any(|i| i.code == "mid_thrust_smooth_dialogue"),
+            "unexpected flag on non-sexual dance scene: {:?}",
+            r_dance.issues
+        );
+
+        // 6) Novel Mode passes when receiving partner fractures speech and thrusting partner speaks calmly
+        let novel_opts = DeterministicAuditOptions {
+            is_rp_mode: false,
+            is_novel_mode: true,
+            ..rp_opts
+        };
+        let novel_ok = concat!(
+            "\"기분이 어떠… 읏, 냐고…! 그, 그만해요…!\"\n\n",
+            "푸딩은 허리 움직임을 늦추지 않은 채 대답했다.\n\n",
+            "\"아직 대답할 여유가 남아 있나 보네.\"\n\n",
+            "\"지금 그걸 말이라고… 하읏, 해요…!\""
+        );
+        let r_novel = audit_draft_with_deterministic_guards(novel_ok, &novel_opts);
+        assert!(
+            !r_novel
+                .issues
+                .iter()
+                .any(|i| i.code == "mid_thrust_smooth_dialogue"),
+            "unexpected flag in Novel Mode with fractured receiving dialogue: {:?}",
+            r_novel.issues
+        );
+    }
+
+    #[test]
+    fn audits_resistance_erotic_moan_mismatch_without_false_positives() {
+        let prev_sex = "푸딩이 세령의 안에 깊이 삽입한 뒤 세령이 몸을 빼고 나가 달라고 요구했다.";
+        let resist_user = "다시 다가가 그녀의 다리를 벌린다.";
+        let rp_opts = DeterministicAuditOptions {
+            prev_assistant_text: prev_sex,
+            user_text: resist_user,
+            persona_name: "푸딩",
+            is_rp_mode: true,
+            is_novel_mode: false,
+            intimate_asset_mode: false,
+            registered_assets: None,
+        };
+
+        // 1) Flags breathy/erotic moans injected into physical resistance / straining (generic wrist-grab and leg-spread)
+        let bad_resist = concat!(
+            "그가 다리를 붙들자 세령이 팔에 힘을 주며 손목을 밀어냈다.\n\n",
+            "\"놔요, 이거…… 읏, 손 놓으라고요.\"\n\n",
+            "\"당장 물러나라고요, 대체…… 하읏, 왜 이래요!\""
+        );
+        let r_bad = audit_draft_with_deterministic_guards(bad_resist, &rp_opts);
+        assert!(
+            r_bad
+                .issues
+                .iter()
+                .any(|i| i.code == "resistance_erotic_moan_mismatch"),
+            "expected resistance_erotic_moan_mismatch, got {:?}",
+            r_bad.issues
+        );
+
+        let bad_wrist_pin = "붙잡힌 손목을 빼내려 몸을 비틀었다.\n\n\"이거 놔요…… 읏, 당장 손 떼요!\"";
+        let r_wrist = audit_draft_with_deterministic_guards(
+            bad_wrist_pin,
+            &DeterministicAuditOptions {
+                user_text: "그녀의 손목을 붙잡고 억누른다.",
+                ..rp_opts
+            },
+        );
+        assert!(
+            r_wrist
+                .issues
+                .iter()
+                .any(|i| i.code == "resistance_erotic_moan_mismatch"),
+            "expected resistance_erotic_moan_mismatch on wrist pin, got {:?}",
+            r_wrist.issues
+        );
+
+        // 2) Flags erotic moans in post-disengagement beats
+        let bad_post = "세령이 몸을 빼 한 걸음 물러났다.\n\n\"이제 끝났으니까…… 하읏, 가까이 오지 마요.\"";
+        let r_post = audit_draft_with_deterministic_guards(
+            bad_post,
+            &DeterministicAuditOptions {
+                user_text: "가만히 바라본다.",
+                ..rp_opts
+            },
+        );
+        assert!(
+            r_post
+                .issues
+                .iter()
+                .any(|i| i.code == "resistance_erotic_moan_mismatch"),
+            "expected resistance_erotic_moan_mismatch after disengagement, got {:?}",
+            r_post.issues
+        );
+
+        // 3) Passes hard strained effort/pain register during physical struggle
+        let ok_strain = concat!(
+            "그가 다리를 붙들자 세령이 팔에 힘을 주며 손목을 밀어냈다.\n\n",
+            "\"놔요, 이거…… 윽, 손 놓으라고요!\"\n\n",
+            "\"으으, 당장 비켜요!\""
+        );
+        let r_ok = audit_draft_with_deterministic_guards(ok_strain, &rp_opts);
+        assert!(
+            !r_ok
+                .issues
+                .iter()
+                .any(|i| i.code == "resistance_erotic_moan_mismatch"),
+            "unexpected flag on effort/strain resistance dialogue: {:?}",
+            r_ok.issues
+        );
+
+        // 4) Passes involuntary erotic moans when active penetration/stimulation IS occurring
+        let stim_opts = DeterministicAuditOptions {
+            user_text: "그녀를 바닥에 누르고 허리를 깊숙이 밀어넣어 거칠게 움직이기 시작했다.",
+            ..rp_opts
+        };
+        let ok_stim = "거친 허리 움직임이 몰아치자 숨이 뒤집혔다.\n\n\"그만… 하읏, 하지 마요…!\"";
+        let r_stim = audit_draft_with_deterministic_guards(ok_stim, &stim_opts);
+        assert!(
+            !r_stim
+                .issues
+                .iter()
+                .any(|i| i.code == "resistance_erotic_moan_mismatch"),
+            "unexpected flag during active penetration/stimulation: {:?}",
+            r_stim.issues
+        );
+    }
+
+    #[test]
     fn audits_group_sex_intimate_asset_mismatch_and_valid_group_tags() {
         let group_assets = vec![
             "alice_doggy.png".to_string(),
@@ -4999,6 +5982,7 @@ mod tests {
                 user_text: "계속.",
                 persona_name: "민수",
                 is_rp_mode: true,
+                is_novel_mode: false,
                 intimate_asset_mode: true,
                 registered_assets: Some(&group_assets),
             },
@@ -5031,6 +6015,7 @@ mod tests {
                     user_text: "계속.",
                     persona_name: "민수",
                     is_rp_mode: true,
+                    is_novel_mode: false,
                     intimate_asset_mode: true,
                     registered_assets: Some(&group_assets),
                 },
@@ -5050,6 +6035,7 @@ mod tests {
                 user_text: "계속.",
                 persona_name: "민수",
                 is_rp_mode: true,
+                is_novel_mode: false,
                 intimate_asset_mode: true,
                 registered_assets: Some(&single_only_assets),
             },
@@ -5073,6 +6059,7 @@ mod tests {
                 user_text: "Continue.",
                 persona_name: "Minho",
                 is_rp_mode: true,
+                is_novel_mode: false,
                 intimate_asset_mode: true,
                 registered_assets: Some(&group_assets),
             },
@@ -5112,6 +6099,7 @@ mod tests {
             user_text: normal_user,
             persona_name: "푸딩",
             is_rp_mode: true,
+            is_novel_mode: false,
             intimate_asset_mode: false,
             registered_assets: None,
         };
@@ -5138,6 +6126,7 @@ mod tests {
             user_text: "나흘 뒤 아침으로 넘어가자.",
             persona_name: "푸딩",
             is_rp_mode: true,
+            is_novel_mode: false,
             intimate_asset_mode: false,
             registered_assets: None,
         };
@@ -5208,11 +6197,13 @@ mod tests {
             user_text: "안 돼. 같이 가.",
             persona_name: "푸딩",
             is_rp_mode: true,
+            is_novel_mode: false,
             intimate_asset_mode: false,
             registered_assets: None,
         };
         let novel_opts = DeterministicAuditOptions {
             is_rp_mode: false,
+            is_novel_mode: true,
             ..rp_opts
         };
 
@@ -5304,7 +6295,19 @@ mod tests {
             .contains("SPEAKER CLARITY & ANTI-PING-PONG BANTER"));
         assert!(draft_msgs[0]
             .content
+            .contains("Render pivotal screams, shouts, protests, and urgent calls by an unobstructed speaker directly inside quotation marks"));
+        assert!(draft_msgs[0]
+            .content
             .contains("DIALOGUE REFERENT, TARGET & PREMISE LOGIC"));
+        assert!(draft_msgs[0]
+            .content
+            .contains("explicitly anchor WHOSE body part acts on WHOM"));
+        assert!(draft_msgs[0]
+            .content
+            .contains("override neutral or calm baseline mood metadata"));
+        assert!(!draft_msgs[0].content.contains("푸딩의 손"));
+        assert!(!draft_msgs[0].content.contains("씨발"));
+        assert!(!draft_msgs[0].content.contains("10:49"));
 
         let polished = append_two_pass_polish_directive(
             &[],
@@ -5317,6 +6320,13 @@ mod tests {
         );
         let polish_sys = &polished.last().expect("polish").content;
         assert!(polish_sys.contains("rapid-fire ping-pong dialogue chains"));
+        assert!(polish_sys.contains("summarized a pivotal scream, protest, outcry, or call for help only in indirect narration"));
+        assert!(polish_sys.contains("adjacent physical-verb recycling"));
+        assert!(polish_sys.contains("literal-negation metaphors"));
+        assert!(!polish_sys.contains("씨발"));
+        assert!(!polish_sys.contains("10:49"));
+        assert!(polish_sys.contains("strip eerily calm, overly articulate lecturing"));
+        assert!(polish_sys.contains("explicitly anchor whose body part acts on whom in close physical contact"));
         assert!(polish_sys.contains("premise-to-conclusion logic"));
         assert!(polish_sys.contains("never drop a subject or splice idioms"));
         assert!(polish_sys.contains("Strip every unauthored {{user}} word"));
@@ -5756,6 +6766,7 @@ mod tests {
                 user_text: "어떻게 할래?",
                 persona_name: "민수",
                 is_rp_mode: true,
+                is_novel_mode: false,
                 intimate_asset_mode: false,
                 registered_assets: None,
             },
@@ -6028,5 +7039,540 @@ mod tests {
         assert!(p2_card_sys.contains("cutting crutch intensifier adverbs"));
         assert!(p2_card_sys.contains("Preserve the active character card and lorebook's own narration style"));
         assert!(!is_leave_prose_polish_disabled(&card_default_ctx));
+    }
+
+    #[test]
+    fn neutralizes_rp_agency_clauses_and_audits_novel_silent_protagonist() {
+        // 1) neutralize_rp_agency_clauses_for_novel_mode strips Seryeong/Puding RP-agency lines while keeping NPC autonomy & world lore
+        let narration_lore = concat!(
+            "[Narration — third-person omniscient]\n",
+            "- Point of view: third-person omniscient. The narrator stands outside the scene.\n",
+            "- The author-written first message is the only exception; after it, NEVER invent 푸딩's dialogue, thoughts, feelings, decisions or actions. 푸딩 appears only as far as the user wrote, through what can be seen and through the impression Seryeong forms.\n",
+            "- Style: in the manner of contemporary Korean literary fiction."
+        );
+        let stripped_lore = neutralize_rp_agency_clauses_for_novel_mode(narration_lore, "푸딩");
+        assert!(stripped_lore.contains("Point of view: third-person omniscient"));
+        assert!(stripped_lore.contains("Style: in the manner of contemporary Korean literary fiction."));
+        assert!(!stripped_lore.contains("NEVER invent 푸딩's dialogue"));
+        assert!(!stripped_lore.contains("only as far as the user wrote"));
+
+        let persona_block = concat!(
+            "### RP Notes\n",
+            "- Puding is male. Always treat and refer to him as a man.\n",
+            "- Do not decide 세령, 휴학 중's feelings, consent, initiative, final choices, or private thoughts.\n",
+            "- Do not decide Puding's final actions or private thoughts in a way that removes player agency."
+        );
+        let stripped_persona = neutralize_rp_agency_clauses_for_novel_mode(persona_block, "푸딩");
+        assert!(stripped_persona.contains("Puding is male."));
+        assert!(stripped_persona.contains("Do not decide 세령, 휴학 중's feelings, consent"));
+        assert!(!stripped_persona.contains("removes player agency"));
+
+        let ko_rp_ban = "세계관 설명입니다.\n- 유저의 대사와 행동을 임의로 작성하지 마세요.\n- 배경은 서울입니다.";
+        let stripped_ko = neutralize_rp_agency_clauses_for_novel_mode(ko_rp_ban, "푸딩");
+        assert!(stripped_ko.contains("세계관 설명입니다."));
+        assert!(stripped_ko.contains("배경은 서울입니다."));
+        assert!(!stripped_ko.contains("임의로 작성하지 마세요"));
+
+        // 2) Silent Novel Mode draft (exact failure shape: NPC quotes only, 0 protagonist quotes, 0 name) -> flagged
+        let silent_draft = concat!(
+            "엘리베이터가 3층에서 멈췄다. 세령은 그 숫자를 올려다본 채로 굳어 있었다. 그가 한 말이 반 박자 늦게 도착한 것처럼, 턱을 조금 당기고 나서야 고개를 돌렸다.\n\n",
+            "“언니한테요?”\n\n",
+            "장바구니 손잡이를 쥔 손에 힘이 들어갔다. 우유갑이 안에서 한 번 밀렸다.\n\n",
+            "“그 말 하면 끝나는 게 아니에요. 우리 언니는 거기서 안 멈춰요.”\n\n",
+            "엘리베이터가 1층에 닿는 소리가 났다. 세령은 문이 닫히려는 것을 보고도 발을 들이지 않았다.\n\n",
+            "“타요. 이거 금방 닫아요.”"
+        );
+        let novel_opts = DeterministicAuditOptions {
+            prev_assistant_text: "",
+            user_text: "“남자랑 나갔다 왔다고 사실대로 말해보는 건 어때요?”",
+            persona_name: "푸딩",
+            is_rp_mode: false,
+            is_novel_mode: true,
+            intimate_asset_mode: false,
+            registered_assets: None,
+        };
+        let res_silent = audit_draft_with_deterministic_guards(silent_draft, &novel_opts);
+        assert!(
+            res_silent
+                .issues
+                .iter()
+                .any(|i| i.code == "novel_silent_protagonist"),
+            "expected novel_silent_protagonist, got {:?}",
+            res_silent.issues
+        );
+
+        // 3) Indirect-speech-only protagonist reply -> still flagged as novel_silent_protagonist
+        let indirect_draft = concat!(
+            "세령은 장바구니를 내려다보며 고개를 저었다. 가로등 불빛 아래서 입김이 하얗게 피어올랐다.\n\n",
+            "“언니한테 그렇게 말하면 하루 종일 물어볼 거예요.”\n\n",
+            "푸딩이 짧게 대답했다. 조건은 세령이 먼저 걸었던 거고 자기는 그냥 사실대로 말해보라는 뜻이었다고.\n\n",
+            "“그렇다고 진짜 말할 수는 없잖아요.”"
+        );
+        let res_indirect = audit_draft_with_deterministic_guards(indirect_draft, &novel_opts);
+        assert!(
+            res_indirect
+                .issues
+                .iter()
+                .any(|i| i.code == "novel_silent_protagonist"),
+            "expected novel_silent_protagonist for indirect-speech-only draft, got {:?}",
+            res_indirect.issues
+        );
+
+        // 4) Proper Novel Mode draft with Puding speaking direct quoted lines -> clean
+        let active_novel_draft = concat!(
+            "엘리베이터가 3층에서 멈췄다가 내려오기 시작했다. 세령은 장바구니 손잡이를 쥔 채 멈칫했다.\n\n",
+            "“언니한테요?”\n\n",
+            "푸딩이 한 발 옆으로 비켜 서며 피식 웃었다. “과자 사 왔다고만 하면 아쉽다고 하셨잖아요. 차라리 솔직한 편이 뒷수습하기 편하죠.”\n\n",
+            "세령은 눈만 흘기더니 이내 코트 깃을 여몄다. “뒷수습은 제가 하는 거지, 그쪽이 하는 게 아니잖아요.”\n\n",
+            "“그럼 내일 저녁 먹고 잠깐 내려오세요. 제가 옆집에서 대기하고 있을게요.” 푸딩이 버튼 옆에 서서 문을 잡아 주었다."
+        );
+        let res_active = audit_draft_with_deterministic_guards(active_novel_draft, &novel_opts);
+        assert!(
+            !res_active
+                .issues
+                .iter()
+                .any(|i| i.code == "novel_silent_protagonist"
+                    || i.code == "novel_protagonist_pronoun_only"),
+            "unexpected Novel silent/pronoun flag on active draft: {:?}",
+            res_active.issues
+        );
+
+        // 5) Explicit user silence reservation -> must NOT flag novel_silent_protagonist
+        let silence_reserved_opts = DeterministicAuditOptions {
+            user_text: "아무 말도 하지 않고 조용히 세령의 대답을 기다린다.",
+            ..novel_opts
+        };
+        let res_reserved =
+            audit_draft_with_deterministic_guards(silent_draft, &silence_reserved_opts);
+        assert!(
+            !res_reserved
+                .issues
+                .iter()
+                .any(|i| i.code == "novel_silent_protagonist"),
+            "unexpected flag when user explicitly reserved silence: {:?}",
+            res_reserved.issues
+        );
+
+        // 6) RP Mode -> must NEVER flag novel_silent_protagonist
+        let rp_opts = DeterministicAuditOptions {
+            is_rp_mode: true,
+            is_novel_mode: false,
+            ..novel_opts
+        };
+        let res_rp = audit_draft_with_deterministic_guards(silent_draft, &rp_opts);
+        assert!(
+            !res_rp
+                .issues
+                .iter()
+                .any(|i| i.code == "novel_silent_protagonist"),
+            "RP mode must never flag novel_silent_protagonist: {:?}",
+            res_rp.issues
+        );
+
+        // 7) Pass 1 & Pass 2 directives in Novel Mode neutralize embedded lore, include recency reminder, and expand persona name
+        let built_for_pass = vec![
+            PromptMessage::new("system", format!("[World / Module Lorebook]\n{narration_lore}")),
+            PromptMessage::new("system", format!("[USER PERSONA — 푸딩]\n{persona_block}")),
+        ];
+        let draft_msgs = build_two_pass_draft_messages(&TwoPassDraftInput {
+            built_messages: &built_for_pass,
+            history_messages: &[],
+            user_text: "“남자랑 나갔다 왔다고 사실대로 말해보는 건 어때요?”",
+            terminal_tail: "층 표시등이 내려오고 있었다.",
+            char_name: "세령, 휴학 중",
+            persona_name: "푸딩",
+            is_rp_mode: Some(false),
+            intimate_asset_mode: false,
+            expect_status_data: Some(true),
+        });
+        assert!(!draft_msgs[0].content.contains("NEVER invent 푸딩's dialogue"));
+        assert!(!draft_msgs[0].content.contains("removes player agency"));
+        assert!(draft_msgs[0]
+            .content
+            .contains("direct quoted spoken lines"));
+        let reminder_pos = draft_msgs
+            .iter()
+            .position(|m| {
+                m.role == "system"
+                    && m.content
+                        .contains("[NOVEL MODE — ACTIVE FULL-CAST PROTAGONIST REMINDER]")
+            })
+            .expect("Novel mode recency reminder present");
+        let user_pos = draft_msgs
+            .iter()
+            .rposition(|m| m.role == "user")
+            .expect("user message present");
+        assert!(reminder_pos < user_pos);
+
+        let polished = append_two_pass_polish_directive(
+            &built_for_pass,
+            silent_draft,
+            "층 표시등이 내려오고 있었다.",
+            Some(&res_silent),
+            Some(true),
+            true,
+            Some(false),
+        );
+        let polish_sys = &polished.last().expect("polish").content;
+        assert!(polish_sys.contains("In Novel Mode, preserve and polish 푸딩's active spoken dialogue"));
+        assert!(polish_sys.contains("ACTIVELY REWRITE the scene to weave in at least 2–3 natural direct quoted spoken lines"));
+        assert!(!polish_sys.contains("preserve and polish {{user}}'s active spoken dialogue"));
+    }
+
+    #[test]
+    fn audits_counting_habit_cliche_without_false_positives() {
+        let base_opts = DeterministicAuditOptions {
+            prev_assistant_text: "",
+            user_text: "조용히 창밖을 바라보며 대답을 기다린다.",
+            persona_name: "푸딩",
+            is_rp_mode: true,
+            is_novel_mode: false,
+            intimate_asset_mode: false,
+            registered_assets: None,
+        };
+
+        let positive_cases = [
+            "그녀는 벽을 보며 속으로 숫자를 세고 있었다.",
+            "긴장할 때마다 초를 세는 버릇이 다시 도졌다.",
+            "세희가 의자를 세었다. 그리고 자리에 앉았다.",
+            "잠시 조용히 서 있더니 숨을 고른 채.\n\n<statusdata>\n📖 Leave HUD · 2025-05-14 03:50\n• 상태: 세아 — 계단에서 숫자 세는 습관 고착\n</statusdata>",
+            "She leaned against the frame, silently counting the seconds.",
+            "彼女は静かに秒を数えていた。",
+        ];
+        for draft in positive_cases {
+            let res = audit_draft_with_deterministic_guards(draft, &base_opts);
+            assert!(
+                res.issues.iter().any(|i| i.code == "counting_habit_cliche"),
+                "expected counting_habit_cliche for `{draft}`, got {:?}",
+                res.issues
+            );
+        }
+
+        let negative_cases = [
+            "그녀는 숨을 세 번 몰아쉬었다.",
+            "푸딩이 손가락 세 개를 펼쳤다.",
+            "지갑에서 지폐를 꺼내 세었다.",
+        ];
+        for draft in negative_cases {
+            let res = audit_draft_with_deterministic_guards(draft, &base_opts);
+            assert!(
+                !res.issues.iter().any(|i| i.code == "counting_habit_cliche"),
+                "unexpected counting_habit_cliche false positive for `{draft}`: {:?}",
+                res.issues
+            );
+        }
+
+        let user_counting_opts = DeterministicAuditOptions {
+            user_text: "속으로 숫자를 세어 봐",
+            ..base_opts
+        };
+        let res_allowed = audit_draft_with_deterministic_guards(
+            "그녀는 벽을 보며 속으로 숫자를 세고 있었다.",
+            &user_counting_opts,
+        );
+        assert!(
+            !res_allowed
+                .issues
+                .iter()
+                .any(|i| i.code == "counting_habit_cliche"),
+            "user-requested counting must not be flagged: {:?}",
+            res_allowed.issues
+        );
+    }
+
+    #[test]
+    fn pattern_guard_flags_counting_habit_carryover() {
+        let hist = vec![
+            ChatHistoryMessage {
+                index: Some(0),
+                role: "char".into(),
+                raw: Some(
+                    "세연은 복도 끝에서 속으로 숫자를 세고 있었다.\n\n<statusdata>\n• 상태: 계단에서 숫자 세는 습관 고착\n</statusdata>"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            ChatHistoryMessage {
+                index: Some(1),
+                role: "user".into(),
+                raw: Some("이제 방으로 들어가자.".into()),
+                ..Default::default()
+            },
+            ChatHistoryMessage {
+                index: Some(2),
+                role: "char".into(),
+                raw: Some("의자 수를 세는 얼굴로 문 앞에 서 있었다.".into()),
+                ..Default::default()
+            },
+        ];
+        let pg = build_pattern_guard_from_history(&hist);
+        assert!(pg.score >= 4, "expected score >= 4, got {}", pg.score);
+        assert!(pg.prompt.contains("[Pattern Guard]"));
+        assert!(pg
+            .flagged_cliches
+            .contains(&"repetitive counting-habit cliche".to_string()));
+        assert!(pg
+            .variation_hint
+            .contains("Break any prior-turn counting-habit carryover immediately"));
+        assert!(!pg.banned_phrases.is_empty());
+    }
+
+    #[test]
+    fn two_pass_polish_includes_collocation_sanity_for_ko_and_non_ko() {
+        let base = vec![PromptMessage::new("system", "Base system")];
+
+        let ko_msgs = append_two_pass_polish_directive(
+            &base,
+            "draft body",
+            "",
+            None,
+            Some(true),
+            true,
+            Some(false),
+        );
+        let ko_sys = &ko_msgs.last().unwrap().content;
+        assert!(ko_sys.contains("semantic and collocation sanity"));
+        assert!(ko_sys.contains("motif-blended nonsense"));
+        assert!(ko_sys.contains("A가 아니라 B였다"));
+        assert!(ko_sys.contains("follow-up banter"));
+
+        let en_msgs = append_two_pass_polish_directive(
+            &base,
+            "draft body",
+            "",
+            None,
+            Some(true),
+            false,
+            Some(false),
+        );
+        let en_sys = &en_msgs.last().unwrap().content;
+        assert!(en_sys.contains("semantic and collocation sanity"));
+        assert!(en_sys.contains("follow-up banter"));
+        let start = en_sys
+            .find("Audit both narration and dialogue for semantic and collocation sanity:")
+            .unwrap();
+        let end = en_sys[start..].find("natural, idiomatic phrasing.").unwrap()
+            + start
+            + "natural, idiomatic phrasing.".len();
+        let collocation_clause = &en_sys[start..end];
+        assert!(
+            !collocation_clause
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "Non-Korean collocation clause leaked Hangul: {collocation_clause}"
+        );
+    }
+
+    #[test]
+    fn two_pass_enforces_forward_24h_schedule_clock_math() {
+        let base = vec![PromptMessage::new("system", "Base system")];
+
+        let p1 = build_two_pass_draft_messages(&TwoPassDraftInput {
+            built_messages: &base,
+            history_messages: &[],
+            user_text: "영화 어때요?",
+            terminal_tail: "",
+            char_name: "세령",
+            persona_name: "푸딩",
+            is_rp_mode: Some(false),
+            intimate_asset_mode: false,
+            expect_status_data: Some(true),
+        });
+        let p1_sys = &p1[0].content;
+        assert!(p1_sys.contains("target(24h) − NOW(24h)"));
+        assert!(p1_sys.contains("closing time"));
+
+        let p2 = append_two_pass_polish_directive(
+            &base,
+            "draft body",
+            "",
+            None,
+            Some(true),
+            true,
+            Some(false),
+        );
+        let p2_sys = &p2.last().unwrap().content;
+        assert!(p2_sys.contains("target(24h) − NOW(24h)"));
+        assert!(p2_sys.contains("closing times"));
+    }
+
+    #[test]
+    fn audits_rp_possessive_body_part_disengagement_without_npc_false_positives() {
+        let bad_possessive = "세령의 눈이 감겼다가 다시 떠졌다. \"떼 주세요.\"\n푸딩의 손이 떨어졌다. 세령은 몸을 일으켜 벽장으로 걸어갔다.";
+        let r_bad_poss = audit_draft_with_deterministic_guards(
+            bad_possessive,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "타일 바닥에 누워 있었다.",
+                user_text: "그녀의 가슴을 만진다.",
+                persona_name: "푸딩",
+                is_rp_mode: true,
+                is_novel_mode: false,
+                intimate_asset_mode: false,
+                registered_assets: None,
+            },
+        );
+        assert!(
+            r_bad_poss.issues.iter().any(|i| i.code == "rp_impersonation"),
+            "expected rp_impersonation for possessive disengagement, got {:?}",
+            r_bad_poss.issues
+        );
+
+        let bad_verb = "세령이 숨을 고르자 푸딩이 물러났다. 세령은 벽장 문을 열었다.";
+        let r_bad_verb = audit_draft_with_deterministic_guards(
+            bad_verb,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "타일 바닥에 누워 있었다.",
+                user_text: "그녀의 가슴을 만진다.",
+                persona_name: "푸딩",
+                is_rp_mode: true,
+                is_novel_mode: false,
+                intimate_asset_mode: false,
+                registered_assets: None,
+            },
+        );
+        assert!(
+            r_bad_verb.issues.iter().any(|i| i.code == "rp_impersonation"),
+            "expected rp_impersonation for disengagement verb, got {:?}",
+            r_bad_verb.issues
+        );
+
+        // Novel mode allows persona body-part disengagement
+        let r_novel = audit_draft_with_deterministic_guards(
+            bad_possessive,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "타일 바닥에 누워 있었다.",
+                user_text: "그녀의 가슴을 만진다.",
+                persona_name: "푸딩",
+                is_rp_mode: false,
+                is_novel_mode: true,
+                intimate_asset_mode: false,
+                registered_assets: None,
+            },
+        );
+        assert!(
+            !r_novel.issues.iter().any(|i| i.code == "rp_impersonation"),
+            "unexpected rp_impersonation in Novel mode: {:?}",
+            r_novel.issues
+        );
+
+        // NPC body-part movement in RP mode must not false-positive
+        let npc_only = "세령의 손이 올라와 그의 손목 위에 얹혔다. 그녀의 손이 떨어졌다가 다시 멈췄다.";
+        let r_npc = audit_draft_with_deterministic_guards(
+            npc_only,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "타일 바닥에 누워 있었다.",
+                user_text: "그녀의 가슴을 만진다.",
+                persona_name: "푸딩",
+                is_rp_mode: true,
+                is_novel_mode: false,
+                intimate_asset_mode: false,
+                registered_assets: None,
+            },
+        );
+        assert!(
+            !r_npc.issues.iter().any(|i| i.code == "rp_impersonation"),
+            "NPC hand movement false-positived as rp_impersonation: {:?}",
+            r_npc.issues
+        );
+
+        let base = vec![PromptMessage::new("system", "Base system")];
+        let p1 = build_two_pass_draft_messages(&TwoPassDraftInput {
+            built_messages: &base,
+            history_messages: &[],
+            user_text: "그녀의 가슴을 만진다.",
+            terminal_tail: "",
+            char_name: "세령",
+            persona_name: "푸딩",
+            is_rp_mode: Some(true),
+            intimate_asset_mode: false,
+            expect_status_data: Some(true),
+        });
+        assert!(p1[0].content.contains("mounted/pinned body-weight"));
+        assert!(p1[0].content.contains("possessive body-part"));
+        assert!(p1[0].content.contains("anatomically impossible"));
+        assert!(p1[0].content.contains("auto-restored on return"));
+
+        let p2 = append_two_pass_polish_directive(
+            &base,
+            "draft body",
+            "",
+            None,
+            Some(true),
+            true,
+            Some(true),
+        );
+        let p2_sys = &p2.last().unwrap().content;
+        assert!(p2_sys.contains("mounted/pinned body-weight"));
+        assert!(p2_sys.contains("possessive body-part"));
+        assert!(p2_sys.contains("no auto-remount"));
+        assert!(p2_sys.contains("actorless passive prose"));
+        assert!(p2_sys.contains("{{user}}'s"));
+        assert!(!p2_sys.contains("{user}'s") || p2_sys.contains("{{user}}'s"));
+        assert!(!Regex::new(r"(?<!\{)\{user\}(?!\})").unwrap().find(p2_sys).is_some(), "Single-brace {{user}} typo leaked in Pass 2");
+        assert!(p2_sys.contains("PHYSICAL & SPATIAL AUDIT"));
+        assert!(p2_sys.contains("Environment & Status Sync"));
+
+        // Valid physical repositioning passes cleanly without rp_impersonation false-positive
+        let clean_reposition = concat!(
+            "푸딩이 세령 위에서 내려와 다리 사이에 무릎을 꿇고 브라 후크를 풀었다.\n",
+            "이어 속옷을 발목까지 끌어내려 벗기고 세령의 두 다리를 벌렸다.\n",
+            "<sr-status time=\"2026-11-08 11:25\" user_place=\"1302호 거실 바닥\" user_doing=\"세령 다리 사이에 무릎을 꿇고 옷을 벗겨 다리를 벌린 채\"/>"
+        );
+        let r_reposition = audit_draft_with_deterministic_guards(
+            clean_reposition,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "• 현장: 유세령, 푸딩 | 푸딩: 세령 위에 올라탄 자세 유지\n<sr-status user_doing=\"세령 위에서 음핵을 자극하는 중\"/>",
+                user_text: "세령의 옷을 모두 벗기고 다리를 벌린다",
+                persona_name: "푸딩",
+                is_rp_mode: true,
+                is_novel_mode: false,
+                intimate_asset_mode: false,
+                registered_assets: None,
+            },
+        );
+        assert!(
+            !r_reposition
+                .issues
+                .iter()
+                .any(|i| i.code == "rp_impersonation"),
+            "Valid physical repositioning must pass cleanly without rp_impersonation false-positive: {:?}",
+            r_reposition.issues
+        );
+
+        // Universal non-NSFW repositioning also passes while unauthored dialogue remains flagged
+        let non_nsfw_move = audit_draft_with_deterministic_guards(
+            "푸딩이 소파에서 일어나 창가로 옮겨 창문을 열었다.",
+            &DeterministicAuditOptions {
+                prev_assistant_text: "푸딩은 소파에 앉아 있었다.",
+                user_text: "소파에서 일어나 창문을 연다",
+                persona_name: "푸딩",
+                is_rp_mode: true,
+                is_novel_mode: false,
+                intimate_asset_mode: false,
+                registered_assets: None,
+            },
+        );
+        assert!(
+            !non_nsfw_move.issues.iter().any(|i| i.code == "rp_impersonation"),
+            "Valid non-NSFW physical execution must pass without rp_impersonation: {:?}",
+            non_nsfw_move.issues
+        );
+        let unauthored_talk = audit_draft_with_deterministic_guards(
+            "푸딩이 창문을 연 뒤 한숨을 쉬며 말했다. \"춥네.\"",
+            &DeterministicAuditOptions {
+                prev_assistant_text: "푸딩은 소파에 앉아 있었다.",
+                user_text: "창문을 연다",
+                persona_name: "푸딩",
+                is_rp_mode: true,
+                is_novel_mode: false,
+                intimate_asset_mode: false,
+                registered_assets: None,
+            },
+        );
+        assert!(
+            unauthored_talk.issues.iter().any(|i| i.code == "rp_impersonation"),
+            "Unauthored dialogue alongside physical action must still flag rp_impersonation: {:?}",
+            unauthored_talk.issues
+        );
     }
 }
