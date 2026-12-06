@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * RisuStand 3-OS native Rust release builder.
+ * RisuMote 3-OS native Rust release builder.
  *
  *   node tools/build_release.cjs --check [--platform <plat>] [--binary <path>] [--output-dir dist]
  *   node tools/build_release.cjs --version <x.y.z> [--platform <plat>] [--binary <path>] [--output-dir dist]
  *
  * Output (refuses to overwrite):
- *   <out>/RisuStand-<v>-<platform>.zip
- *   <out>/RisuStand-<v>-<platform>.build-report.json
+ *   <out>/RisuMote-<v>-<platform>.zip
+ *   <out>/RisuMote-<v>-<platform>.build-report.json
  */
 
 const fs = require('node:fs');
@@ -20,10 +20,10 @@ const crypto = require('node:crypto');
 const ROOT = path.resolve(__dirname, '..');
 const { readCurrentVersion, verifyVersionConsistency, applyReleaseVersion, parseVersion } = require('./release_version.cjs');
 
-const REPOSITORY_SLUG = 'rusinus12-droid/RisuStand';
-const MANIFEST_SCHEMA = 'risustand.update-manifest.v2';
+const REPOSITORY_SLUG = 'rusinus12-droid/RisuMote';
+const MANIFEST_SCHEMA = 'risumote.update-manifest.v2';
 const UPDATER_CONTRACT = 2;
-const UPDATE_URL = 'https://raw.githubusercontent.com/rusinus12-droid/RisuStand/refs/heads/main/risustand.js';
+const UPDATE_URL = 'https://raw.githubusercontent.com/rusinus12-droid/RisuMote/refs/heads/main/risumote.js';
 
 const KNOWN_PLATFORMS = Object.freeze([
     'windows-x86_64',
@@ -40,7 +40,7 @@ const TARGET_FOR_PLATFORM = Object.freeze({
 });
 
 const COMMON_ASSETS = Object.freeze([
-    'risustand.js',
+    'risumote.js',
     'README.md',
     'LICENSE',
     'VERSION',
@@ -50,24 +50,24 @@ const COMMON_ASSETS = Object.freeze([
 ]);
 
 const LAUNCHER_FILES = Object.freeze([
-    '01-start-risustand-remote.bat',
-    '01-start-risustand-remote.sh',
-    '02-stop-risustand-remote.bat',
-    '02-stop-risustand-remote.sh',
-    '03-update-risustand.bat',
-    '03-update-risustand.sh',
-    '04-change-risustand-port.bat',
-    '04-change-risustand-port.sh',
-    '05-rotate-risustand-token.bat',
-    '05-rotate-risustand-token.sh',
+    '01-start-risumote-remote.bat',
+    '01-start-risumote-remote.sh',
+    '02-stop-risumote-remote.bat',
+    '02-stop-risumote-remote.sh',
+    '03-update-risumote.bat',
+    '03-update-risumote.sh',
+    '04-change-risumote-port.bat',
+    '04-change-risumote-port.sh',
+    '05-rotate-risumote-token.bat',
+    '05-rotate-risumote-token.sh',
 ]);
 
 const EXECUTABLE_FILES = new Set([
-    '01-start-risustand-remote.sh',
-    '02-stop-risustand-remote.sh',
-    '03-update-risustand.sh',
-    '04-change-risustand-port.sh',
-    '05-rotate-risustand-token.sh',
+    '01-start-risumote-remote.sh',
+    '02-stop-risumote-remote.sh',
+    '03-update-risumote.sh',
+    '04-change-risumote-port.sh',
+    '05-rotate-risumote-token.sh',
 ]);
 
 const META_FILES = Object.freeze(['update-manifest.json', 'SHA256SUMS.txt']);
@@ -98,11 +98,11 @@ function detectHostPlatform() {
 }
 
 function binaryNameForPlatform(platform) {
-    return platform.startsWith('windows') ? 'risustand.exe' : 'risustand';
+    return platform.startsWith('windows') ? 'risumote.exe' : 'risumote';
 }
 
 function expectedAssetName(version, platform) {
-    return `RisuStand-${version}-${platform}.zip`;
+    return `RisuMote-${version}-${platform}.zip`;
 }
 
 function verifyBinaryMagic(buf, platform, binName) {
@@ -244,7 +244,7 @@ function readZip(buf) {
 }
 
 function verifyBuiltArchive(buf, expectedVersion, expectedPlatform) {
-    const prefix = `RisuStand-${expectedVersion}/`;
+    const prefix = `RisuMote-${expectedVersion}/`;
     const entries = readZip(buf);
     const files = new Map();
     const modes = new Map();
@@ -281,7 +281,7 @@ function verifyBuiltArchive(buf, expectedVersion, expectedPlatform) {
 function checkPluginHeader(source) {
     const lines = source.match(/^\/\/@update-url\b[^\r\n]*$/gm) || [];
     if (lines.length !== 1 || lines[0] !== `//@update-url ${UPDATE_URL}`) throw new Error('plugin_update_url_invalid');
-    if (!/^\/\/@name risustand\r?\n/.test(source)) throw new Error('plugin_header_must_start_file');
+    if (!/^\/\/@name risumote\r?\n/.test(source)) throw new Error('plugin_header_must_start_file');
     const versionAt = source.indexOf('//@version');
     const line = source.slice(versionAt).split('\n')[0];
     if (Buffer.byteLength(source.slice(0, versionAt) + line) > 500) throw new Error('plugin_version_beyond_512_bytes');
@@ -302,18 +302,22 @@ function collectSecretValues(node, out) {
     }
 }
 
-const SECRET_NAME = /^\.risustand-|(^|\/)\.env(\.|$)|\.(pem|key)$/i;
+const SECRET_NAME = /^\.(risumote|risustand)-|(^|\/)\.env(\.|$)|\.(pem|key)$/i;
 function assertNoSecrets(root, payload) {
     for (const p of payload) if (SECRET_NAME.test(p.rel)) throw new Error(`secret_file_in_payload:${p.rel}`);
     const localSecrets = [];
-    try {
-        const t = fs.readFileSync(path.join(root, '.risustand-token'), 'utf8').trim();
-        if (t.length >= 8) localSecrets.push(t);
-    } catch (_) {}
-    try {
-        const cfg = JSON.parse(fs.readFileSync(path.join(root, '.risustand-config.json'), 'utf8'));
-        collectSecretValues(cfg, localSecrets);
-    } catch (_) {}
+    for (const tokenFile of ['.risumote-token', '.risustand-token']) {
+        try {
+            const t = fs.readFileSync(path.join(root, tokenFile), 'utf8').trim();
+            if (t.length >= 8) localSecrets.push(t);
+        } catch (_) {}
+    }
+    for (const cfgFile of ['.risumote-config.json', '.risustand-config.json']) {
+        try {
+            const cfg = JSON.parse(fs.readFileSync(path.join(root, cfgFile), 'utf8'));
+            collectSecretValues(cfg, localSecrets);
+        } catch (_) {}
+    }
     for (const p of payload) {
         if (p.isBinary) continue;
         const text = p.data.toString('utf8');
@@ -364,19 +368,19 @@ function build({
     root = ROOT,
     platform = detectHostPlatform(),
     binary = null,
-    generatedAt = process.env.RISUSTAND_RELEASE_GENERATED_AT || '1980-01-01T00:00:00Z',
-    buildId = process.env.RISUSTAND_RELEASE_BUILD_ID || 'local',
+    generatedAt = process.env.RISUMOTE_RELEASE_GENERATED_AT || process.env.RISUSTAND_RELEASE_GENERATED_AT || '1980-01-01T00:00:00Z',
+    buildId = process.env.RISUMOTE_RELEASE_BUILD_ID || process.env.RISUSTAND_RELEASE_BUILD_ID || 'local',
 }) {
     if (!KNOWN_PLATFORMS.includes(platform)) throw new Error(`unknown_platform:${platform}`);
     let bump = null;
     if (version) bump = applyReleaseVersion(root, version);
     const v = verifyVersionConsistency(root, readCurrentVersion(root));
 
-    const plugin = fs.readFileSync(path.join(root, 'risustand.js'), 'utf8');
+    const plugin = fs.readFileSync(path.join(root, 'risumote.js'), 'utf8');
     checkPluginHeader(plugin);
 
     const policy = JSON.parse(fs.readFileSync(path.join(root, 'release-policy.json'), 'utf8'));
-    const prefix = `RisuStand-${v}/`;
+    const prefix = `RisuMote-${v}/`;
     const binName = binaryNameForPlatform(platform);
     const binPath = resolveBinaryPath(root, platform, binary);
     const binData = fs.readFileSync(binPath);
@@ -436,11 +440,11 @@ function build({
 
     fs.mkdirSync(outputDir, { recursive: true });
     const zipPath = path.join(outputDir, assetName);
-    const reportPath = path.join(outputDir, `RisuStand-${v}-${platform}.build-report.json`);
+    const reportPath = path.join(outputDir, `RisuMote-${v}-${platform}.build-report.json`);
     for (const f of [zipPath, reportPath]) if (fs.existsSync(f)) throw new Error(`refusing_to_overwrite:${f}`);
     fs.writeFileSync(zipPath, zip, { flag: 'wx' });
     const report = {
-        schema: 'risustand.build-report.v1',
+        schema: 'risumote.build-report.v1',
         packageVersion: v,
         releaseTag: `v${v}`,
         platform,
@@ -467,7 +471,7 @@ if (require.main === module) {
     try {
         const parsed = parseArgs(process.argv.slice(2));
         if (parsed.check && !parsed.hasExplicitOutputDir) {
-            tempCheckDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risustand-check-'));
+            tempCheckDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risumote-check-'));
             parsed.outputDir = tempCheckDir;
         }
         const r = build(parsed);

@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: risustand-manual-release
+      group: risumote-manual-release
       cancel-in-progress: false
     permissions:
       contents: write
@@ -190,7 +190,7 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        run: cargo build --release --locked --bin risustand --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin risumote --target ${{ matrix.target }}
 
       - name: Package release archive & verify report contract
         shell: bash
@@ -198,26 +198,26 @@ jobs:
           NEXT_VERSION: ${{ needs.prepare.outputs.next_version }}
           PLATFORM: ${{ matrix.platform }}
           TARGET: ${{ matrix.target }}
-          RISUSTAND_RELEASE_GENERATED_AT: ${{ needs.prepare.outputs.generated_at }}
-          RISUSTAND_RELEASE_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+          RISUMOTE_RELEASE_GENERATED_AT: ${{ needs.prepare.outputs.generated_at }}
+          RISUMOTE_RELEASE_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
         run: |
-          mkdir -p "$RUNNER_TEMP/risustand-release"
+          mkdir -p "$RUNNER_TEMP/risumote-release"
           BIN_NAME=$(node -e 'process.stdout.write(require("./tools/build_release.cjs").binaryNameForPlatform(process.env.PLATFORM))')
-          node tools/build_release.cjs --check --platform "$PLATFORM" --binary "target/${TARGET}/release/${BIN_NAME}" --output-dir "$RUNNER_TEMP/risustand-release"
+          node tools/build_release.cjs --check --platform "$PLATFORM" --binary "target/${TARGET}/release/${BIN_NAME}" --output-dir "$RUNNER_TEMP/risumote-release"
           node -e '
           const fs = require("node:fs");
           const crypto = require("node:crypto");
           const v = process.env.NEXT_VERSION;
           const plat = process.env.PLATFORM;
-          const dir = process.env.RUNNER_TEMP + "/risustand-release";
-          const report = JSON.parse(fs.readFileSync(`${dir}/RisuStand-${v}-${plat}.build-report.json`, "utf8"));
-          const zip = fs.readFileSync(`${dir}/RisuStand-${v}-${plat}.zip`);
+          const dir = process.env.RUNNER_TEMP + "/risumote-release";
+          const report = JSON.parse(fs.readFileSync(`${dir}/RisuMote-${v}-${plat}.build-report.json`, "utf8"));
+          const zip = fs.readFileSync(`${dir}/RisuMote-${v}-${plat}.zip`);
           const required = {
-            schema: "risustand.build-report.v1",
+            schema: "risumote.build-report.v1",
             packageVersion: v,
             releaseTag: `v${v}`,
             platform: plat,
-            assetName: `RisuStand-${v}-${plat}.zip`,
+            assetName: `RisuMote-${v}-${plat}.zip`,
             archiveSha256: crypto.createHash("sha256").update(zip).digest("hex"),
             archiveBytes: zip.length,
             updaterVerified: true,
@@ -232,7 +232,7 @@ jobs:
         if: matrix.run_tests
         shell: bash
         env:
-          RISUSTAND_PREBUILT_RELEASE_DIR: ${{ runner.temp }}/risustand-release
+          RISUMOTE_PREBUILT_RELEASE_DIR: ${{ runner.temp }}/risumote-release
         run: |
           cargo test --workspace --locked --target ${{ matrix.target }}
           node --test "tests/release_tools_test.cjs"
@@ -240,10 +240,10 @@ jobs:
       - name: Upload platform release artifact
         uses: actions/upload-artifact@v7
         with:
-          name: risustand-release-${{ matrix.platform }}
+          name: risumote-release-${{ matrix.platform }}
           path: |
-            ${{ runner.temp }}/risustand-release/*.zip
-            ${{ runner.temp }}/risustand-release/*.build-report.json
+            ${{ runner.temp }}/risumote-release/*.zip
+            ${{ runner.temp }}/risumote-release/*.build-report.json
           if-no-files-found: error
 
   publish:
@@ -262,9 +262,9 @@ jobs:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v5
         with:
-          pattern: risustand-release-*
+          pattern: risumote-release-*
           merge-multiple: true
-          path: ${{ runner.temp }}/risustand-release
+          path: ${{ runner.temp }}/risumote-release
 
       - name: Create/verify tag & publish GitHub Release
         id: github-release
@@ -274,10 +274,10 @@ jobs:
           NEXT_VERSION: ${{ needs.prepare.outputs.next_version }}
           RELEASE_COMMIT_SHA: ${{ needs.prepare.outputs.release_commit_sha }}
         run: |
-          OUT="$RUNNER_TEMP/risustand-release"
+          OUT="$RUNNER_TEMP/risumote-release"
           TAG="v${NEXT_VERSION}"
           shopt -s nullglob
-          ASSETS=("$OUT"/RisuStand-"${NEXT_VERSION}"-*.zip "$OUT"/RisuStand-"${NEXT_VERSION}"-*.build-report.json)
+          ASSETS=("$OUT"/RisuMote-"${NEXT_VERSION}"-*.zip "$OUT"/RisuMote-"${NEXT_VERSION}"-*.build-report.json)
           if ((${#ASSETS[@]} != 8)); then
             echo "Expected 8 release assets (4 ZIPs + 4 build reports), found ${#ASSETS[@]}."
             ls -la "$OUT"
@@ -307,7 +307,7 @@ jobs:
           else
             RELEASE_URL=$(gh release create "$TAG" "${ASSETS[@]}" \
               --target "$RELEASE_COMMIT_SHA" \
-              --title "RisuStand v${NEXT_VERSION}" \
+              --title "RisuMote v${NEXT_VERSION}" \
               --generate-notes \
               --latest)
           fi
@@ -325,11 +325,11 @@ jobs:
         run: |
           node -e '
           const fs = require("node:fs");
-          const dir = `${process.env.RUNNER_TEMP}/risustand-release`;
+          const dir = `${process.env.RUNNER_TEMP}/risumote-release`;
           const v = process.env.NEXT_VERSION;
           const plats = ["windows-x86_64", "linux-x86_64", "macos-arm64", "macos-x86_64"];
           const lines = [
-            "# RisuStand 3-OS Manual Release Summary", "",
+            "# RisuMote 3-OS Manual Release Summary", "",
             `- **Status**: ${process.env.RELEASE_STATUS}`,
             `- **Phase**: ${process.env.RELEASE_PHASE || "unknown"}`,
             `- **Version**: ${v || "N/A"} (from ${process.env.PREVIOUS_VERSION || "N/A"})`,
@@ -338,7 +338,7 @@ jobs:
           ];
           for (const p of plats) {
             try {
-              const r = JSON.parse(fs.readFileSync(`${dir}/RisuStand-${v}-${p}.build-report.json`, "utf8"));
+              const r = JSON.parse(fs.readFileSync(`${dir}/RisuMote-${v}-${p}.build-report.json`, "utf8"));
               lines.push(`- **${p}**: \`${r.assetName}\` (${r.archiveBytes} bytes, sha256 \`${r.archiveSha256}\`)`);
             } catch (_) {
               lines.push(`- **${p}**: report unavailable`);

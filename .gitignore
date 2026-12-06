@@ -1,8 +1,13 @@
-# ── RisuStand local secrets & personal settings (NEVER commit / NEVER ship) ──
+# ── RisuMote local secrets & personal settings (NEVER commit / NEVER ship) ──
 # Relay access token and personal config (API keys, preset toggles)
+.risumote-token
+.risumote-config.json
 .risustand-token
 .risustand-config.json
-# Any other local RisuStand state file, backups or variants of the above
+# Any other local RisuMote / legacy RisuStand state file, backups or variants of the above
+.risumote-*
+*.risumote-token*
+*.risumote-config*
 .risustand-*
 *.risustand-token*
 *.risustand-config*
@@ -17,6 +22,8 @@
 *.new
 *.rs-tmp-*
 *.rs-failed-*
+risumote.exe.old*
+risumote.old*
 risustand.exe.old*
 risustand.old*
 
@@ -26,6 +33,8 @@ RELEASES/
 
 # ── Rust build output ──
 /target/
+/risumote.exe
+/risumote
 /risustand.exe
 /risustand
 

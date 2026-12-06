@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="RisuStand">
-  <!-- Menu icon: the brand mark's open book on its reading stand, redrawn as a 24px line icon. -->
-  <path d="M12 5.8C10.3 4.5 7.6 4 4.5 4.2V12.6C7.6 12.4 10.3 12.9 12 14.2C13.7 12.9 16.4 12.4 19.5 12.6V4.2C16.4 4 13.7 4.5 12 5.8Z"/>
-  <path d="M12 5.8V14.2"/>
-  <path d="M3 15.6L12 18.3L21 15.6"/>
-  <path d="M12 18.3V21"/>
-  <path d="M8 21H16"/>
-</svg>

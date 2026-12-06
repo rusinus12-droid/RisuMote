@@ -1406,7 +1406,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "risustand-core"
+name = "risumote-core"
 version = "2.0.0"
 dependencies = [
  "aes-gcm",
@@ -1423,7 +1423,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "risustand-media"
+name = "risumote-media"
 version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
@@ -1433,7 +1433,7 @@ dependencies = [
  "rand 0.8.8",
  "regress",
  "reqwest",
- "risustand-core",
+ "risumote-core",
  "rmpv",
  "serde",
  "serde_json",
@@ -1444,7 +1444,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "risustand-modules"
+name = "risumote-modules"
 version = "2.0.0"
 dependencies = [
  "chrono",
@@ -1453,8 +1453,8 @@ dependencies = [
  "mlua",
  "rand 0.8.8",
  "regress",
- "risustand-core",
- "risustand-prompt",
+ "risumote-core",
+ "risumote-prompt",
  "serde",
  "serde_json",
  "sha2",
@@ -1463,7 +1463,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "risustand-plugins"
+name = "risumote-plugins"
 version = "2.0.0"
 dependencies = [
  "aes-gcm",
@@ -1475,7 +1475,7 @@ dependencies = [
  "rand 0.8.8",
  "regress",
  "reqwest",
- "risustand-core",
+ "risumote-core",
  "rquickjs",
  "serde",
  "serde_json",
@@ -1488,19 +1488,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "risustand-prompt"
+name = "risumote-prompt"
 version = "2.0.0"
 dependencies = [
  "chrono",
  "rand 0.8.8",
  "regress",
- "risustand-core",
+ "risumote-core",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "risustand-router"
+name = "risumote-router"
 version = "2.0.0"
 dependencies = [
  "bytes",
@@ -1510,7 +1510,7 @@ dependencies = [
  "rand 0.8.8",
  "regress",
  "reqwest",
- "risustand-core",
+ "risumote-core",
  "serde",
  "serde_json",
  "sha2",
@@ -1521,7 +1521,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "risustand-server"
+name = "risumote-server"
 version = "2.0.0"
 dependencies = [
  "axum",
@@ -1535,13 +1535,13 @@ dependencies = [
  "percent-encoding",
  "rand 0.8.8",
  "reqwest",
- "risustand-core",
- "risustand-media",
- "risustand-modules",
- "risustand-plugins",
- "risustand-prompt",
- "risustand-router",
- "risustand-updater",
+ "risumote-core",
+ "risumote-media",
+ "risumote-modules",
+ "risumote-plugins",
+ "risumote-prompt",
+ "risumote-router",
+ "risumote-updater",
  "rmpv",
  "serde",
  "serde_json",
@@ -1554,14 +1554,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "risustand-updater"
+name = "risumote-updater"
 version = "2.0.0"
 dependencies = [
  "flate2",
  "hex",
  "rand 0.8.8",
  "reqwest",
- "risustand-core",
+ "risumote-core",
  "serde",
  "serde_json",
  "sha2",

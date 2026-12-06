@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <meta name="theme-color" id="themeColorMeta" content="#ffffff" />
-<title>RisuStand Remote v__RS_RELAY_VERSION__</title>
+<title>RisuMote v__RS_RELAY_VERSION__</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,__RS_LOGO_SVG_ENC__" />
 <style>
   /* ===== Design tokens (light defaults) ===== */
@@ -1644,7 +1644,7 @@
     filter:blur(22px) brightness(0.65) !important; -webkit-filter:blur(22px) brightness(0.65) !important; transition:filter 0.2s ease; cursor:pointer !important;
   }
 
-  /* ===== RisuStand Floating Mini-Bar & Zen Mode ===== */
+  /* ===== RisuMote Floating Mini-Bar & Zen Mode ===== */
   #rsMiniBar {
     position:fixed; z-index:46; left:50%; top:calc(14px + env(safe-area-inset-top)); transform:translateX(-50%);
     box-sizing:border-box; display:inline-flex; align-items:center; gap:5px; border-radius:999px;
@@ -2119,7 +2119,7 @@
 <div id="login">
   <div class="login-card">
     <div class="login-mark">__RS_MARK_SVG__</div>
-    <h2>RisuStand Remote</h2>
+    <h2>RisuMote</h2>
     <p>PC 터미널에 출력된 보안 토큰을 입력하세요.<br>한 번 로그인하면 이 기기에 저장됩니다.</p>
     <input class="f-inp" id="tokInput" type="password" placeholder="보안 토큰 입력" autocomplete="current-password" style="margin-bottom:10px;" />
     <button class="btn" id="loginBtn" style="width:100%; min-height:46px; font-size:14.5px;">접속하기</button>
@@ -2133,7 +2133,7 @@
       <span class="dot" id="pcDot"></span>
       <div id="hdrAvatar" class="hdr-avatar-wrap" style="display:none;"></div>
       <div style="min-width:0; flex:1;">
-        <div class="h-title" id="hdrHomeTitle">RisuStand</div>
+        <div class="h-title" id="hdrHomeTitle">RisuMote</div>
         <div class="h-title" id="hdrChar">연결 중...</div>
         <div class="h-sub-row">
           <div class="h-sub" id="hdrSub">-</div>
@@ -2421,7 +2421,7 @@
         <button class="btn" id="updApplyBtn" style="display:none;">서버 업데이트</button>
         <a class="btn sec" id="updNotesLink" target="_blank" rel="noopener" style="display:none; text-decoration:none;">릴리즈 페이지</a>
       </div>
-      <div class="hint">서버 업데이트는 GitHub 공식 릴리즈만 받아 SHA-256·매니페스트를 검증한 뒤 백업하고 교체합니다. 새 버전이 시작되지 못하면 자동으로 되돌립니다. 플러그인(risustand.js)은 PC RisuAI의 플러그인 설정에서 업데이트됩니다.</div>
+      <div class="hint">서버 업데이트는 GitHub 공식 릴리즈만 받아 SHA-256·매니페스트를 검증한 뒤 백업하고 교체합니다. 새 버전이 시작되지 못하면 자동으로 되돌립니다. 플러그인(risumote.js)은 PC RisuAI의 플러그인 설정에서 업데이트됩니다.</div>
     </div>
   </section>
 
@@ -2432,7 +2432,7 @@
       <h3>🔗 PC RisuAI 프록시 연동 주소</h3>
       <div class="mono">http://127.0.0.1:__RS_PORT__/v1/chat/completions</div>
       <div class="hint">
-        PC RisuAI의 모델(Reverse Proxy / OpenAI 호환) URL을 위 주소로, API 키에 <b>Security Token</b>(로컬 PC 외 원격 프록시 호출 시 필수), 모델 이름에 <code>risustand-router</code>를 지정하면 아래에서 고른 모델·프롬프트가 실시간 반영됩니다.<br>
+        PC RisuAI의 모델(Reverse Proxy / OpenAI 호환) URL을 위 주소로, API 키에 <b>Security Token</b>(로컬 PC 외 원격 프록시 호출 시 필수), 모델 이름에 <code>risumote-router</code>를 지정하면 아래에서 고른 모델·프롬프트가 실시간 반영됩니다.<br>
         프로필의 Temperature · Max Tokens를 입력하면 모든 프로바이더(OpenAI 호환 · Anthropic · Gemini)에서 RisuAI 값보다 우선 적용되며, 비우면 RisuAI 설정을 유지합니다.
       </div>
     </div>
@@ -2521,7 +2521,7 @@
       </div>
       <label class="chk-row" style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border); border-bottom:none;">
         <span>
-          <b>🛡️ RisuStand 자체 보정 가드 (<code>guards.rs</code>)</b>
+          <b>🛡️ RisuMote 자체 보정 가드 (<code>guards.rs</code>)</b>
           <div style="font-size:11.5px; color:var(--sub); margin-top:2px;">
             끄면 2-Pass 감사·패턴 가드·ARAYA 격리·출력 후처리를 비활성화해 PC RisuAI와 가까운 순정 환경으로 테스트합니다.
           </div>
@@ -2543,7 +2543,7 @@
       <label class="f-label" style="margin-top:4px;">설정 연동 방식</label>
       <select class="f-inp" id="imgGenSource">
         <option value="pc_risu">PC RisuAI [기타 봇 - 이미지 생성] 설정 자동 연동 (추천)</option>
-        <option value="custom">RisuStand 원격 전용 커스텀 프로바이더 사용</option>
+        <option value="custom">RisuMote 원격 전용 커스텀 프로바이더 사용</option>
       </select>
       <div class="hint" style="margin-top:5px;">
         모듈(예: 라이트보드 🌠 삽화)이 RisuAI 내부 <code>generateImage()</code> API를 호출하면 이 백엔드 프로바이더로 실행되어 Inlay로 저장됩니다. (에셋 메이드 등 자체 API를 쓰는 플러그인은 플러그인 내부 설정과 <code>runLLMModel</code>을 그대로 사용합니다.)
@@ -2911,7 +2911,7 @@
   </section>
 
   <nav class="tabbar">
-    <div class="nav-logo" title="RisuStand">__RS_MARK_SVG__</div>
+    <div class="nav-logo" title="RisuMote">__RS_MARK_SVG__</div>
     <button class="tab-btn active" data-tab="home" onclick="switchTab('home')"><span class="ic">🏠</span>홈</button>
     <button class="tab-btn" data-tab="chat" onclick="switchTab('chat')"><span class="ic">📖</span>독서/채팅</button>
     <button class="tab-btn" data-tab="modules" onclick="switchTab('modules')"><span class="ic">🧩<span class="nd"></span></span>모듈/설정</button>
@@ -3019,7 +3019,7 @@
   const localTranslations = new Map();
   const shownTranslations = new Set();
 
-  // RisuStand Reading Preferences
+  // RisuMote Reading Preferences
   let uiPref = {
     theme: localStorage.getItem('rs_theme') || 'ai-gemini',
     font: localStorage.getItem('rs_font') || 'serif',
@@ -3106,7 +3106,7 @@
   let chatFloatingPrimeAttempts = 0;
   let chatFloatingPrimeRetryAt = 0;
   let chatFloatingPrimeTimer = null;
-  // ===== RisuStand Floating Mini-Bar state (initialized before initial applyUiPrefs()) =====
+  // ===== RisuMote Floating Mini-Bar state (initialized before initial applyUiPrefs()) =====
   let rsMiniBarMinimized = localStorage.getItem('rs_minibar_min') !== '0';
   let rsMiniBarAutoTimer = null;
   let rsMiniBarDrag = null;
@@ -4364,7 +4364,7 @@
   async function api(path, opts = {}) {
     const res = await fetch(path, {
       ...opts,
-      headers: { 'Content-Type': 'application/json', 'X-RisuStand-Token': token, ...(opts.headers || {}) },
+      headers: { 'Content-Type': 'application/json', 'X-RisuMote-Token': token, ...(opts.headers || {}) },
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -4713,7 +4713,7 @@
     activityAbortCtrl = ctrl;
     try {
       const resp = await fetch('/api/activity/stream', {
-        headers: { 'X-RisuStand-Token': token },
+        headers: { 'X-RisuMote-Token': token },
         signal: ctrl.signal,
       });
       if (!resp.ok || !resp.body) throw new Error('SSE HTTP ' + resp.status);
@@ -4920,7 +4920,7 @@
       lastChatRenderSig = sig;
       if (fastKey) lastChatFastKey = fastKey;
       try { renderChat(); }
-      catch (err) { console.error('[RisuStand UI] chat render failed:', err); }
+      catch (err) { console.error('[RisuMote UI] chat render failed:', err); }
     } else if (fastKey) {
       lastChatFastKey = fastKey;
     }
@@ -5463,10 +5463,10 @@
     }
 
     try { renderChatPersistenceUI(st); }
-    catch (err) { console.error('[RisuStand UI] chat persistence render failed:', err); }
+    catch (err) { console.error('[RisuMote UI] chat persistence render failed:', err); }
 
     try { syncBotBackground(snap.backgroundHtml || '', snap.assetMap || {}, st.snapshotVersion); }
-    catch (err) { console.error('[RisuStand UI] background render failed:', err); }
+    catch (err) { console.error('[RisuMote UI] background render failed:', err); }
 
     const msgs = snap.messages || [];
     if (pendingReplyTarget) {
@@ -8092,7 +8092,7 @@
     const res = await fetch('/api/tts/synthesize', {
       method: 'POST',
       signal,
-      headers: { 'Content-Type': 'application/json', 'X-RisuStand-Token': token },
+      headers: { 'Content-Type': 'application/json', 'X-RisuMote-Token': token },
       body: JSON.stringify({ segment: seg, charName, botKey: botKey || '' }),
     });
     if (!res.ok) {
@@ -8276,7 +8276,7 @@
         const res = await fetch('/api/tts/analyze', {
           method: 'POST',
           signal: abortCtrl.signal,
-          headers: { 'Content-Type': 'application/json', 'X-RisuStand-Token': token },
+          headers: { 'Content-Type': 'application/json', 'X-RisuMote-Token': token },
           body: JSON.stringify({
             text: found.text || '',
             html: found.html || '',
@@ -8731,7 +8731,7 @@
             toast('구간 #' + (idx + 1) + ' 미리듣기 생성 중...');
             const res = await fetch('/api/tts/test', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'X-RisuStand-Token': token },
+              headers: { 'Content-Type': 'application/json', 'X-RisuMote-Token': token },
               body: JSON.stringify({
                 text: seg.text,
                 kind: seg.kind,
@@ -9346,7 +9346,7 @@
 
     // 5) Old plugin hint
     if (chars.length > 0 && chars.every((c) => typeof c.lastDate !== 'number')) {
-      html += '<div class="hint" style="margin:0; padding:10px 12px; border-radius:12px; border:1px dashed var(--border); background:var(--surface);">💡 PC의 <code>risustand.js</code>를 최신으로 다시 설치하면 썸네일·최근 대화가 표시됩니다.</div>';
+      html += '<div class="hint" style="margin:0; padding:10px 12px; border-radius:12px; border:1px dashed var(--border); background:var(--surface);">💡 PC의 <code>risumote.js</code>를 최신으로 다시 설치하면 썸네일·최근 대화가 표시됩니다.</div>';
     }
 
     topEl.innerHTML = html;
@@ -9542,7 +9542,7 @@
     if (!force && sig === lastBotsRenderSig) return;
     lastBotsRenderSig = sig;
     if (!filtered.length) {
-      listEl.innerHTML = '<div class="empty-hint"><span class="big">📚</span>표시할 봇이 없습니다.<br>PC RisuStand의 원격 브릿지가 켜져 있는지 확인하세요.</div>';
+      listEl.innerHTML = '<div class="empty-hint"><span class="big">📚</span>표시할 봇이 없습니다.<br>PC RisuMote의 원격 브릿지가 켜져 있는지 확인하세요.</div>';
       return;
     }
     let html = '';
@@ -9813,7 +9813,7 @@
 
   window.downloadLeavePreset = async () => {
     try {
-      const res = await fetch('/api/presets/leave/download', { headers: { 'X-RisuStand-Token': token } });
+      const res = await fetch('/api/presets/leave/download', { headers: { 'X-RisuMote-Token': token } });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -9832,7 +9832,7 @@
 
   window.openLeavePresetGuide = async () => {
     try {
-      const res = await fetch('/api/presets/leave/guide', { headers: { 'X-RisuStand-Token': token } });
+      const res = await fetch('/api/presets/leave/guide', { headers: { 'X-RisuMote-Token': token } });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const html = await res.text();
       const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
@@ -10767,7 +10767,7 @@
         });
         renderRouterUI();
         toast(routerCfg.directGuardsEnabled !== false
-          ? '🛡️ RisuStand 자체 보정 가드 켜짐'
+          ? '🛡️ RisuMote 자체 보정 가드 켜짐'
           : '🧪 자체 보정 가드 꺼짐 (RisuAI 순정 테스트 모드)');
       } catch (e) {
         directGuardsEnabledChk.checked = !want;
@@ -11939,7 +11939,7 @@
       try {
         const res = await fetch('/api/tts/test', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-RisuStand-Token': token },
+          headers: { 'Content-Type': 'application/json', 'X-RisuMote-Token': token },
           body: JSON.stringify({ ...opts, ttsOverride: collectTtsFormPayload() }),
         });
         if (!res.ok) {
@@ -12105,7 +12105,7 @@
       toast('음성 미리듣기 생성 중...');
       const res = await fetch('/api/tts/test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-RisuStand-Token': token },
+        headers: { 'Content-Type': 'application/json', 'X-RisuMote-Token': token },
         body: JSON.stringify({ ...opts, ttsOverride: collectTtsFormPayload() }),
       });
       if (!res.ok) {
@@ -13336,7 +13336,7 @@
 
     const noticeHtml =
       '<div class="plg-recall-notice">' +
-        '<div>💡 RisuStand에서는 플러그인 본체(<code>beforeRequest</code> / <code>afterRequest</code> / <code>chatOutput</code>)가 <b>PC 백엔드 VM</b>에서 실행됩니다. <b>⚡ 라이브 GUI</b>는 그 플러그인의 화면을 그대로 보여 주므로 실시간 실행 결과와 저장 기록이 항상 일치합니다. 브라우저 GUI는 이 기기에서 플러그인을 따로 한 번 더 실행한 사본이라 실행 결과가 보이지 않습니다.</div>' +
+        '<div>💡 RisuMote에서는 플러그인 본체(<code>beforeRequest</code> / <code>afterRequest</code> / <code>chatOutput</code>)가 <b>PC 백엔드 VM</b>에서 실행됩니다. <b>⚡ 라이브 GUI</b>는 그 플러그인의 화면을 그대로 보여 주므로 실시간 실행 결과와 저장 기록이 항상 일치합니다. 브라우저 GUI는 이 기기에서 플러그인을 따로 한 번 더 실행한 사본이라 실행 결과가 보이지 않습니다.</div>' +
         '<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">' +
           '<button type="button" class="pill active" data-plg-gui-open-live="1">⚡ 라이브 GUI 보기</button>' +
           '<button type="button" class="pill" data-plg-gui-recall-refresh="1">↻ 기록 새로고침</button>' +
@@ -13490,7 +13490,7 @@
         && reply.url.indexOf('..') < 0
         && (u.pathname.indexOf('/api/asset/') === 0 || u.pathname.indexOf('/api/plugins/vm-blob/') === 0);
       if (allowed) {
-        const res = await fetch(u.pathname + u.search, { headers: { 'X-RisuStand-Token': token } });
+        const res = await fetch(u.pathname + u.search, { headers: { 'X-RisuMote-Token': token } });
         const type = String(res.headers.get('Content-Type') || '').toLowerCase();
         if (res.ok && /^(?:image|audio|video)[/]/.test(type)) {
           reply.buffer = await res.arrayBuffer();
@@ -13560,7 +13560,7 @@
     if (url.indexOf('/api/plugins/vm-download/') !== 0 || url.indexOf('..') >= 0) return;
     const filename = String(r.filename || 'download');
     try {
-      const res = await fetch(url, { headers: { 'X-RisuStand-Token': token } });
+      const res = await fetch(url, { headers: { 'X-RisuMote-Token': token } });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const buf = await res.arrayBuffer();
       const blob = new Blob([buf], { type: String(r.mime || 'application/octet-stream') });
@@ -14838,7 +14838,7 @@
     });
   }
 
-  // ===== RisuStand Floating Mini-Bar (matches risustand.js PC top mini-bar) =====
+  // ===== RisuMote Floating Mini-Bar (matches risumote.js PC top mini-bar) =====
 
   function clearRsMiniBarTimer() {
     if (rsMiniBarAutoTimer) { clearTimeout(rsMiniBarAutoTimer); rsMiniBarAutoTimer = null; }
@@ -14895,7 +14895,7 @@
       'sakura-pastel': '🌸 사쿠라',
       'forest-moss': '🌿 모스',
     };
-    const brand = themeBrands[uiPref.theme] || '✦ RisuStand';
+    const brand = themeBrands[uiPref.theme] || '✦ RisuMote';
     const shortIc = brand.split(' ')[0] || '✦';
     const rwCount = (latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.rootWidgets)) ? latestPluginFloatingUi.rootWidgets.length : 0;
     const sig = JSON.stringify([rsMiniBarMinimized, uiPref.theme, uiPref.assetMode, uiPref.zenMode, rwCount]);

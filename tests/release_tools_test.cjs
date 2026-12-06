@@ -16,12 +16,12 @@ test('repo version is consistent across every declared location', () => {
 });
 
 test('plugin header: exact update URL, version within the first 512 bytes, constant in sync', () => {
-    const src = fs.readFileSync(path.join(REPO, 'risustand.js'), 'utf8');
+    const src = fs.readFileSync(path.join(REPO, 'risumote.js'), 'utf8');
     assert.deepEqual(src.match(/^\/\/@update-url\b[^\r\n]*$/gm), [`//@update-url ${br.UPDATE_URL}`]);
     const at = src.indexOf('//@version');
     assert.ok(Buffer.byteLength(src.slice(0, at)) < 400);
     const version = src.match(/^\/\/@version (\S+)$/m)[1];
-    assert.equal(src.match(/const RISUSTAND_VERSION = '([^']+)';/)[1], version);
+    assert.equal(src.match(/const RISUMOTE_VERSION = '([^']+)';/)[1], version);
 });
 
 test('applyReleaseVersion bumps every location and refuses non-increasing versions', () => {
@@ -58,7 +58,7 @@ test('version drift is detected across Cargo.toml and Cargo.lock', () => {
         const lockPath = path.join(dir2, 'Cargo.lock');
         fs.writeFileSync(
             lockPath,
-            fs.readFileSync(lockPath, 'utf8').replace('name = "risustand-server"\nversion = "', 'name = "risustand-server"\nversion = "9.9.9')
+            fs.readFileSync(lockPath, 'utf8').replace('name = "risumote-server"\nversion = "', 'name = "risumote-server"\nversion = "9.9.9')
         );
         assert.throws(() => rv.verifyVersionConsistency(dir2), /Cargo\.lock/);
     } finally {
@@ -120,7 +120,7 @@ test('builder output is reproducible across all 3 OS targets and passes archive 
             const zip = fs.readFileSync(a.zipPath);
             const v = rv.readCurrentVersion(dir);
             const verified = br.verifyBuiltArchive(zip, v, plat);
-            assert.equal(verified.manifest.repository, 'rusinus12-droid/RisuStand');
+            assert.equal(verified.manifest.repository, 'rusinus12-droid/RisuMote');
             assert.equal(verified.manifest.platform, plat);
             for (const sh of br.EXECUTABLE_FILES) {
                 assert.equal(verified.modes.get(sh), 0o755);
@@ -145,21 +145,21 @@ test('secrets never ship: git ignores them and the builder refuses leaked values
     try {
         ignored = execFileSync(
             'git',
-            ['check-ignore', '.risustand-token', '.risustand-config.json', '.update/journal.json', 'dist/x.zip', 'risustand.exe.old'],
+            ['check-ignore', '.risumote-token', '.risumote-config.json', '.risustand-token', '.risustand-config.json', '.update/journal.json', 'dist/x.zip', 'risumote.exe.old'],
             { cwd: REPO, encoding: 'utf8' }
         );
     } catch (_) {}
-    if (ignored !== null) assert.equal(ignored.trim().split(/\r?\n/).length, 5);
+    if (ignored !== null) assert.equal(ignored.trim().split(/\r?\n/).length, 7);
 
     const { dir, binPath, platform } = makeInstall();
     const out1 = tmpDir('rs-sec-1-');
     const out2 = tmpDir('rs-sec-2-');
     try {
         const token = 'tok_' + 'abcdef0123456789';
-        fs.writeFileSync(path.join(dir, '.risustand-token'), token);
+        fs.writeFileSync(path.join(dir, '.risumote-token'), token);
         const zip = fs.readFileSync(br.build({ check: true, outputDir: out1, root: dir, platform, binary: binPath }).zipPath);
         assert.ok(!zip.includes(Buffer.from(token)), 'token file is not packaged');
-        assert.ok(!br.readZip(zip).some((e) => /\.risustand-/.test(e.name)));
+        assert.ok(!br.readZip(zip).some((e) => /^\.(risumote|risustand)-/.test(e.name)));
 
         fs.appendFileSync(path.join(dir, 'README.md'), `\n${token}\n`);
         assert.throws(
@@ -173,8 +173,8 @@ test('secrets never ship: git ignores them and the builder refuses leaked values
     }
 });
 
-test('prebuilt CI release (if provided) passes archive verification', { skip: !process.env.RISUSTAND_PREBUILT_RELEASE_DIR }, () => {
-    const dir = process.env.RISUSTAND_PREBUILT_RELEASE_DIR;
+test('prebuilt CI release (if provided) passes archive verification', { skip: !(process.env.RISUMOTE_PREBUILT_RELEASE_DIR || process.env.RISUSTAND_PREBUILT_RELEASE_DIR) }, () => {
+    const dir = process.env.RISUMOTE_PREBUILT_RELEASE_DIR || process.env.RISUSTAND_PREBUILT_RELEASE_DIR;
     const plat = br.detectHostPlatform();
     const expectedVer = rv.readCurrentVersion(REPO);
     const zipName = br.expectedAssetName(expectedVer, plat);
@@ -194,7 +194,7 @@ function getFreePort() {
 }
 
 test('extracted release ZIP boots standalone Rust binary relay server', async () => {
-    const prebuiltDir = process.env.RISUSTAND_PREBUILT_RELEASE_DIR;
+    const prebuiltDir = process.env.RISUMOTE_PREBUILT_RELEASE_DIR || process.env.RISUSTAND_PREBUILT_RELEASE_DIR;
     const plat = br.detectHostPlatform();
     const v = rv.readCurrentVersion(REPO);
     let zipBuf;
@@ -202,7 +202,7 @@ test('extracted release ZIP boots standalone Rust binary relay server', async ()
         zipBuf = fs.readFileSync(path.join(prebuiltDir, br.expectedAssetName(v, plat)));
     } else {
         const hostBin = findRealHostBinary(REPO);
-        assert.ok(hostBin, 'Run `cargo build --release --bin risustand` (or debug build) before release smoke test');
+        assert.ok(hostBin, 'Run `cargo build --release --bin risumote` (or debug build) before release smoke test');
         const outDir = tmpDir('rs-smoke-build-');
         try {
             const built = br.build({ check: true, outputDir: outDir, platform: plat, binary: hostBin });
@@ -237,7 +237,7 @@ test('extracted release ZIP boots standalone Rust binary relay server', async ()
             if (child.exitCode !== null) break;
             try {
                 const res = await fetch(`http://127.0.0.1:${port}/api/update/status`, {
-                    headers: { 'X-RisuStand-Token': smokeToken },
+                    headers: { 'X-RisuMote-Token': smokeToken },
                 });
                 if (res.ok) {
                     const status = await res.json();
@@ -252,19 +252,19 @@ test('extracted release ZIP boots standalone Rust binary relay server', async ()
         assert.ok(ready, 'Rust relay binary did not become ready in time');
 
         const leave = await fetch(`http://127.0.0.1:${port}/api/presets/leave`, {
-            headers: { 'X-RisuStand-Token': smokeToken },
+            headers: { 'X-RisuMote-Token': smokeToken },
         }).then((r) => r.json());
         assert.equal(leave.ok, true);
         assert.equal(leave.filename, 'Leave_RisuAI_Preset.risup');
 
         const ttsScripts = await fetch(`http://127.0.0.1:${port}/api/tts/scripts`, {
-            headers: { 'X-RisuStand-Token': smokeToken },
+            headers: { 'X-RisuMote-Token': smokeToken },
         }).then((r) => r.json());
         assert.equal(ttsScripts.ok, true);
         assert.ok(Array.isArray(ttsScripts.scripts));
 
         const pluginsRes = await fetch(`http://127.0.0.1:${port}/api/plugins`, {
-            headers: { 'X-RisuStand-Token': smokeToken },
+            headers: { 'X-RisuMote-Token': smokeToken },
         }).then((r) => r.json());
         assert.equal(pluginsRes.ok, true);
         assert.ok(Array.isArray(pluginsRes.plugins));
@@ -283,6 +283,7 @@ test('manual-release workflow uses Node 24 actions, 3-OS matrix, and RUNNER_TEMP
     assert.ok(wf.includes('uses: actions/setup-node@v7'));
     assert.ok(wf.includes('uses: actions/upload-artifact@v7'));
     assert.ok(wf.includes('node-version: 24'));
+    assert.ok(!wf.includes('/tmp/risumote-release.json'));
     assert.ok(!wf.includes('/tmp/risustand-release.json'));
     for (const plat of br.KNOWN_PLATFORMS) {
         assert.ok(wf.includes(plat), `missing platform in workflow: ${plat}`);

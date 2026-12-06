@@ -1,0 +1,41 @@
+[package]
+name = "risumote-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "risumote"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+risumote-core = { path = "../risumote-core" }
+risumote-media = { path = "../risumote-media" }
+risumote-modules = { path = "../risumote-modules" }
+risumote-plugins = { path = "../risumote-plugins" }
+risumote-prompt = { path = "../risumote-prompt" }
+risumote-router = { path = "../risumote-router" }
+risumote-updater = { path = "../risumote-updater" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+rmpv.workspace = true
+tower = { version = "0.5", features = ["util"] }

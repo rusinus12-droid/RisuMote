@@ -8,14 +8,14 @@ const path = require('node:path');
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 const WORKSPACE_CRATES = Object.freeze([
-  'risustand-core',
-  'risustand-media',
-  'risustand-modules',
-  'risustand-plugins',
-  'risustand-prompt',
-  'risustand-router',
-  'risustand-server',
-  'risustand-updater',
+  'risumote-core',
+  'risumote-media',
+  'risumote-modules',
+  'risumote-plugins',
+  'risumote-prompt',
+  'risumote-router',
+  'risumote-server',
+  'risumote-updater',
 ]);
 
 function parseVersion(value, code = 'version_invalid') {
@@ -42,10 +42,10 @@ const esc = (v) => v.replace(/\./g, '\\.');
 // Every place that carries the package version, relative to the repo root.
 // `pattern(v)` must match exactly `count` times for version v.
 const VERSION_LOCATIONS = [
-  { file: 'risustand.js', pattern: (v) => new RegExp(`^//@version ${esc(v)}$`, 'gm'), render: (v) => `//@version ${v}`, count: 1 },
-  { file: 'risustand.js', pattern: (v) => new RegExp(`^    const RISUSTAND_VERSION = '${esc(v)}';$`, 'gm'), render: (v) => `    const RISUSTAND_VERSION = '${v}';`, count: 1 },
+  { file: 'risumote.js', pattern: (v) => new RegExp(`^//@version ${esc(v)}$`, 'gm'), render: (v) => `//@version ${v}`, count: 1 },
+  { file: 'risumote.js', pattern: (v) => new RegExp(`^    const RISUMOTE_VERSION = '${esc(v)}';$`, 'gm'), render: (v) => `    const RISUMOTE_VERSION = '${v}';`, count: 1 },
   { file: 'Cargo.toml', pattern: (v) => new RegExp(`^version = "${esc(v)}"$`, 'gm'), render: (v) => `version = "${v}"`, count: 1 },
-  { file: 'README.md', pattern: (v) => new RegExp(`^# 📖 RisuStand v${esc(v)} \\(리수 독서대\\)$`, 'gm'), render: (v) => `# 📖 RisuStand v${v} (리수 독서대)`, count: 1 },
+  { file: 'README.md', pattern: (v) => new RegExp(`^# 📡 RisuMote v${esc(v)} \\(리수모트\\)$`, 'gm'), render: (v) => `# 📡 RisuMote v${v} (리수모트)`, count: 1 },
 ];
 
 // Files a release commit may touch ("chore(release): vX.Y.Z").
@@ -54,7 +54,7 @@ const VERSION_TRANSACTION_FILES = Object.freeze([
   'release-policy.json',
   'Cargo.toml',
   'Cargo.lock',
-  'risustand.js',
+  'risumote.js',
   'README.md',
 ]);
 

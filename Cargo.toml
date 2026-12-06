@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/risustand-core",
-    "crates/risustand-prompt",
-    "crates/risustand-router",
-    "crates/risustand-modules",
-    "crates/risustand-plugins",
-    "crates/risustand-media",
-    "crates/risustand-updater",
-    "crates/risustand-server",
+    "crates/risumote-core",
+    "crates/risumote-prompt",
+    "crates/risumote-router",
+    "crates/risumote-modules",
+    "crates/risumote-plugins",
+    "crates/risumote-media",
+    "crates/risumote-updater",
+    "crates/risumote-server",
 ]
 
 [workspace.package]
