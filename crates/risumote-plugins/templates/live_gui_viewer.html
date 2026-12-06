@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root {
+    color-scheme: __THEME_SCHEME__;
+    --bg: __THEME_BG__;
+    --text: __THEME_TEXT__;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Malgun Gothic", sans-serif;
+  }
+  #__rs_live_root {
+    min-height: 100vh;
+    position: relative;
+  }
+  #__rs_live_boot {
+    padding: 20px;
+    font-size: 13px;
+    opacity: 0.78;
+  }
+</style>
+<style id="__rs_live_styles"></style>
+</head>
+<body>
+<div id="__rs_live_root"><div id="__rs_live_boot">백엔드 VM 라이브 GUI를 불러오는 중...</div></div>
+<script id="__rs_live_meta" type="application/json">__SAFE_META_JSON__</script>
+<script>
+(function() {
+  const meta = JSON.parse(document.getElementById('__rs_live_meta').textContent || '{}');
+  const styleEl = document.getElementById('__rs_live_styles');
+  const rootEl = document.getElementById('__rs_live_root');
+  let inputTimer = null;
+
+  // Replacing the DOM under an IME composition (Korean, Japanese, ...) breaks the syllable being
+  // typed, so updates wait until the user pauses.
+  const TYPING_PAUSE_MS = 250;
+  let composing = false;
+  let composedAt = 0;
+  let deferredRender = null;
+  let deferredTimer = null;
+
+  function isComposingText() {
+    return composing || Date.now() - composedAt < TYPING_PAUSE_MS;
+  }
+
+  function flushDeferredRender() {
+    deferredTimer = null;
+    if (!deferredRender) return;
+    if (isComposingText()) {
+      deferredTimer = setTimeout(flushDeferredRender, 80);
+      return;
+    }
+    const d = deferredRender;
+    deferredRender = null;
+    renderNow(d);
+  }
+
+  function requestRender(d) {
+    const prev = deferredRender;
+    // A later update may rely on styles that only the earlier, still deferred one carries.
+    deferredRender = (prev && d.stylesUnchanged && !prev.stylesUnchanged)
+      ? Object.assign({}, d, { styles: prev.styles, stylesUnchanged: false })
+      : d;
+    if (!deferredTimer) flushDeferredRender();
+  }
+
+  rootEl.addEventListener('compositionstart', () => { composing = true; });
+  rootEl.addEventListener('compositionupdate', () => { composedAt = Date.now(); });
+  rootEl.addEventListener('compositionend', () => { composing = false; composedAt = Date.now(); });
+
+  function captureViewSnapshot() {
+    const scrolls = {};
+    const scrollers = rootEl.querySelectorAll('[data-rs-vm-nid]');
+    for (let i = 0; i < scrollers.length; i += 1) {
+      const el = scrollers[i];
+      if (el.scrollTop > 0 || el.scrollLeft > 0) {
+        scrolls[el.getAttribute('data-rs-vm-nid')] = { top: el.scrollTop, left: el.scrollLeft };
+      }
+    }
+    let focusInfo = null;
+    const ae = document.activeElement;
+    if (ae && ae !== document.body && rootEl.contains(ae)) {
+      const nid = ae.getAttribute('data-rs-vm-nid');
+      if (nid) {
+        focusInfo = {
+          nid: nid,
+          start: typeof ae.selectionStart === 'number' ? ae.selectionStart : null,
+          end: typeof ae.selectionEnd === 'number' ? ae.selectionEnd : null,
+          // Typed but not sent to the plugin yet: the incoming DOM does not know about it.
+          unsentValue: inputTimer && typeof ae.value === 'string' ? ae.value : null,
+        };
+      }
+    }
+    return { winTop: window.scrollY || 0, winLeft: window.scrollX || 0, scrolls: scrolls, focusInfo: focusInfo };
+  }
+
+  function restoreViewSnapshot(snap) {
+    if (!snap) return;
+    const keys = Object.keys(snap.scrolls || {});
+    for (let i = 0; i < keys.length; i += 1) {
+      const nid = keys[i];
+      const pos = snap.scrolls[nid];
+      const el = rootEl.querySelector('[data-rs-vm-nid="' + nid + '"]');
+      if (el && pos) {
+        el.scrollTop = pos.top || 0;
+        el.scrollLeft = pos.left || 0;
+      }
+    }
+    if (snap.winTop || snap.winLeft) {
+      try { window.scrollTo(snap.winLeft || 0, snap.winTop || 0); } catch (_) {}
+    }
+    if (snap.focusInfo && snap.focusInfo.nid) {
+      const fe = rootEl.querySelector('[data-rs-vm-nid="' + snap.focusInfo.nid + '"]');
+      if (fe && typeof fe.focus === 'function') {
+        try {
+          if (snap.focusInfo.unsentValue !== null && 'value' in fe) fe.value = snap.focusInfo.unsentValue;
+          fe.focus({ preventScroll: true });
+          if (typeof fe.setSelectionRange === 'function' && snap.focusInfo.start !== null) {
+            fe.setSelectionRange(snap.focusInfo.start, snap.focusInfo.end);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  let appliedHtmlClasses = [];
+  let appliedHtmlDataKeys = [];
+  let appliedBodyClasses = [];
+  let appliedBodyDataKeys = [];
+  let lastStylesText = '';
+  let lastRootAttrsJson = '';
+
+  function applyRootAttrs(ra) {
+    const attrs = ra && typeof ra === 'object' ? ra : {};
+    const htmlEl = document.documentElement;
+    const bodyEl = document.body;
+    for (let i = 0; i < appliedHtmlClasses.length; i += 1) {
+      htmlEl.classList.remove(appliedHtmlClasses[i]);
+    }
+    appliedHtmlClasses = String(attrs.htmlClass || '').split(/\s+/).filter(Boolean);
+    for (let i = 0; i < appliedHtmlClasses.length; i += 1) {
+      htmlEl.classList.add(appliedHtmlClasses[i]);
+    }
+    for (let i = 0; i < appliedHtmlDataKeys.length; i += 1) {
+      htmlEl.removeAttribute(appliedHtmlDataKeys[i]);
+    }
+    appliedHtmlDataKeys = [];
+    if (attrs.htmlData && typeof attrs.htmlData === 'object') {
+      const hKeys = Object.keys(attrs.htmlData);
+      for (let i = 0; i < hKeys.length; i += 1) {
+        const k = hKeys[i];
+        if (/^data-[a-z0-9_-]+$/i.test(k)) {
+          htmlEl.setAttribute(k, String(attrs.htmlData[k] ?? ''));
+          appliedHtmlDataKeys.push(k);
+        }
+      }
+    }
+    htmlEl.style.cssText = replaceCachedAssetUrls(String(attrs.htmlStyle || ''));
+
+    for (let i = 0; i < appliedBodyClasses.length; i += 1) {
+      rootEl.classList.remove(appliedBodyClasses[i]);
+      if (bodyEl) bodyEl.classList.remove(appliedBodyClasses[i]);
+    }
+    appliedBodyClasses = String(attrs.bodyClass || '').split(/\s+/).filter(Boolean);
+    for (let i = 0; i < appliedBodyClasses.length; i += 1) {
+      rootEl.classList.add(appliedBodyClasses[i]);
+      if (bodyEl) bodyEl.classList.add(appliedBodyClasses[i]);
+    }
+    for (let i = 0; i < appliedBodyDataKeys.length; i += 1) {
+      rootEl.removeAttribute(appliedBodyDataKeys[i]);
+      if (bodyEl) bodyEl.removeAttribute(appliedBodyDataKeys[i]);
+    }
+    appliedBodyDataKeys = [];
+    if (attrs.bodyData && typeof attrs.bodyData === 'object') {
+      const bKeys = Object.keys(attrs.bodyData);
+      for (let i = 0; i < bKeys.length; i += 1) {
+        const k = bKeys[i];
+        if (/^data-[a-z0-9_-]+$/i.test(k)) {
+          const valStr = String(attrs.bodyData[k] ?? '');
+          rootEl.setAttribute(k, valStr);
+          if (bodyEl) bodyEl.setAttribute(k, valStr);
+          appliedBodyDataKeys.push(k);
+        }
+      }
+    }
+    rootEl.style.cssText = replaceCachedAssetUrls(String(attrs.bodyStyle || ''));
+  }
+
+  // Images served by the relay (/api/asset/..., /api/plugins/vm-blob/...) are fetched by the
+  // authenticated parent page and handed over as bytes: this opaque, sandboxed frame has no
+  // credentials, and browsers may refuse its network loads to local/private hosts outright.
+  const ASSET_PREFIXES = ['/api/asset/', '/api/plugins/vm-blob/'];
+  const assetBlobs = new Map();
+  const assetPending = new Map();
+  const assetFailed = new Set();
+  let assetSeq = 0;
+
+  function isRelayAsset(u) {
+    const s = String(u || '');
+    for (let i = 0; i < ASSET_PREFIXES.length; i += 1) {
+      if (s.indexOf(ASSET_PREFIXES[i]) === 0) return true;
+    }
+    return false;
+  }
+
+  function replaceCachedAssetUrls(text) {
+    let out = String(text || '');
+    if (!out || !assetBlobs.size) return out;
+    assetBlobs.forEach((blobUrl, u) => {
+      const variants = [u];
+      const amp = u.split('&').join('&amp;');
+      if (amp !== u) variants.push(amp);
+      for (let i = 0; i < variants.length; i += 1) {
+        const v = variants[i];
+        out = out.split('"' + v + '"').join('"' + blobUrl + '"');
+        out = out.split("'" + v + "'").join("'" + blobUrl + "'");
+        out = out.split('(' + v + ')').join('(' + blobUrl + ')');
+      }
+    });
+    return out;
+  }
+
+  function prepareAssetHtml(html) {
+    let out = replaceCachedAssetUrls(html);
+    for (let i = 0; i < ASSET_PREFIXES.length; i += 1) {
+      const pfx = ASSET_PREFIXES[i];
+      out = out.split(' src="' + pfx).join(' data-rs-asset-src="' + pfx);
+      out = out.split(" src='" + pfx).join(" data-rs-asset-src='" + pfx);
+    }
+    return out;
+  }
+
+  function requestAsset(u) {
+    if (assetBlobs.has(u)) return Promise.resolve(assetBlobs.get(u));
+    if (assetFailed.has(u)) return Promise.resolve('');
+    if (assetPending.has(u)) return assetPending.get(u).promise;
+    let resolveFn = null;
+    const promise = new Promise((r) => { resolveFn = r; });
+    assetSeq += 1;
+    assetPending.set(u, { promise, resolve: resolveFn });
+    window.parent.postMessage({ __rsLiveGuiAsset: 1, pluginName: meta.name, reqId: 'a' + assetSeq, url: u }, '*');
+    return promise;
+  }
+
+  function applyResolvedCssUrl(u, blobUrl) {
+    if (!blobUrl) return;
+    if (styleEl && styleEl.textContent && styleEl.textContent.indexOf(u) >= 0) {
+      styleEl.textContent = replaceCachedAssetUrls(styleEl.textContent);
+    }
+    const htmlEl = document.documentElement;
+    if (htmlEl) {
+      const curHtmlStyle = htmlEl.getAttribute('style') || '';
+      if (curHtmlStyle.indexOf(u) >= 0) {
+        htmlEl.setAttribute('style', replaceCachedAssetUrls(curHtmlStyle));
+      }
+    }
+    if (rootEl) {
+      const curRootStyle = rootEl.getAttribute('style') || '';
+      if (curRootStyle.indexOf(u) >= 0) {
+        rootEl.setAttribute('style', replaceCachedAssetUrls(curRootStyle));
+      }
+      const styledEls = rootEl.querySelectorAll('[style]');
+      for (let i = 0; i < styledEls.length; i += 1) {
+        const stEl = styledEls[i];
+        const raw = stEl.getAttribute('style') || '';
+        if (raw.indexOf(u) >= 0 || raw.indexOf('&amp;') >= 0) {
+          const next = replaceCachedAssetUrls(raw);
+          if (next !== raw) stEl.setAttribute('style', next);
+        }
+      }
+    }
+  }
+
+  function hydrateCssAssets() {
+    const urls = new Set();
+    const cssUrlRe = /url\(\s*(['"]?)(\/api\/(?:asset|plugins\/vm-blob)\/[^'"\)\s]+)\1\s*\)/g;
+    const scanText = (txt) => {
+      if (!txt || txt.indexOf('/api/') < 0) return;
+      cssUrlRe.lastIndex = 0;
+      let m;
+      while ((m = cssUrlRe.exec(txt)) !== null) {
+        const cleanUrl = String(m[2] || '').split('&amp;').join('&');
+        if (isRelayAsset(cleanUrl)) urls.add(cleanUrl);
+      }
+    };
+    if (styleEl && styleEl.textContent) {
+      const nextStyle = replaceCachedAssetUrls(styleEl.textContent);
+      if (nextStyle !== styleEl.textContent) styleEl.textContent = nextStyle;
+      scanText(styleEl.textContent);
+    }
+    const htmlEl = document.documentElement;
+    if (htmlEl) {
+      const rawHtmlStyle = htmlEl.getAttribute('style') || '';
+      const nextHtmlStyle = replaceCachedAssetUrls(rawHtmlStyle);
+      if (nextHtmlStyle !== rawHtmlStyle) htmlEl.setAttribute('style', nextHtmlStyle);
+      if (nextHtmlStyle) scanText(nextHtmlStyle);
+    }
+    if (rootEl) {
+      const rawRootStyle = rootEl.getAttribute('style') || '';
+      const nextRootStyle = replaceCachedAssetUrls(rawRootStyle);
+      if (nextRootStyle !== rawRootStyle) rootEl.setAttribute('style', nextRootStyle);
+      if (nextRootStyle) scanText(nextRootStyle);
+      const styledEls = rootEl.querySelectorAll('[style]');
+      for (let i = 0; i < styledEls.length; i += 1) {
+        const raw = styledEls[i].getAttribute('style') || '';
+        const next = replaceCachedAssetUrls(raw);
+        if (next !== raw) styledEls[i].setAttribute('style', next);
+        scanText(next);
+      }
+    }
+    urls.forEach((u) => {
+      if (assetBlobs.has(u)) {
+        applyResolvedCssUrl(u, assetBlobs.get(u));
+      } else {
+        requestAsset(u).then((blobUrl) => {
+          if (blobUrl) applyResolvedCssUrl(u, blobUrl);
+        });
+      }
+    });
+  }
+
+  function hydrateAssets() {
+    const els = rootEl.querySelectorAll('[data-rs-asset-src]');
+    for (let i = 0; i < els.length; i += 1) {
+      const el = els[i];
+      const u = (el.getAttribute('data-rs-asset-src') || '').split('&amp;').join('&');
+      if (!isRelayAsset(u)) continue;
+      requestAsset(u).then((blobUrl) => {
+        if (!blobUrl || !el.isConnected) return;
+        el.setAttribute('src', blobUrl);
+        el.removeAttribute('data-rs-asset-src');
+      });
+    }
+    hydrateCssAssets();
+  }
+
+  window.addEventListener('message', (ev) => {
+    const d = ev && ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.__rsLiveGuiAssetRes === 1 && d.url) {
+      const pending = assetPending.get(d.url);
+      if (!pending) return;
+      assetPending.delete(d.url);
+      let blobUrl = '';
+      if (d.ok && d.buffer) {
+        try {
+          blobUrl = URL.createObjectURL(new Blob([d.buffer], { type: d.type || 'application/octet-stream' }));
+          assetBlobs.set(d.url, blobUrl);
+        } catch (_) {}
+      }
+      if (!blobUrl) assetFailed.add(d.url);
+      pending.resolve(blobUrl);
+      return;
+    }
+    if (d.__rsLiveGuiRender === 1) {
+      if (d.unchanged === true && !d.emptyMessage) return;
+      requestRender(d);
+    }
+  });
+
+  function renderNow(d) {
+    const snap = captureViewSnapshot();
+    const raJson = JSON.stringify(d.rootAttrs || null);
+    if (raJson !== lastRootAttrsJson) {
+      lastRootAttrsJson = raJson;
+      applyRootAttrs(d.rootAttrs);
+    }
+    if (!d.stylesUnchanged && Array.isArray(d.styles)) {
+      const joinedStyles = d.styles.join('\n\n');
+      if (joinedStyles !== lastStylesText && styleEl) {
+        styleEl.textContent = replaceCachedAssetUrls(joinedStyles);
+        lastStylesText = joinedStyles;
+      }
+    }
+    const html = String(d.html || '');
+    if (html.trim()) {
+      rootEl.innerHTML = prepareAssetHtml(html);
+      hydrateAssets();
+    } else {
+      rootEl.innerHTML = '<div id="__rs_live_boot"></div>';
+      rootEl.firstChild.textContent = d.emptyMessage ? String(d.emptyMessage) : '표시할 라이브 GUI DOM이 없습니다.';
+      hydrateCssAssets();
+    }
+    restoreViewSnapshot(snap);
+  }
+
+  rootEl.addEventListener('click', (e) => {
+    const raw = e.target;
+    const target = raw && raw.closest ? raw.closest('[data-rs-vm-nid]') : null;
+    if (!target || target === rootEl) return;
+    if (target.closest && target.closest('button:disabled, fieldset:disabled')) return;
+    const tag = String(target.tagName || '').toUpperCase();
+    const typ = String(target.type || '').toLowerCase();
+    if (tag === 'INPUT' && (typ === 'checkbox' || typ === 'radio')) {
+      return;
+    }
+    // File inputs: a picker opened in this sandbox could not hand the file to the plugin in
+    // the backend, so the click goes to the plugin and the parent page opens the picker.
+    const isFileInput = tag === 'INPUT' && typ === 'file';
+    if (isFileInput) {
+      e.preventDefault();
+    } else if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') {
+      if (typ !== 'button' && typ !== 'submit' && typ !== 'reset') {
+        return;
+      }
+    }
+    const labelWrap = raw && raw.closest ? raw.closest('label') : null;
+    if (labelWrap && labelWrap.control && !(raw.closest && raw.closest('button, a, select, textarea'))) {
+      const cTag = String(labelWrap.control.tagName || '').toUpperCase();
+      const cTyp = String(labelWrap.control.type || '').toLowerCase();
+      if (cTag === 'INPUT' && (cTyp === 'checkbox' || cTyp === 'radio') && !labelWrap.control.disabled) {
+        return;
+      }
+      if (cTag === 'INPUT' && cTyp === 'file') {
+        e.preventDefault();
+      }
+    }
+    if (tag === 'A' && String(target.getAttribute('href') || '').trim() === '#') {
+      e.preventDefault();
+    }
+    const nid = Number(target.getAttribute('data-rs-vm-nid') || 0);
+    if (!nid) return;
+    window.parent.postMessage({
+      __rsLiveGuiEvent: 1,
+      pluginName: meta.name,
+      eventType: 'click',
+      nodeId: nid,
+      x: Math.round(Number(e.clientX) || 24),
+      y: Math.round(Number(e.clientY) || 24),
+    }, '*');
+  });
+
+  rootEl.addEventListener('input', (e) => {
+    const target = e.target && e.target.closest ? e.target.closest('[data-rs-vm-nid]') : null;
+    if (!target || target === rootEl) return;
+    const tag = String(target.tagName || '').toUpperCase();
+    const typ = String(target.type || '').toLowerCase();
+    if (tag === 'SELECT' || typ === 'checkbox' || typ === 'radio') return;
+    const nid = Number(target.getAttribute('data-rs-vm-nid') || 0);
+    if (!nid) return;
+    const val = String(target.value ?? '');
+    if (inputTimer) clearTimeout(inputTimer);
+    inputTimer = setTimeout(() => {
+      inputTimer = null;
+      window.parent.postMessage({
+        __rsLiveGuiEvent: 1,
+        pluginName: meta.name,
+        eventType: 'input',
+        nodeId: nid,
+        value: val,
+      }, '*');
+    }, 100);
+  });
+
+  rootEl.addEventListener('change', (e) => {
+    const target = e.target && e.target.closest ? e.target.closest('[data-rs-vm-nid]') : null;
+    if (!target || target === rootEl) return;
+    if (inputTimer) {
+      clearTimeout(inputTimer);
+      inputTimer = null;
+    }
+    const nid = Number(target.getAttribute('data-rs-vm-nid') || 0);
+    if (!nid) return;
+    const typ = String(target.type || '').toLowerCase();
+    const payload = {
+      __rsLiveGuiEvent: 1,
+      pluginName: meta.name,
+      eventType: 'change',
+      nodeId: nid,
+      value: String(target.value ?? ''),
+    };
+    if (typ === 'checkbox' || typ === 'radio') {
+      payload.checked = Boolean(target.checked);
+      payload.fireClick = true;
+    }
+    window.parent.postMessage({ ...payload }, '*');
+  });
+
+  // Navigation/dismiss keys go to the backend VM so plugin shortcuts (Escape to close,
+  // arrow keys to page through images, Enter to confirm) behave like in RisuAI.
+  const FORWARD_KEYS = ['Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'PageUp', 'PageDown', 'Home', 'End', 'Delete'];
+  document.addEventListener('keydown', (e) => {
+    const k = String(e.key || '');
+    if (FORWARD_KEYS.indexOf(k) < 0 || e.isComposing) return;
+    const t = e.target;
+    const tag = t && t.tagName ? String(t.tagName).toUpperCase() : '';
+    const editing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(t && t.isContentEditable);
+    if (editing && k !== 'Escape' && k !== 'Enter') return;
+    const host = t && t.closest ? t.closest('[data-rs-vm-nid]') : null;
+    const nid = host ? Number(host.getAttribute('data-rs-vm-nid') || 0) : 0;
+    if (!editing && k.indexOf('Arrow') === 0) e.preventDefault();
+    window.parent.postMessage({
+      __rsLiveGuiEvent: 1,
+      pluginName: meta.name,
+      eventType: 'keydown',
+      nodeId: nid,
+      key: k,
+      code: String(e.code || ''),
+      altKey: Boolean(e.altKey),
+      ctrlKey: Boolean(e.ctrlKey),
+      metaKey: Boolean(e.metaKey),
+      shiftKey: Boolean(e.shiftKey),
+    }, '*');
+  });
+
+  window.parent.postMessage({ __rsLiveGuiReady: 1, pluginName: meta.name }, '*');
+})();
+</script>
+</body>
+</html>

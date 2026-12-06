@@ -1,5 +1,5 @@
 name: Manual Release
-# Forked from Librarian-System's Manual Release and scaled to RisuStand.
+# Build & publish native Rust releases simultaneously across Windows, Linux, and macOS.
 # Run from Actions -> Manual Release -> Run workflow (branch: main).
 
 on:
@@ -12,16 +12,24 @@ on:
         type: string
 
 jobs:
-  manual-release:
-    name: manual-release
+  prepare:
+    name: prepare-release
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     concurrency:
-      group: risustand-manual-release
+      group: risumote-manual-release
       cancel-in-progress: false
     permissions:
       contents: write
+    outputs:
+      next_version: ${{ steps.tx.outputs.next_version }}
+      previous_version: ${{ steps.tx.outputs.previous_version }}
+      release_phase: ${{ steps.tx.outputs.release_phase }}
+      release_commit_sha: ${{ steps.tx.outputs.release_commit_sha }}
+      expected_release_sha: ${{ steps.tx.outputs.expected_release_sha }}
+      generated_at: ${{ steps.tx.outputs.generated_at }}
+      build_id: ${{ steps.tx.outputs.build_id }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -33,269 +41,308 @@ jobs:
         with:
           node-version: 24
 
-      - name: Resolve release transaction state (Fence #1)
-        id: state
+      - name: Resolve release transaction & bump version (Fence #1 + #2)
+        id: tx
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
-            echo "Error: Manual release is only permitted on main (attempted on ${{ github.ref }})."
-            exit 1
-          fi
           EXPECTED_RELEASE_SHA="${{ github.sha }}"
           git fetch origin main --tags
           CURRENT_MAIN_SHA=$(git rev-parse origin/main)
           if [[ "$CURRENT_MAIN_SHA" != "$EXPECTED_RELEASE_SHA" ]]; then
             echo "Error: main moved after this run started (validated $EXPECTED_RELEASE_SHA, now $CURRENT_MAIN_SHA)."
-            echo "Re-run Manual Release against the current main commit."
             exit 1
           fi
           git checkout -B main "$EXPECTED_RELEASE_SHA"
-          # The requested version reaches the script only as an environment value, never as script text.
+
           CURRENT_MAIN_SHA="$CURRENT_MAIN_SHA" EXPECTED_RELEASE_SHA="$EXPECTED_RELEASE_SHA" REQUESTED_VERSION="$REQUESTED_VERSION" node -e '
           const fs = require("node:fs");
-          const { execFileSync } = require("node:child_process");
+          const { execFileSync, execSync } = require("node:child_process");
           const { determineReleaseState, resolveReleaseTarget, verifyReleaseShaFence } = require("./tools/release_transaction.cjs");
+          const { applyReleaseVersion, verifyVersionConsistency, VERSION_TRANSACTION_FILES } = require("./tools/release_version.cjs");
           verifyReleaseShaFence({ expectedSha: process.env.EXPECTED_RELEASE_SHA, currentMainSha: process.env.CURRENT_MAIN_SHA, stage: "fence1" });
+
           const currentVersion = fs.readFileSync("VERSION", "utf8").trim();
           const headSubject = execFileSync("git", ["log", "-1", "--pretty=%s"], { encoding: "utf8" }).trim();
           let parentVersion = null;
           if (headSubject.startsWith("chore(release):")) {
-            try { parentVersion = execFileSync("git", ["show", "HEAD^:VERSION"], { encoding: "utf8" }).trim(); } catch (_) { parentVersion = null; }
+            try { parentVersion = execFileSync("git", ["show", "HEAD^:VERSION"], { encoding: "utf8" }).trim(); } catch (_) {}
           }
           let headTagExists = false;
           try {
             const tagSha = execFileSync("git", ["rev-list", "-n", "1", `refs/tags/v${currentVersion}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
             headTagExists = Boolean(tagSha && tagSha === process.env.CURRENT_MAIN_SHA);
           } catch (_) {}
-          const state = resolveReleaseTarget({ state: determineReleaseState({ headSubject, currentVersion, parentVersion, headTagExists }),
-            currentVersion, requestedVersion: process.env.REQUESTED_VERSION || "" });
+
+          const state = resolveReleaseTarget({
+            state: determineReleaseState({ headSubject, currentVersion, parentVersion, headTagExists }),
+            currentVersion,
+            requestedVersion: process.env.REQUESTED_VERSION || "",
+          });
           const seedRef = state.phase === "resume" ? "HEAD^" : "HEAD";
           const seedCommit = execFileSync("git", ["rev-parse", seedRef], { encoding: "utf8" }).trim();
           const generatedAt = execFileSync("git", ["show", "-s", "--format=%cI", seedRef], { encoding: "utf8" }).trim();
-          console.log(JSON.stringify({ ...state, commit: process.env.CURRENT_MAIN_SHA, seedCommit, seedRef, headTagExists }));
+
+          if (state.phase === "prepare") {
+            applyReleaseVersion(process.cwd(), state.targetVersion);
+            const st = execSync("git -c core.quotePath=false status --porcelain=v1 -z --untracked-files=all", { encoding: "utf8" });
+            const allowed = new Set(VERSION_TRANSACTION_FILES);
+            for (const line of st.split("\0").filter(Boolean)) {
+              const file = line.slice(3);
+              if (!allowed.has(file)) throw new Error(`Disallowed file modified outside VERSION_TRANSACTION_FILES: ${file}`);
+            }
+          } else {
+            verifyVersionConsistency(process.cwd(), state.targetVersion);
+          }
+
           fs.appendFileSync(process.env.GITHUB_ENV,
+            `NEXT_VERSION=${state.targetVersion}\n` +
+            `PREVIOUS_VERSION=${state.previousVersion || currentVersion}\n` +
+            `RELEASE_PHASE=${state.phase}\n` +
             `EXPECTED_RELEASE_SHA=${process.env.EXPECTED_RELEASE_SHA}\n` +
-            `CURRENT_VERSION=${currentVersion}\nPREVIOUS_VERSION=${state.previousVersion || currentVersion}\nNEXT_VERSION=${state.targetVersion}\n` +
-            `RELEASE_COMMIT_SHA=${process.env.CURRENT_MAIN_SHA}\nRELEASE_PHASE=${state.phase}\n` +
-            `RISUSTAND_RELEASE_BUILD_ID=release-${seedCommit}\n` +
-            `RISUSTAND_RELEASE_GENERATED_AT=${generatedAt}\n`);
+            `GENERATED_AT=${generatedAt}\n` +
+            `BUILD_ID=release-${seedCommit}\n`);
           '
 
-      - name: Guard against duplicate version transaction
-        run: |
           if git rev-parse -q --verify "refs/tags/v${NEXT_VERSION}" >/dev/null; then
-            # A "current" or "resume" release that stopped after tagging may resume only on the same commit.
-            if [[ ("$RELEASE_PHASE" == "current" || "$RELEASE_PHASE" == "resume") && "$(git rev-list -n 1 "v${NEXT_VERSION}")" == "$RELEASE_COMMIT_SHA" ]]; then
-              echo "Tag v${NEXT_VERSION} already marks ${RELEASE_COMMIT_SHA}; resuming the ${RELEASE_PHASE} release."
-              exit 0
+            if [[ ("$RELEASE_PHASE" == "current" || "$RELEASE_PHASE" == "resume") && "$(git rev-list -n 1 "v${NEXT_VERSION}")" == "$EXPECTED_RELEASE_SHA" ]]; then
+              echo "Tag v${NEXT_VERSION} already marks ${EXPECTED_RELEASE_SHA}; resuming."
+            else
+              echo "Error: Tag v${NEXT_VERSION} already exists."
+              exit 1
             fi
-            echo "Error: Tag v${NEXT_VERSION} already exists. Aborting release without modification."
-            exit 1
           fi
-          echo "Tag v${NEXT_VERSION} is unique and available."
 
-      - name: Run release builder
-        run: |
-          mkdir -p "$RUNNER_TEMP/risustand-release"
           if [[ "$RELEASE_PHASE" == "prepare" ]]; then
-            node tools/build_release.cjs --version "$NEXT_VERSION" --output-dir "$RUNNER_TEMP/risustand-release"
+            git fetch origin main
+            CURRENT_MAIN_SHA=$(git rev-parse origin/main)
+            CURRENT_MAIN_SHA="$CURRENT_MAIN_SHA" node -e '
+            require("./tools/release_transaction.cjs").verifyReleaseShaFence({
+              expectedSha: process.env.EXPECTED_RELEASE_SHA, currentMainSha: process.env.CURRENT_MAIN_SHA, stage: "fence2" });
+            '
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            node -e '
+            const { execFileSync } = require("node:child_process");
+            const { VERSION_TRANSACTION_FILES } = require("./tools/release_version.cjs");
+            execFileSync("git", ["add", "--", ...VERSION_TRANSACTION_FILES], { stdio: "inherit" });
+            '
+            git commit -m "chore(release): v${NEXT_VERSION}"
+            RELEASE_COMMIT_SHA=$(git rev-parse HEAD)
+            git push origin "HEAD:main"
           else
-            node tools/build_release.cjs --check --output-dir "$RUNNER_TEMP/risustand-release"
+            RELEASE_COMMIT_SHA="$EXPECTED_RELEASE_SHA"
           fi
 
-      - name: Verify build report publication contract
+          echo "next_version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "previous_version=${PREVIOUS_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_phase=${RELEASE_PHASE}" >> "$GITHUB_OUTPUT"
+          echo "release_commit_sha=${RELEASE_COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "expected_release_sha=${EXPECTED_RELEASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "generated_at=${GENERATED_AT}" >> "$GITHUB_OUTPUT"
+          echo "build_id=${BUILD_ID}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build-${{ matrix.platform }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            run_tests: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            run_tests: true
+          - os: macos-14
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            run_tests: true
+          - os: macos-14
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            run_tests: false
+    steps:
+      - name: Check out release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.release_commit_sha }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --bin risumote --target ${{ matrix.target }}
+
+      - name: Package release archive & verify report contract
+        shell: bash
+        env:
+          NEXT_VERSION: ${{ needs.prepare.outputs.next_version }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+          RISUMOTE_RELEASE_GENERATED_AT: ${{ needs.prepare.outputs.generated_at }}
+          RISUMOTE_RELEASE_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
         run: |
+          mkdir -p "$RUNNER_TEMP/risumote-release"
+          BIN_NAME=$(node -e 'process.stdout.write(require("./tools/build_release.cjs").binaryNameForPlatform(process.env.PLATFORM))')
+          node tools/build_release.cjs --check --platform "$PLATFORM" --binary "target/${TARGET}/release/${BIN_NAME}" --output-dir "$RUNNER_TEMP/risumote-release"
           node -e '
           const fs = require("node:fs");
           const crypto = require("node:crypto");
           const v = process.env.NEXT_VERSION;
-          const dir = process.env.RUNNER_TEMP + "/risustand-release";
-          const report = JSON.parse(fs.readFileSync(`${dir}/RisuStand-${v}.build-report.json`, "utf8"));
-          const zip = fs.readFileSync(`${dir}/RisuStand-${v}.zip`);
+          const plat = process.env.PLATFORM;
+          const dir = process.env.RUNNER_TEMP + "/risumote-release";
+          const report = JSON.parse(fs.readFileSync(`${dir}/RisuMote-${v}-${plat}.build-report.json`, "utf8"));
+          const zip = fs.readFileSync(`${dir}/RisuMote-${v}-${plat}.zip`);
           const required = {
-            schema: "risustand.build-report.v1",
+            schema: "risumote.build-report.v1",
             packageVersion: v,
             releaseTag: `v${v}`,
-            assetName: `RisuStand-${v}.zip`,
+            platform: plat,
+            assetName: `RisuMote-${v}-${plat}.zip`,
             archiveSha256: crypto.createHash("sha256").update(zip).digest("hex"),
             archiveBytes: zip.length,
             updaterVerified: true,
           };
-          let bad = false;
           for (const [k, want] of Object.entries(required)) {
-            if (report[k] !== want) { console.error(`Build report mismatch: ${k} = ${report[k]} (expected ${want})`); bad = true; }
+            if (report[k] !== want) throw new Error(`Build report mismatch: ${k} = ${report[k]} (expected ${want})`);
           }
-          if (bad) process.exit(1);
-          console.log("Build report publication contract verified.");
+          console.log(`Build report verified for ${plat}.`);
           '
 
-      - name: Verify version transaction changes against contract
-        if: env.RELEASE_PHASE == 'prepare'
-        run: |
-          node -e '
-          const fs = require("node:fs");
-          const { execSync } = require("node:child_process");
-          const { VERSION_TRANSACTION_FILES } = require("./tools/release_version.cjs");
-          const status = execSync("git -c core.quotePath=false status --porcelain=v1 -z --untracked-files=all", { encoding: "utf8" });
-          const entries = status.split("\0").filter(Boolean);
-          if (!entries.length) { console.error("No file modifications found after version bump"); process.exit(1); }
-          const allowed = new Set(VERSION_TRANSACTION_FILES);
-          const files = [];
-          for (let i = 0; i < entries.length; i += 1) {
-            const code = entries[i].slice(0, 2);
-            files.push(entries[i].slice(3));
-            if (/[RC]/.test(code)) files.push(entries[++i]);
-          }
-          for (const file of files) {
-            if (!allowed.has(file)) { console.error(`Disallowed file modified outside VERSION_TRANSACTION_FILES: ${file}`); process.exit(1); }
-          }
-          const v = fs.readFileSync("VERSION", "utf8").trim();
-          if (v !== process.env.NEXT_VERSION) { console.error(`VERSION (${v}) != NEXT_VERSION (${process.env.NEXT_VERSION})`); process.exit(1); }
-          console.log("All modified files match VERSION_TRANSACTION_FILES.");
-          '
-
-      - name: Run release regressions
+      - name: Run release regressions on native host
+        if: matrix.run_tests
+        shell: bash
         env:
-          RISUSTAND_PREBUILT_RELEASE_DIR: ${{ runner.temp }}/risustand-release
-        run: node --test "tests/*_test.cjs"
-
-      - name: Verify main commit unchanged before commit (Fence #2)
-        if: env.RELEASE_PHASE == 'prepare'
+          RISUMOTE_PREBUILT_RELEASE_DIR: ${{ runner.temp }}/risumote-release
         run: |
-          git fetch origin main
-          CURRENT_MAIN_SHA=$(git rev-parse origin/main)
-          CURRENT_MAIN_SHA="$CURRENT_MAIN_SHA" node -e '
-          require("./tools/release_transaction.cjs").verifyReleaseShaFence({
-            expectedSha: process.env.EXPECTED_RELEASE_SHA, currentMainSha: process.env.CURRENT_MAIN_SHA, stage: "fence2" });
-          '
-          echo "Fence #2 passed: origin/main still at $EXPECTED_RELEASE_SHA."
+          cargo test --workspace --locked --target ${{ matrix.target }}
+          node --test "tests/release_tools_test.cjs"
 
-      - name: Commit release version
-        if: env.RELEASE_PHASE == 'prepare'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          node -e '
-          const { execFileSync } = require("node:child_process");
-          const { VERSION_TRANSACTION_FILES } = require("./tools/release_version.cjs");
-          execFileSync("git", ["add", "--", ...VERSION_TRANSACTION_FILES], { stdio: "inherit" });
-          '
-          git commit -m "chore(release): v${NEXT_VERSION}"
-          echo "RELEASE_COMMIT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Upload platform release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: risumote-release-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/risumote-release/*.zip
+            ${{ runner.temp }}/risumote-release/*.build-report.json
+          if-no-files-found: error
 
-      - name: Push release commit to main
-        if: env.RELEASE_PHASE == 'prepare'
-        run: |
-          git fetch origin main
-          if git merge-base --is-ancestor "$RELEASE_COMMIT_SHA" origin/main; then
-            echo "Release commit ${RELEASE_COMMIT_SHA} is already on origin/main."
-          else
-            git push origin "HEAD:main"
-          fi
+  publish:
+    name: publish-github-release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
 
-      - name: Create or reuse release tag
-        run: |
-          git fetch origin main
-          if ! git merge-base --is-ancestor "$RELEASE_COMMIT_SHA" origin/main; then
-            echo "Release commit ${RELEASE_COMMIT_SHA} is no longer on origin/main."
-            exit 1
-          fi
-          TAG="v${NEXT_VERSION}"
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            TAG_SHA=$(git rev-list -n 1 "${TAG}")
-            if [[ "$TAG_SHA" != "$RELEASE_COMMIT_SHA" ]]; then
-              echo "Tag ${TAG} points to ${TAG_SHA}, expected ${RELEASE_COMMIT_SHA}."
-              exit 1
-            fi
-            echo "Reusing existing tag ${TAG}."
-          else
-            git tag "${TAG}" "$RELEASE_COMMIT_SHA"
-            git push origin "${TAG}"
-            echo "Created and pushed tag ${TAG}."
-          fi
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v5
+        with:
+          pattern: risumote-release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/risumote-release
 
-      - name: Create GitHub Release
+      - name: Create/verify tag & publish GitHub Release
         id: github-release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          NEXT_VERSION: ${{ needs.prepare.outputs.next_version }}
+          RELEASE_COMMIT_SHA: ${{ needs.prepare.outputs.release_commit_sha }}
         run: |
-          OUT="$RUNNER_TEMP/risustand-release"
-          META="$RUNNER_TEMP/risustand-release-meta.json"
-          ASSETS=("$OUT/RisuStand-${NEXT_VERSION}.zip" "$OUT/RisuStand-${NEXT_VERSION}.build-report.json")
+          OUT="$RUNNER_TEMP/risumote-release"
           TAG="v${NEXT_VERSION}"
-          mkdir -p "$RUNNER_TEMP/risustand-release-existing"
-          if gh release view "$TAG" --json tagName,url,assets >"$META" 2>/dev/null; then
-            RELEASE_URL=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/risustand-release-meta.json", "utf8")).url)')
-            RELEASE_TAG=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/risustand-release-meta.json", "utf8")).tagName)')
-            [[ "$RELEASE_TAG" == "$TAG" ]] || { echo "Existing GitHub Release has unexpected tag ${RELEASE_TAG}."; exit 1; }
+          shopt -s nullglob
+          ASSETS=("$OUT"/RisuMote-"${NEXT_VERSION}"-*.zip "$OUT"/RisuMote-"${NEXT_VERSION}"-*.build-report.json)
+          if ((${#ASSETS[@]} != 8)); then
+            echo "Expected 8 release assets (4 ZIPs + 4 build reports), found ${#ASSETS[@]}."
+            ls -la "$OUT"
+            exit 1
+          fi
+
+          RELEASE_URL=""
+          if gh release view "$TAG" --json tagName,url,assets >"$RUNNER_TEMP/release-meta.json" 2>/dev/null; then
+            RELEASE_URL=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/release-meta.json", "utf8")).url)')
             missing=()
+            mkdir -p "$RUNNER_TEMP/existing"
             for f in "${ASSETS[@]}"; do
               name=$(basename "$f")
-              exists=$(node -e '
-                const r = JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/risustand-release-meta.json", "utf8"));
-                process.stdout.write((r.assets || []).some(a => a.name === process.argv[1]) ? "true" : "false");
-              ' "$name")
+              exists=$(node -e 'const r = JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/release-meta.json", "utf8")); process.stdout.write((r.assets || []).some(a => a.name === process.argv[1]) ? "true" : "false");' "$name")
               if [[ "$exists" == "true" ]]; then
-                if ! gh release download "$TAG" --pattern "$name" --dir "$RUNNER_TEMP/risustand-release-existing" --clobber >/dev/null 2>&1; then
-                  echo "Existing asset ${name} is listed but could not be downloaded; refusing to treat that as missing."
-                  exit 1
-                fi
+                gh release download "$TAG" --pattern "$name" --dir "$RUNNER_TEMP/existing" --clobber
                 expected=$(sha256sum "$f" | cut -d' ' -f1)
-                actual=$(sha256sum "$RUNNER_TEMP/risustand-release-existing/$name" | cut -d' ' -f1)
-                if [[ "$expected" != "$actual" ]]; then
-                  echo "Existing asset ${name} has a different SHA-256 (${actual}, expected ${expected})."
-                  exit 1
-                fi
+                actual=$(sha256sum "$RUNNER_TEMP/existing/$name" | cut -d' ' -f1)
+                [[ "$expected" == "$actual" ]] || { echo "SHA mismatch for existing $name"; exit 1; }
               else
                 missing+=("$f")
               fi
             done
             if ((${#missing[@]} > 0)); then
               gh release upload "$TAG" "${missing[@]}"
-              echo "Uploaded ${#missing[@]} missing asset(s) to ${RELEASE_URL}."
-            else
-              echo "Reusing complete GitHub Release ${RELEASE_URL}."
             fi
           else
             RELEASE_URL=$(gh release create "$TAG" "${ASSETS[@]}" \
-              --title "RisuStand v${NEXT_VERSION}" \
+              --target "$RELEASE_COMMIT_SHA" \
+              --title "RisuMote v${NEXT_VERSION}" \
               --generate-notes \
               --latest)
-            [[ -n "$RELEASE_URL" ]] || { echo "Error: gh release create returned empty URL."; exit 1; }
           fi
           echo "url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload release build artifacts
-        if: success()
-        uses: actions/upload-artifact@v7
-        with:
-          name: risustand-release-v${{ env.NEXT_VERSION }}
-          path: |
-            ${{ runner.temp }}/risustand-release/*.zip
-            ${{ runner.temp }}/risustand-release/*.build-report.json
-          if-no-files-found: error
 
       - name: Write job summary
         if: always()
         env:
           RELEASE_STATUS: ${{ job.status }}
           RELEASE_URL: ${{ steps.github-release.outputs.url }}
+          NEXT_VERSION: ${{ needs.prepare.outputs.next_version }}
+          PREVIOUS_VERSION: ${{ needs.prepare.outputs.previous_version }}
+          RELEASE_PHASE: ${{ needs.prepare.outputs.release_phase }}
+          RELEASE_COMMIT_SHA: ${{ needs.prepare.outputs.release_commit_sha }}
         run: |
           node -e '
           const fs = require("node:fs");
+          const dir = `${process.env.RUNNER_TEMP}/risumote-release`;
           const v = process.env.NEXT_VERSION;
-          let report = "Build report not available";
-          try { report = fs.readFileSync(`${process.env.RUNNER_TEMP}/risustand-release/RisuStand-${v}.build-report.json`, "utf8"); } catch (_) {}
-          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
-            "# RisuStand Manual Release Summary", "",
+          const plats = ["windows-x86_64", "linux-x86_64", "macos-arm64", "macos-x86_64"];
+          const lines = [
+            "# RisuMote 3-OS Manual Release Summary", "",
             `- **Status**: ${process.env.RELEASE_STATUS}`,
             `- **Phase**: ${process.env.RELEASE_PHASE || "unknown"}`,
             `- **Version**: ${v || "N/A"} (from ${process.env.PREVIOUS_VERSION || "N/A"})`,
-            `- **Release commit**: \`${process.env.RELEASE_COMMIT_SHA || process.env.GITHUB_SHA}\``,
+            `- **Release commit**: \`${process.env.RELEASE_COMMIT_SHA || "N/A"}\``,
             `- **Release**: ${process.env.RELEASE_URL || "not created"}`, "",
-            "## Build Report", "```json", report, "```", "",
-            "If this run failed after the release commit was pushed, simply re-run Manual Release:",
-            "it detects the chore(release) commit and resumes without bumping the version again."
-          ].join("\n") + "\n");
+          ];
+          for (const p of plats) {
+            try {
+              const r = JSON.parse(fs.readFileSync(`${dir}/RisuMote-${v}-${p}.build-report.json`, "utf8"));
+              lines.push(`- **${p}**: \`${r.assetName}\` (${r.archiveBytes} bytes, sha256 \`${r.archiveSha256}\`)`);
+            } catch (_) {
+              lines.push(`- **${p}**: report unavailable`);
+            }
+          }
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
           '
