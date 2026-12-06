@@ -1,0 +1,398 @@
+RisuMote — 적용 고지 / License notice
+
+이 저작물(RisuMote 중계 서버, PC 원격 브릿지 플러그인, 모바일 웹앱, 도구, 테스트,
+문서)은 LIBRA 라이선스 1.0을 따릅니다. 이 파일의 아래쪽에 전문을 싣습니다.
+
+Copyright (c) 2026 rusinus12-droid
+원작자의 명시적 허가 없는 리버스 엔지니어링 · 분석 · 개조 · 재배포를 금지합니다.
+전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
+허가 요청: https://github.com/rusinus12-droid/LIBRA-License/issues
+추가 허가: 없음
+
+이전 배포본 (제2조 2항)
+이 고지를 붙이기 전에 PolyForm Noncommercial License 1.0.0으로 배포된 판(구 RisuStand
+v1.4.0까지 및 이 고지 이전의 커밋 포함)의 사본은, 그 사본을 받은 사람에 대하여 계속
+PolyForm Noncommercial License 1.0.0을 따릅니다.
+
+──────────────────────────────────────────────────────────────────────────────
+This work (RisuMote relay server, PC remote bridge plugin, mobile web app,
+tools, tests and documentation) is licensed under the LIBRA License 1.0,
+reproduced below.
+Copyright (c) 2026 rusinus12-droid
+Reverse engineering, analysis, modification and redistribution without the
+author's explicit permission are prohibited.
+Full text: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
+Additional permissions: none.
+Copies of editions distributed earlier under PolyForm Noncommercial License 1.0.0
+(legacy RisuStand through v1.4.0 and commits prior to this notice) stay under
+PolyForm Noncommercial License 1.0.0 for those who received them.
+──────────────────────────────────────────────────────────────────────────────
+
+LIBRA 라이선스 1.0
+LIBRA License 1.0
+
+Copyright (c) 2026 rusinus12-droid. All rights reserved.
+
+이 라이선스는 LIBRA의 원작자인 rusinus12-droid(이하 "원작자")가 만든 저작물에
+적용됩니다. 적용 범위와 예외는 제2조와 제3조에서 정합니다. 본 저작물을
+내려받거나, 설치하거나, 이용하면 이 라이선스에 동의한 것으로 봅니다.
+
+
+제1조 (정의)
+
+1. "저작물"이란 프로그램(플러그인, 스크립트, 모듈, 테마, 도구 등), 캐릭터 카드,
+   로어북, 프롬프트, 프리셋, 이미지, 글, 그 밖에 창작한 모든 형태의 결과물과 그
+   구성 요소(코드, 리소스, 지시문, 설정, 데이터)를 말합니다.
+
+2. "적용 고지"란 저작물에 이 라이선스가 적용된다는 표시를 말합니다. 저작물 안이나
+   함께 배포되는 파일, 설명란, 게시글 등에 두며, 라이선스 이름과 판, 원작자, 공식
+   원문 위치를 적습니다. 추가 허가를 함께 적을 수 있습니다.
+
+3. "공식 배포처"란 원작자가 본 저작물을 직접 배포하는 곳(원작자의 저장소, 계정,
+   게시글)을 말합니다.
+
+4. "이용"이란 본 저작물을 공식 배포처에서 배포된 그대로, 그 저작물이 원래 쓰이는
+   방식으로 쓰는 것을 말합니다. 프로그램을 설치하고 실행하는 것, 캐릭터 카드나
+   로어북, 프롬프트, 프리셋을 불러와 채팅이나 창작에 쓰는 것, 이미지나 글을
+   감상하는 것이 이에 해당합니다.
+
+5. "리버스 엔지니어링"이란 다음 행위를 말합니다.
+   가. 본 저작물의 동작, 구조, 알고리즘, 데이터·저장 형식, 지시문, 통신 규약을
+       알아내거나 재현할 목적으로 코드나 그 실행 결과를 역으로 추적, 해석,
+       복원하는 행위. 난독화 해제, 디컴파일, 디버거·네트워크·메모리 분석을 이용한
+       추적을 포함합니다.
+   나. 본 저작물에서 숨기거나 잠그거나 암호화한 부분(숨겨진 지시문, 잠긴 설정,
+       난독화한 내용 등)을 드러내거나 복원하는 행위.
+
+6. "분석"이란 본 저작물의 코드, 구조, 알고리즘, 지시문, 설정, 데이터 형식, 표현
+   기법을 조사, 추출, 요약, 문서화, 비교하는 행위를 말합니다. 그 결과를 다른
+   저작물이나 서비스에 쓰거나 재현하는 경우, 그리고 인공지능 등 자동화 도구에 본
+   저작물을 입력하여 이런 행위를 하게 하거나 기계학습 데이터로 쓰는 경우를
+   포함합니다. 이용 과정에서 본 저작물의 내용이 부수적으로 표시되거나 열람되는
+   것은 분석으로 보지 않습니다.
+
+7. "개조"란 본 저작물을 수정, 추가, 삭제, 번역, 병합, 재편집, 가공하거나, 그
+   일부를 다른 저작물에 넣거나, 이를 바탕으로 파생 저작물을 만드는 행위를
+   말합니다. 본 저작물이 이용자에게 바꾸도록 제공하는 설정값이나 입력을 그
+   기능으로 바꾸는 것은 개조가 아닙니다.
+
+8. "명시적 허가"란 원작자가 허가받는 사람, 허가하는 행위, 범위(대상 저작물·판·
+   목적), 기간을 밝혀 서면이나 전자적 방식으로 직접 한 허락을 말합니다. 원작자의
+   GitHub 계정(rusinus12-droid)이나 적용 고지·공식 배포처에 원작자의 것으로 밝힌
+   계정으로 남긴 글, 원작자가 직접 보낸 전자우편이나 메시지, 원작자가 서명한
+   문서가 이에 해당합니다. 침묵, 묵인, 저작물이 공개되어 있다는 사실, 다른 사람이
+   허가를 받았다는 주장은 명시적 허가가 아닙니다.
+
+9. "추가 허가"란 적용 고지에 적어, 이 라이선스가 금지하는 행위 가운데 특정 행위를
+   모든 이용자에게 허락하는 내용을 말합니다.
+
+10. "연동 저작물"이란 원작자의 저작물(LIBRA 시리즈 등)에 연동되거나 종속되도록
+    만든 서브 플러그인, 확장, 애드온, 모드, 그 밖의 저작물을 말합니다.
+
+
+제2조 (적용 범위)
+
+1. 이 라이선스는 원작자가 만든 저작물(이하 "본 저작물")에 적용됩니다. 원작자는
+   적용 고지로 이를 표시합니다. 적용 고지가 없는 원작자의 저작물에도, 원작자가
+   다른 라이선스나 조건을 밝히지 않았다면 이 라이선스가 적용됩니다.
+
+2. 원작자가 이 라이선스를 게시하기 전에, 또는 다른 라이선스나 조건을 밝혀 배포한
+   판의 사본에는, 그 사본을 받은 사람에 대하여 그 라이선스나 조건이 적용됩니다.
+
+
+제3조 (적용 예외: 다른 사람이 만든 저작물)
+
+1. 이 라이선스는 원작자가 아닌 사람이 만든 저작물에는 적용되지 않습니다. 원작자의
+   저작물에 연동되거나 종속되는 연동 저작물이라도, 다른 사람이 만든 것이면 그
+   저작권은 온전히 그 제작자에게 있으며, 그 이용 조건은 그 제작자가 정합니다.
+
+2. 다만 연동 저작물에 원작자의 저작물(SDK 등)이 들어 있으면, 들어 있는 그 부분은
+   원작자의 저작물로서 이 라이선스와 해당 추가 허가를 따릅니다. 연동 저작물의
+   제작자는 그 부분의 저작권 표시와 적용 고지를 유지해야 합니다.
+
+3. 원작자의 저작물에 다른 사람의 저작물이 들어 있는 경우는 제8조를 따릅니다.
+
+
+제4조 (허용되는 이용)
+
+원작자는 이 라이선스와, 원작자가 공식 배포처에서 정한 조건(유료로 배포하는
+저작물이면 그 대가의 지급)을 지키는 것을 조건으로, 본 저작물을 이용할 수 있는
+비독점적이고 양도할 수 없는 권리를 줍니다. 이 권리에는 다음이 포함됩니다.
+
+1. 공식 배포처에서 본 저작물을 내려받아 이용하는 것.
+2. 이용에 필요한 범위에서 본 저작물을 자기 기기와 앱 데이터(백업 포함)에
+   저장하는 것.
+3. 공식 배포처의 주소를 다른 사람에게 알리는 것.
+4. 본 저작물을 올린 배포 플랫폼의 약관이 이용자에게 보장하는 범위에서 본 저작물을
+   열람, 내려받기, 복제(GitHub의 포크 등)하는 것. 이 경우에도 그 약관이 보장하는
+   범위를 넘어 제5조의 행위를 할 수는 없습니다.
+
+
+제5조 (금지 행위)
+
+원작자의 명시적 허가나 추가 허가 없이 다음 행위를 할 수 없습니다.
+
+1. 본 저작물의 리버스 엔지니어링.
+2. 본 저작물의 분석.
+3. 본 저작물의 개조, 그리고 개조한 저작물의 이용, 배포, 공개.
+4. 본 저작물(원본 그대로인 것을 포함)의 재배포, 판매, 대여, 다른 저장소·사이트·
+   서비스에 다시 올리는 것.
+5. 본 저작물의 저작권 표시, 적용 고지, 작성자 표시를 지우거나 바꾸는 것, 그리고
+   본 저작물을 원작자가 아닌 사람이 만든 것처럼 표시하는 것.
+6. 위 행위를 제3자에게 하게 하거나, 기술적 수단 등으로 이 조의 금지를 피하는 것.
+
+
+제6조 (허가와 그 증명)
+
+1. 본 저작물을 개조, 분석 또는 리버스 엔지니어링하려는 사람은 그 행위를 하기 전에
+   원작자의 명시적 허가를 받아야 합니다. 추가 허가가 그 행위를 허락하는 경우에는
+   그 범위에서 그렇지 않습니다.
+
+2. 그 사람은 원작자의 명시적 허가를 받았다는 증거(허가 원문과, 허가한 계정이나
+   발신자, 날짜, 허가 범위를 확인할 수 있는 자료)를 보관하고, 원작자나 원작자가
+   지정한 사람이 요구하면 지체 없이 제시해야 합니다.
+
+3. 허가받은 개조물이나 분석 결과를 공개하거나 배포할 때에는 원작자의 허가를
+   받았다는 사실과 그 증거, 또는 증거를 확인할 수 있는 위치를 함께 밝혀야 합니다.
+
+4. 허가를 받았다는 사실은 허가를 주장하는 사람이 증명해야 합니다. 증거를 제시하지
+   못하면 허가가 없는 것으로 봅니다.
+
+5. 허가는 허가에 적힌 사람, 행위, 범위, 기간에만 효력이 있으며, 다른 사람에게
+   넘기거나 다시 허가할 수 없습니다. 허가받은 사람이 허가 조건이나 이 라이선스를
+   어기면 원작자는 허가를 철회할 수 있습니다.
+
+6. 허가는 적용 고지나 공식 배포처에 원작자가 안내한 방법으로 요청합니다.
+
+
+제7조 (추가 허가)
+
+1. 적용 고지에 적힌 추가 허가는 이 라이선스의 일부가 됩니다. 누구든지 추가 허가가
+   허락한 행위를 그 범위에서 명시적 허가 없이 할 수 있습니다.
+
+2. 추가 허가는 적힌 행위와 범위로만 해석합니다. 추가 허가로 하는 행위에도 이
+   라이선스의 나머지 조항이 적용되며, 원작자의 저작권 표시와 적용 고지를 유지해야
+   합니다.
+
+
+제8조 (다른 권리자의 몫)
+
+본 저작물에 원작자가 아닌 사람의 저작물(다른 사람의 캐릭터나 세계관, 다른
+라이선스로 배포된 코드나 소재, 다른 사람과 함께 만든 부분 등)이 들어 있으면, 이
+라이선스는 원작자의 몫에만 적용되고, 그 부분에는 그 권리자의 조건이 우선합니다.
+원작자는 가능한 한 적용 고지에 그런 부분과 그 조건을 밝힙니다.
+
+
+제9조 (법령이 허용하는 행위)
+
+이 라이선스는 관계 법령이 저작권자의 허락 없이 할 수 있도록 정하고 있어 계약으로
+제한할 수 없는 행위를 제한하지 않습니다. 그런 행위도 법령이 정한 목적과 범위를
+넘을 수 없습니다.
+
+
+제10조 (권리의 유보)
+
+이 라이선스가 명시적으로 주지 않은 모든 권리는 원작자에게 있습니다.
+
+
+제11조 (위반과 종료)
+
+이 라이선스를 어기면 이 라이선스로 받은 모든 권리는 별도의 통지 없이 종료됩니다.
+권리가 종료되면 본 저작물의 이용을 멈추고 가지고 있는 사본을 삭제해야 합니다.
+원작자는 위반에 대하여 법이 정한 모든 조치를 할 수 있습니다.
+
+
+제12조 (보증의 부인과 책임의 제한)
+
+본 저작물은 "있는 그대로" 제공되며, 원작자는 상품성, 특정 목적 적합성, 권리
+비침해를 포함한 어떤 명시적·묵시적 보증도 하지 않습니다. 법이 허용하는 최대
+범위에서, 원작자는 본 저작물의 이용이나 이용할 수 없음으로 생긴 어떤 손해에
+대해서도 책임을 지지 않습니다.
+
+
+제13조 (라이선스의 판)
+
+1. 이 라이선스의 공식 원문은 원작자가 공식 배포처에 게시한 것입니다. 원작자는 이
+   라이선스의 새 판을 낼 수 있으며, 게시한 판의 내용은 바꾸지 않습니다.
+
+2. 본 저작물에는 적용 고지에 적힌 판이 적용되고, 적용 고지가 없으면 그 저작물을
+   배포할 때 게시되어 있던 최신 판이 적용됩니다. 원작자는 이후 배포하는 판의
+   저작물에 이 라이선스의 새 판이나 다른 라이선스를 적용할 수 있으며, 이미 받은
+   사본에는 그 사본과 함께 배포된 판이 적용됩니다.
+
+
+제14조 (준거법, 분할 가능성, 우선하는 언어)
+
+1. 이 라이선스는 대한민국 법을 따릅니다.
+2. 이 라이선스의 일부 조항이 무효이거나 집행할 수 없더라도 나머지 조항은 효력을
+   유지합니다.
+3. 이 라이선스는 한국어본이 원본이며, 아래 영어 번역은 참고용입니다. 두 언어본의
+   내용이 다르면 한국어본을 따릅니다.
+
+
+──────────────────────────────────────────────────────────────────────────────
+English translation (for reference only; the Korean text above governs)
+──────────────────────────────────────────────────────────────────────────────
+
+LIBRA License 1.0
+
+This license applies to works made by rusinus12-droid, the original author of LIBRA
+(the "Author"). Its scope and exceptions are set out in Articles 2 and 3. By
+downloading, installing or using the Work you agree to this license.
+
+Article 1 (Definitions)
+1. "Work" means any result created in any form, such as programs (plugins, scripts,
+   modules, themes, tools), character cards, lorebooks, prompts, presets, images and
+   writing, together with their components (code, resources, instructions, settings,
+   data).
+2. "License notice" means a statement that this license applies to a work, placed in
+   the work, in a file distributed with it, in its description or in a post. It names
+   the license and its edition, the Author and where the official text is, and may
+   state additional permissions.
+3. "Official source" means a place where the Author distributes the Work directly
+   (the Author's repositories, accounts or posts).
+4. "Use" means using the Work exactly as distributed at an official source, in the
+   way the Work is meant to be used: installing and running a program, loading a
+   character card, lorebook, prompt or preset for chatting or creative work, or
+   viewing an image or reading a text.
+5. "Reverse engineering" means:
+   a. tracing, interpreting or reconstructing code or its runtime behaviour backwards
+      in order to learn or reproduce the Work's behaviour, structure, algorithms, data
+      or storage formats, instructions or communication protocols, including
+      deobfuscation, decompilation and tracing with debuggers or network or memory
+      inspection; and
+   b. revealing or restoring parts of the Work that are hidden, locked or encrypted
+      (such as hidden instructions, locked settings or obfuscated content).
+6. "Analysis" means examining, extracting, summarising, documenting or comparing the
+   Work's code, structure, algorithms, instructions, settings, data formats or
+   techniques of expression, including using the results in other works or services
+   or reproducing them, and including feeding the Work to artificial intelligence or
+   other automated tools to do any of this or using it as machine learning data.
+   Content of the Work being shown or viewed incidentally during Use is not Analysis.
+7. "Modification" means changing, adding to, deleting from, translating, merging,
+   re-editing or processing the Work, putting any part of it into another work, or
+   creating a derivative work based on it. Changing, through the Work's own features,
+   the settings or inputs the Work offers its users to change is not Modification.
+8. "Explicit permission" means permission given directly by the Author, in writing
+   or electronically, that names the person permitted, the acts permitted, their
+   scope (works, editions, purpose) and their duration: a post from the Author's
+   GitHub account (rusinus12-droid) or from an account stated as the Author's in a
+   license notice or at an official source, an email or message sent by the Author,
+   or a document signed by the Author. Silence, acquiescence, the fact that a work is
+   public, or a claim by someone else that permission was given is not explicit
+   permission.
+9. "Additional permission" means a statement in a license notice that allows
+   everyone a specific act this license otherwise prohibits.
+10. "Dependent work" means a sub-plugin, extension, add-on, mod or other work made to
+    work with or depend on the Author's works (such as the LIBRA series).
+
+Article 2 (Scope)
+1. This license applies to works made by the Author (the "Work"). The Author marks
+   them with a license notice. It also applies to the Author's works without a
+   license notice, unless the Author has stated another license or terms for them.
+2. Copies of editions the Author distributed before publishing this license, or
+   distributed under another stated license or terms, remain under that license or
+   those terms for those who received them.
+
+Article 3 (Exception: works made by others)
+1. This license does not apply to works made by anyone other than the Author. Even a
+   dependent work of the Author's works, if made by someone else, belongs wholly to
+   its maker, who sets its terms of use.
+2. Where a dependent work contains a work of the Author (such as an SDK), that
+   contained part remains the Author's work under this license and its additional
+   permissions, and the maker of the dependent work must keep its copyright and
+   license notices.
+3. Where the Author's work contains another person's work, Article 8 applies.
+
+Article 4 (Permitted use)
+On the condition that this license and the terms the Author sets at the official
+source (including payment, for a Work distributed for a fee) are followed, the Author
+grants a non-exclusive, non-transferable right to Use the Work, including:
+1. downloading the Work from an official source and using it;
+2. storing the Work on one's own devices and in app data (including backups) as far
+   as Use requires;
+3. telling others the address of an official source;
+4. viewing, downloading and copying the Work (such as forking on GitHub) to the
+   extent the terms of the platform where the Work is posted guarantee to its users.
+   This does not permit any act in Article 5 beyond what those terms guarantee.
+
+Article 5 (Prohibited acts)
+Without the Author's explicit permission or an additional permission, no one may:
+1. reverse engineer the Work;
+2. analyse the Work;
+3. modify the Work, or use, distribute or publish a modified Work;
+4. redistribute, sell, rent or re-upload the Work (including unmodified copies) to
+   other repositories, sites or services;
+5. remove or alter the Work's copyright notices, license notice or author
+   attributions, or present the Work as made by someone other than the Author;
+6. have a third party do any of the above, or circumvent this Article by technical
+   or other means.
+
+Article 6 (Permission and proof of permission)
+1. Anyone who wishes to modify, analyse or reverse engineer the Work must obtain the
+   Author's explicit permission before doing so, except to the extent an additional
+   permission allows the act.
+2. That person must keep evidence of the explicit permission (the permission itself
+   and material showing the granting account or sender, the date and the scope) and
+   present it without delay when the Author or a person designated by the Author asks.
+3. When publishing or distributing a permitted modification or analysis, that person
+   must state that the Author's permission was obtained, together with the evidence
+   or where it can be checked.
+4. The burden of proving permission lies with the person who claims it. Without
+   evidence, permission is deemed not to exist.
+5. Permission is valid only for the person, acts, scope and duration it names, and
+   cannot be transferred or sublicensed. The Author may withdraw a permission if its
+   conditions or this license are breached.
+6. Permission is requested in the way the Author states in the license notice or at
+   the official source.
+
+Article 7 (Additional permissions)
+1. Additional permissions stated in a license notice form part of this license.
+   Anyone may do what an additional permission allows, to its stated extent, without
+   explicit permission.
+2. An additional permission is read as covering only the acts and scope it states.
+   The rest of this license still applies to acts done under it, and the Author's
+   copyright notices and license notice must be kept.
+
+Article 8 (Other rights holders)
+Where the Work contains material that is not the Author's (another person's
+characters or setting, code or assets distributed under other licenses, or parts
+made jointly with others), this license applies only to the Author's share, and the
+terms of the other rights holder prevail for that material. The Author states such
+material and its terms in the license notice where possible.
+
+Article 9 (Acts permitted by law)
+This license does not restrict acts that applicable law allows without the copyright
+holder's permission and that cannot be restricted by contract. Such acts remain
+limited to the purposes and extent the law provides.
+
+Article 10 (Reservation of rights)
+All rights not expressly granted by this license are reserved by the Author.
+
+Article 11 (Breach and termination)
+Any breach of this license terminates all rights granted under it without notice.
+On termination, Use of the Work must stop and all copies must be deleted. The Author
+may take any action the law provides against a breach.
+
+Article 12 (Disclaimer of warranty and limitation of liability)
+The Work is provided "as is", without any express or implied warranty, including
+merchantability, fitness for a particular purpose and non-infringement. To the
+maximum extent permitted by law, the Author is not liable for any damage arising from
+the use of, or inability to use, the Work.
+
+Article 13 (Editions of this license)
+1. The official text of this license is the one the Author posts at an official
+   source. The Author may publish new editions of this license and does not change
+   the content of an edition once posted.
+2. The Work is under the edition named in its license notice or, without a license
+   notice, the latest edition posted when the Work was distributed. The Author may
+   apply a new edition of this license or another license to editions of the Work
+   distributed later; a copy already received stays under the edition distributed
+   with it.
+
+Article 14 (Governing law, severability, governing language)
+1. This license is governed by the laws of the Republic of Korea.
+2. If any provision of this license is invalid or unenforceable, the remaining
+   provisions remain in effect.
+3. The Korean text of this license is the original; this English translation is for
+   reference. If the two differ, the Korean text prevails.

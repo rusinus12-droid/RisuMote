@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// Copyright (c) 2026 rusinus12-droid · LIBRA 라이선스 1.0
+// 원작자의 명시적 허가 없는 리버스 엔지니어링 · 분석 · 개조 · 재배포를 금지합니다.
+// 전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
 'use strict';
 /**
  * RisuMote 3-OS native Rust release builder.
@@ -42,6 +45,7 @@ const TARGET_FOR_PLATFORM = Object.freeze({
 const COMMON_ASSETS = Object.freeze([
     'risumote.js',
     'README.md',
+    'LICENSE.txt',
     'VERSION',
     'release-policy.json',
     'prompt/Leave_RisuAI_Preset.risup',

@@ -81,7 +81,7 @@ fn build_release_zip(version: &str, plat: &str) -> Vec<u8> {
         }))
         .unwrap(),
     );
-    payload.insert("LICENSE".to_string(), b"PolyForm\n".to_vec());
+    payload.insert("LICENSE.txt".to_string(), b"LIBRA License 1.0\n".to_vec());
     payload.insert(
         "README.md".to_string(),
         format!("# RisuMote v{version}\n").into_bytes(),

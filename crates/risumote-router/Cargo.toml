@@ -2,7 +2,7 @@
 name = "risumote-router"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 bytes.workspace = true

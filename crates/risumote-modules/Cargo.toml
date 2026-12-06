@@ -2,7 +2,7 @@
 name = "risumote-modules"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 chrono = "0.4"

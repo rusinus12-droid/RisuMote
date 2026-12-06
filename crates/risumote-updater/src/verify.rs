@@ -1,3 +1,6 @@
+// Copyright (c) 2026 rusinus12-droid · LIBRA 라이선스 1.0
+// 원작자의 명시적 허가 없는 리버스 엔지니어링 · 분석 · 개조 · 재배포를 금지합니다.
+// 전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
 //! Release archive verification, manifest/checksum validation, and payload allowlists.
 
 use std::cmp::Ordering;
@@ -49,8 +52,13 @@ pub const EXECUTABLE_LAUNCHER_FILES: &[&str] = &[
 
 pub const META_FILES: &[&str] = &["update-manifest.json", "SHA256SUMS.txt"];
 
-pub const CORE_REQUIRED_COMMON: &[&str] =
-    &["risumote.js", "VERSION", "release-policy.json", "README.md"];
+pub const CORE_REQUIRED_COMMON: &[&str] = &[
+    "risumote.js",
+    "VERSION",
+    "release-policy.json",
+    "LICENSE.txt",
+    "README.md",
+];
 
 const SAFE_EXTRA_EXTENSIONS: &[&str] = &[
     "js", "cjs", "mjs", "json", "txt", "md", "html", "css", "svg", "risup", "wasm", "lua", "bat",

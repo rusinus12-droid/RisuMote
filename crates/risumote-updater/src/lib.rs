@@ -1,3 +1,6 @@
+// Copyright (c) 2026 rusinus12-droid · LIBRA 라이선스 1.0
+// 원작자의 명시적 허가 없는 리버스 엔지니어링 · 분석 · 개조 · 재배포를 금지합니다.
+// 전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
 //! RisuMote self-updater, archive verifier, GitHub client, and rollback engine (Phase 7).
 
 pub mod error;
@@ -103,7 +106,7 @@ mod tests {
             }))
             .unwrap(),
         );
-        payload.insert("LICENSE".to_string(), b"PolyForm\n".to_vec());
+        payload.insert("LICENSE.txt".to_string(), b"LIBRA License 1.0\n".to_vec());
         payload.insert(
             "README.md".to_string(),
             format!("# RisuMote v{version}\n").into_bytes(),

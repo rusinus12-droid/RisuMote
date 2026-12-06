@@ -3,8 +3,10 @@
 //@api 3.0
 //@version 2.0.0
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/RisuMote/refs/heads/main/risumote.js
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Required Notice: Copyright (c) 2026 rusinus12
+
+// Copyright (c) 2026 rusinus12-droid · LIBRA 라이선스 1.0
+// 원작자의 명시적 허가 없는 리버스 엔지니어링 · 분석 · 개조 · 재배포를 금지합니다.
+// 전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
 
 (async function risumotePluginMain() {
     // Kept in sync with //@version by tools/release_version.cjs

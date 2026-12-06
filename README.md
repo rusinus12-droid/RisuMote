@@ -107,4 +107,12 @@ node --test "tests/release_tools_test.cjs"
 - 모든 API는 `X-RisuMote-Token`(레거시 `X-RisuStand-Token` 호환) 또는 `Authorization: Bearer` 헤더 인증만 허용합니다.
 - 브라우저는 신뢰된 출처만 CORS 허용하며, 60초 내 로그인 실패 15회 시 IP를 일시 차단(`429`)합니다.
 
-> Required Notice: Copyright (c) 2026 rusinus12
+## 📄 라이선스
+
+[LIBRA 라이선스 1.0](LICENSE.txt)을 따릅니다. 오픈소스 라이선스가 아닙니다.
+원작자의 명시적 허가 없이 리버스 엔지니어링, 분석, 개조, 재배포를 할 수 없습니다.
+허가를 받은 사람은 그 증거를 보관하고, 요구가 있으면 제시해야 합니다.
+
+- 공식 원문: <https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt>
+- 허가 요청: <https://github.com/rusinus12-droid/LIBRA-License/issues>
+- 이전 배포본: 구 RisuStand `v1.4.0`까지 `PolyForm Noncommercial License 1.0.0`으로 배포된 사본은 수령인에 대하여 계속 해당 라이선스를 따릅니다.
