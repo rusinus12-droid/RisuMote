@@ -107,7 +107,4 @@ node --test "tests/release_tools_test.cjs"
 - 모든 API는 `X-RisuMote-Token`(레거시 `X-RisuStand-Token` 호환) 또는 `Authorization: Bearer` 헤더 인증만 허용합니다.
 - 브라우저는 신뢰된 출처만 CORS 허용하며, 60초 내 로그인 실패 15회 시 IP를 일시 차단(`429`)합니다.
 
-## 📄 라이선스
-[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) — 전문은 [LICENSE](LICENSE) 참고.
-
 > Required Notice: Copyright (c) 2026 rusinus12

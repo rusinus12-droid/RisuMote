@@ -49,13 +49,8 @@ pub const EXECUTABLE_LAUNCHER_FILES: &[&str] = &[
 
 pub const META_FILES: &[&str] = &["update-manifest.json", "SHA256SUMS.txt"];
 
-pub const CORE_REQUIRED_COMMON: &[&str] = &[
-    "risumote.js",
-    "VERSION",
-    "release-policy.json",
-    "LICENSE",
-    "README.md",
-];
+pub const CORE_REQUIRED_COMMON: &[&str] =
+    &["risumote.js", "VERSION", "release-policy.json", "README.md"];
 
 const SAFE_EXTRA_EXTENSIONS: &[&str] = &[
     "js", "cjs", "mjs", "json", "txt", "md", "html", "css", "svg", "risup", "wasm", "lua", "bat",
@@ -168,7 +163,7 @@ pub fn is_allowed_payload_rel(rel: &str, platform: Option<&str>) -> bool {
             return true;
         }
     }
-    if CORE_REQUIRED_COMMON.contains(&rel) || LAUNCHER_FILES.contains(&rel) {
+    if CORE_REQUIRED_COMMON.contains(&rel) || LAUNCHER_FILES.contains(&rel) || rel == "LICENSE" {
         return true;
     }
     // Check clean character set + allowed non-binary extension

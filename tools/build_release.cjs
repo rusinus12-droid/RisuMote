@@ -42,7 +42,6 @@ const TARGET_FOR_PLATFORM = Object.freeze({
 const COMMON_ASSETS = Object.freeze([
     'risumote.js',
     'README.md',
-    'LICENSE',
     'VERSION',
     'release-policy.json',
     'prompt/Leave_RisuAI_Preset.risup',
