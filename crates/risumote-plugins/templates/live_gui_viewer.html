@@ -26,6 +26,7 @@
   #__rs_live_root {
     min-height: 100vh;
     position: relative;
+    background: transparent;
   }
   #__rs_live_boot {
     padding: 20px;
@@ -43,6 +44,10 @@
   const meta = JSON.parse(document.getElementById('__rs_live_meta').textContent || '{}');
   const styleEl = document.getElementById('__rs_live_styles');
   const rootEl = document.getElementById('__rs_live_root');
+  if (meta && meta.transparent) {
+    const bootEl = document.getElementById('__rs_live_boot');
+    if (bootEl) bootEl.remove();
+  }
   let inputTimer = null;
 
   // Replacing the DOM under an IME composition (Korean, Japanese, ...) breaks the syllable being
@@ -390,6 +395,9 @@
     if (html.trim()) {
       rootEl.innerHTML = prepareAssetHtml(html);
       hydrateAssets();
+    } else if (meta && meta.transparent && !d.emptyMessage) {
+      rootEl.innerHTML = '';
+      hydrateCssAssets();
     } else {
       rootEl.innerHTML = '<div id="__rs_live_boot"></div>';
       rootEl.firstChild.textContent = d.emptyMessage ? String(d.emptyMessage) : '표시할 라이브 GUI DOM이 없습니다.';

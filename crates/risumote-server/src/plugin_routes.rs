@@ -762,16 +762,24 @@ pub(crate) async fn run_unified_backend_llm(
         None
     };
 
+    let req_timeout_ms = req
+        .get("timeoutMs")
+        .or_else(|| req.get("timeout"))
+        .and_then(Value::as_u64)
+        .map(|ms| ms.clamp(5_000, 300_000));
+
     let opts = LlmCallOptions {
         source: format!("{caller_label}:{mode}"),
         stream: false,
         temperature: temp,
         max_tokens,
+        timeout_ms: req_timeout_ms,
         local_port: state.port,
         intercept_body,
         ..Default::default()
     };
 
+    let started = std::time::Instant::now();
     match call_llm_non_stream(
         &state.llm,
         &profile,
@@ -783,6 +791,17 @@ pub(crate) async fn run_unified_backend_llm(
     .await
     {
         Ok(res) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if elapsed_ms >= 15_000 {
+                tracing::warn!(
+                    caller = caller_label,
+                    mode = %mode,
+                    profile = %profile.name,
+                    model = %profile.model,
+                    elapsed_ms,
+                    "Slow backend auxiliary LLM response (may exceed plugin-side timeout)"
+                );
+            }
             let final_out = if run_hooks {
                 state.plugins.run_after_request(&res.text, &mode).await
             } else {
@@ -799,7 +818,17 @@ pub(crate) async fn run_unified_backend_llm(
             })
         }
         Err(e) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             let msg = e.to_string();
+            tracing::warn!(
+                caller = caller_label,
+                mode = %mode,
+                profile = %profile.name,
+                model = %profile.model,
+                elapsed_ms,
+                error = %msg,
+                "Backend auxiliary LLM call failed"
+            );
             json!({
                 "type": "fail",
                 "success": false,
@@ -2102,6 +2131,7 @@ pub struct GuiSrcdocQuery {
     #[serde(rename = "entryId")]
     entry_id: Option<String>,
     theme: Option<String>,
+    transparent: Option<String>,
 }
 
 pub async fn get_plugins_gui_srcdoc(
@@ -2141,9 +2171,10 @@ pub async fn get_plugins_live_gui_srcdoc(
     }
     let p_name = q.name.as_deref().unwrap_or("");
     let theme = q.theme.as_deref().unwrap_or("dark");
+    let transparent = matches!(q.transparent.as_deref(), Some("1" | "true" | "yes"));
     let Some(mut out) = state
         .plugins
-        .get_live_gui_viewer_srcdoc(p_name, theme)
+        .get_live_gui_viewer_srcdoc(p_name, theme, transparent)
         .await
     else {
         return json_response(

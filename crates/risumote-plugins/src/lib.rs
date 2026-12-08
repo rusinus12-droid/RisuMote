@@ -1728,4 +1728,129 @@ console.log('hi');
         assert_eq!(adapter.run_edit_input("").await, "old>new");
         adapter.dispose().await;
     }
+
+    #[tokio::test]
+    async fn libra_book_dock_bar_rect_and_inline_dashboard_menu() {
+        let host = MockHost::new(false);
+        let adapter = test_adapter(&host);
+        let script = r#"
+//@name libra-dock-test
+//@api 3.0
+(async () => {
+  const doc = await risuai.getRootDocument();
+  const bar = await doc.createElement('div');
+  await bar.setAttribute('x-libra-book-dock', 'root');
+  await bar.setAttribute('x-lbd-edge', 'right');
+  await bar.setStyleAttribute('position:fixed;z-index:9940;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;gap:4px;padding:6px 4px;border:1px solid #d9b26a;left:calc(100% - 8px);top:calc(8px + (100% - 16px) * 0.6200);transform:translate(-100%,-62%);');
+  const btn = await doc.createElement('button');
+  await btn.setAttribute('x-lbd-part', 'menu');
+  await btn.setAttribute('x-lbd-btn', '1');
+  await btn.setStyleAttribute('width:34px;height:30px;padding:0;');
+  await btn.setTextContent('🎛');
+  await bar.appendChild(btn);
+  await doc.body.appendChild(bar);
+
+  const rect = await bar.getBoundingClientRect();
+  await risuai.pluginStorage.setItem('barRect', JSON.stringify(rect));
+
+  let menu = null;
+  await btn.addEventListener('click', async () => {
+    if (menu) {
+      await menu.remove();
+      menu = null;
+      return;
+    }
+    const r = await bar.getBoundingClientRect();
+    const off = Math.max(Number(r.width) || 44, 44) + 6;
+    menu = await doc.createElement('div');
+    await menu.setAttribute('x-libra-book-dock', 'menu');
+    await menu.setAttribute('x-lbd-edge', 'right');
+    await menu.setStyleAttribute(`position:fixed;z-index:9941;left:calc(100% - ${8 + Math.round(off)}px);top:calc(8px + (100% - 16px) * 0.6200);transform:translate(-100%,-62%);width:min(340px,calc(100% - 66px));`);
+    const closeBtn = await doc.createElement('button');
+    await closeBtn.setAttribute('x-lbd-part', 'menu-close');
+    await closeBtn.setAttribute('x-lbd-btn', '1');
+    await closeBtn.setTextContent('✕');
+    await closeBtn.addEventListener('click', async () => {
+      if (menu) {
+        await menu.remove();
+        menu = null;
+      }
+    });
+    await menu.appendChild(closeBtn);
+    await doc.body.appendChild(menu);
+  });
+})();
+"#;
+        adapter
+            .add_custom_plugin("libra-dock-test.js", script, true)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let rect_raw = adapter
+            .handle_gui_rpc(
+                "libra-dock-test",
+                "pluginStorage.getItem",
+                vec![json!("barRect")],
+                "",
+            )
+            .await
+            .unwrap();
+        let bar_rect: Value = serde_json::from_str(rect_raw.as_str().unwrap()).unwrap();
+        let bar_w = bar_rect["width"].as_f64().unwrap();
+        assert!(
+            (40.0..=50.0).contains(&bar_w),
+            "expected compact vertical bar width (~44px), got {bar_rect}"
+        );
+
+        let open_opts: RootWidgetClickOptions = serde_json::from_value(json!({
+            "pluginName": "libra-dock-test",
+            "dataset": { "x-lbd-part": "menu" },
+            "textContent": "🎛"
+        }))
+        .unwrap();
+        let open_res = adapter.dispatch_root_widget_click(open_opts).await.unwrap();
+        assert!(
+            open_res["activeOverlay"].is_null(),
+            "LIBRA dashboard menu must not trigger fullscreen action overlay modal: {open_res}"
+        );
+
+        let ui = adapter.get_floating_ui_state(false).await;
+        let rw = ui["rootWidgets"].as_array().unwrap();
+        assert_eq!(rw.len(), 1);
+        let html = rw[0]["html"].as_str().unwrap();
+        assert!(html.contains("x-libra-book-dock=\"root\""), "{html}");
+        assert!(html.contains("x-libra-book-dock=\"menu\""), "{html}");
+        // 8px gap + 44px bar width + 6px menu gap = 58px (not ~238px from default 224px rect)
+        assert!(
+            html.contains("calc(100% - 58px)"),
+            "expected menu anchored right next to 44px bar, got {html}"
+        );
+
+        let close_opts: RootWidgetClickOptions = serde_json::from_value(json!({
+            "pluginName": "libra-dock-test",
+            "dataset": { "x-lbd-part": "menu-close" },
+            "textContent": "✕"
+        }))
+        .unwrap();
+        let _ = adapter.dispatch_root_widget_click(close_opts).await.unwrap();
+        let ui_after = adapter.get_floating_ui_state(false).await;
+        let html_after = ui_after["rootWidgets"][0]["html"].as_str().unwrap();
+        assert!(!html_after.contains("x-libra-book-dock=\"menu\""), "{html_after}");
+
+        adapter.dispose().await;
+    }
+
+    #[test]
+    fn live_gui_viewer_srcdoc_transparency_mode() {
+        let transparent_doc = build_live_gui_viewer_srcdoc("libra", "LIBRA", "light", true);
+        assert!(transparent_doc.contains("color-scheme: light;"));
+        assert!(transparent_doc.contains("--bg: transparent;"));
+        assert!(transparent_doc.contains("\"transparent\":true"));
+
+        let opaque_dark = build_live_gui_viewer_srcdoc("libra", "LIBRA", "dark", false);
+        assert!(opaque_dark.contains("color-scheme: dark;"));
+        assert!(opaque_dark.contains("--bg: #0f172a;"));
+        assert!(opaque_dark.contains("\"transparent\":false"));
+    }
 }

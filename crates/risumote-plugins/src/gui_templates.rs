@@ -24,12 +24,19 @@ fn theme_palette(theme: &str) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-pub fn build_live_gui_viewer_srcdoc(plugin_name: &str, display_name: &str, theme: &str) -> String {
-    let (scheme, bg, text) = theme_palette(theme);
+pub fn build_live_gui_viewer_srcdoc(
+    plugin_name: &str,
+    display_name: &str,
+    theme: &str,
+    transparent: bool,
+) -> String {
+    let (scheme, opaque_bg, text) = theme_palette(theme);
+    let bg = if transparent { "transparent" } else { opaque_bg };
     let safe_meta_json = escape_json_for_script_tag(&json!({
         "name": plugin_name,
         "displayName": if display_name.is_empty() { plugin_name } else { display_name },
         "theme": scheme,
+        "transparent": transparent,
     }));
     LIVE_GUI_VIEWER_TEMPLATE
         .replace("__THEME_SCHEME__", scheme)

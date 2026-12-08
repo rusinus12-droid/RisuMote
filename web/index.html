@@ -1163,14 +1163,19 @@
   }
   /* Plugin container (RisuAI showContainer('fullscreen')) mirrored from the backend VM */
   #pluginContainerModal {
-    position:fixed; inset:0; z-index:176; background:#0b0b0d;
+    position:fixed; inset:0; z-index:176; background:transparent;
   }
   body.plg-ctr-open { overflow:hidden; }
-  .plg-ctr-shell { position:absolute; inset:0; display:flex; }
-  #pluginContainerFrame { flex:1; width:100%; height:100%; border:none; background:#0b0b0d; }
+  .plg-ctr-shell { position:absolute; inset:0; display:flex; background:transparent; }
+  #pluginContainerFrame { flex:1; width:100%; height:100%; border:none; background:transparent; }
   .plg-ctr-loading {
     position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
-    color:#cbd5e1; font-size:13px; pointer-events:none;
+    pointer-events:none;
+  }
+  .plg-ctr-loading > span {
+    padding:8px 14px; border-radius:999px; font-size:13px; color:#f1f5f9;
+    background:rgba(15,15,18,0.78); border:1px solid rgba(255,255,255,0.14);
+    -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px);
   }
   .plg-ctr-close {
     position:absolute; left:calc(10px + env(safe-area-inset-left)); bottom:calc(12px + env(safe-area-inset-bottom));
@@ -1545,9 +1550,28 @@
     justify-content:flex-start !important;
   }
   body.asset-hide #chatPinnedPluginCtrl img,
-  body.asset-hide #chatEndPluginCtrl img { display:none !important; }
+  body.asset-hide #chatEndPluginCtrl img,
+  body.asset-hide #pluginViewportLayer img { display:none !important; }
   body.asset-blur #chatPinnedPluginCtrl img,
-  body.asset-blur #chatEndPluginCtrl img { filter:blur(14px); }
+  body.asset-blur #chatEndPluginCtrl img,
+  body.asset-blur #pluginViewportLayer img { filter:blur(14px); }
+  .rs-plugin-viewport-layer {
+    position:fixed; inset:0; z-index:125; pointer-events:none;
+  }
+  .rs-plugin-viewport-layer .rs-pfm-stage {
+    position:static; display:contents;
+  }
+  .rs-plugin-viewport-layer .rs-pfm-stage > * {
+    pointer-events:auto;
+  }
+  #pluginFloatingModal:not(.is-action-overlay) .rs-pfm-stage [x-libra-book-dock="root"] {
+    position:relative !important; inset:auto !important; left:auto !important; top:auto !important;
+    right:auto !important; bottom:auto !important; transform:none !important; z-index:auto !important;
+    flex-direction:row !important; width:fit-content !important; max-width:100% !important;
+  }
+  #pluginFloatingModal:not(.is-action-overlay) .rs-pfm-stage [x-libra-book-dock="menu"] {
+    display:none !important;
+  }
   body.asset-hide #pluginFloatingModal:not(.is-action-overlay) img { display:none !important; }
   body.asset-blur #pluginFloatingModal:not(.is-action-overlay) img { filter:blur(14px); }
   #pluginFloatingModal.is-action-overlay { padding:14px; }
@@ -2116,6 +2140,7 @@
 <div id="pluginContainerModal" style="display:none;" role="dialog" aria-modal="true" aria-label="플러그인 화면"></div>
 <div id="pluginFloatingModal" style="display:none;" role="dialog" aria-modal="true" aria-label="플러그인 플로팅 컨트롤"></div>
 <div id="chatPinnedPluginCtrl" class="rs-chat-pinned-float" style="display:none;" aria-label="플러그인 플로팅 컨트롤"></div>
+<div id="pluginViewportLayer" class="rs-plugin-viewport-layer" style="display:none;" aria-label="플러그인 플로팅 위젯"></div>
 <div id="sceneCtrlModal" style="display:none;" role="dialog" aria-modal="true" aria-label="장면·삽화 제어함"></div>
 <div id="oocDrawerModal" style="display:none;" role="dialog" aria-modal="true" aria-label="OOC 보관함"></div>
 <div id="thumbPickerModal" style="display:none;" role="dialog" aria-modal="true" aria-label="봇 썸네일 변경"></div>
@@ -3107,6 +3132,7 @@
   let latestPluginFloatingUi = { rev: '', buttons: [], rootWidgets: [] };
   let lastFloatingModalSig = '';
   let lastChatFloatingSig = '';
+  let lastViewportFloatingSig = '';
   let chatFloatingPrimeKey = '';
   let chatFloatingPriming = false;
   let chatFloatingPrimeAttempts = 0;
@@ -13932,19 +13958,19 @@
       const label = (plg && plg.displayName) || pluginName;
       modal.innerHTML =
         '<div class="plg-ctr-shell">' +
-          '<iframe id="pluginContainerFrame" title="' + esc(label) + '" sandbox="allow-scripts allow-forms allow-modals allow-popups"></iframe>' +
-          '<div id="pluginContainerLoading" class="plg-ctr-loading">' + esc(label) + ' 화면을 여는 중...</div>' +
+          '<iframe id="pluginContainerFrame" title="' + esc(label) + '" allowtransparency="true" sandbox="allow-scripts allow-forms allow-modals allow-popups"></iframe>' +
+          '<div id="pluginContainerLoading" class="plg-ctr-loading"><span>' + esc(label) + ' 화면을 여는 중...</span></div>' +
           '<button type="button" class="plg-ctr-close" data-plg-ctr-close="1" aria-label="플러그인 화면 닫기" title="닫기">✕</button>' +
         '</div>';
       modal.style.display = 'block';
       document.body.classList.add('plg-ctr-open');
       const frame = document.getElementById('pluginContainerFrame');
       try {
-        const isNight = /night|midnight|dark|claude/i.test(uiPref.theme || '');
-        const viewerKey = pluginName + '|' + (isNight ? 'dark' : 'light');
+        const parentScheme = String(getComputedStyle(document.documentElement).colorScheme || '').includes('dark') ? 'dark' : 'light';
+        const viewerKey = pluginName + '|' + parentScheme + '|transparent';
         let viewerRes = pluginContainerViewerCache.get(viewerKey);
         if (!viewerRes) {
-          viewerRes = await api('/api/plugins/live-gui-srcdoc?name=' + encodeURIComponent(pluginName) + '&theme=' + (isNight ? 'dark' : 'light'));
+          viewerRes = await api('/api/plugins/live-gui-srcdoc?name=' + encodeURIComponent(pluginName) + '&theme=' + parentScheme + '&transparent=1');
           if (viewerRes && viewerRes.srcdoc) pluginContainerViewerCache.set(viewerKey, viewerRes);
         }
         if (!pluginContainerState.open || pluginContainerState.pluginName !== pluginName) return;
@@ -15323,15 +15349,108 @@
     return { hostEl: targetBubble, inBubble: true, inFooterRow: false };
   }
 
+  function isViewportFixedRootWidget(w) {
+    const html = String((w && w.html) || '');
+    if (!html) return false;
+    if (/x-libra-book-dock|id\s*=\s*["']libra-book-dock-(?:root|menu)["']/i.test(html)) {
+      return true;
+    }
+    if (/x-am-root-host|data-am-count-region|data-am-toast-region|x-risu-am-generation-count|x-risu-am-runtime-toast-stack/i.test(html)) {
+      return false;
+    }
+    return /position\s*:\s*fixed/i.test(html);
+  }
+
+  function alignAnchoredPluginPopovers(layer) {
+    if (!layer || layer.style.display === 'none') return;
+    const bar = layer.querySelector('[x-libra-book-dock="root"], #libra-book-dock-root');
+    const menu = layer.querySelector('[x-libra-book-dock="menu"], #libra-book-dock-menu');
+    if (!bar || !menu) return;
+    const barRect = bar.getBoundingClientRect();
+    if (!barRect || (barRect.width <= 0 && barRect.height <= 0)) return;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const gap = 6;
+    const pad = 8;
+    const edge = menu.getAttribute('x-lbd-edge') || bar.getAttribute('x-lbd-edge') || 'right';
+
+    let left = pad;
+    let top = pad;
+    let menuW = Math.min(340, Math.max(200, vw - pad * 2));
+    let maxHeight = Math.max(180, vh - pad * 2);
+
+    if (edge === 'top') {
+      top = Math.min(vh - pad - 120, Math.round(barRect.bottom + gap));
+      maxHeight = Math.max(160, Math.round(vh - top - pad));
+      menuW = Math.min(340, Math.max(200, vw - pad * 2));
+      left = Math.max(pad, Math.min(vw - pad - menuW, Math.round(barRect.left + (barRect.width - menuW) / 2)));
+    } else if (edge === 'left') {
+      left = Math.round(barRect.right + gap);
+      const maxW = Math.max(200, vw - left - pad);
+      menuW = Math.min(340, maxW);
+      if (left + menuW > vw - pad) left = Math.max(pad, vw - pad - menuW);
+      menu.style.width = menuW + 'px';
+      menu.style.maxHeight = maxHeight + 'px';
+      const mRect = menu.getBoundingClientRect();
+      const menuH = Math.min(mRect.height > 0 ? mRect.height : maxHeight, maxHeight);
+      top = Math.max(pad, Math.min(vh - pad - menuH, Math.round(barRect.top + (barRect.height - menuH) / 2)));
+    } else {
+      const rightLimit = Math.round(barRect.left - gap);
+      const maxW = Math.max(200, rightLimit - pad);
+      menuW = Math.min(340, maxW);
+      left = Math.max(pad, rightLimit - menuW);
+      menu.style.width = menuW + 'px';
+      menu.style.maxHeight = maxHeight + 'px';
+      const mRect = menu.getBoundingClientRect();
+      const menuH = Math.min(mRect.height > 0 ? mRect.height : maxHeight, maxHeight);
+      top = Math.max(pad, Math.min(vh - pad - menuH, Math.round(barRect.top + (barRect.height - menuH) / 2)));
+    }
+
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+    menu.style.right = 'auto';
+    menu.style.bottom = 'auto';
+    menu.style.transform = 'none';
+    menu.style.width = menuW + 'px';
+    menu.style.maxHeight = maxHeight + 'px';
+  }
+
   function renderChatFloatingControls(force = false) {
     const snap = (lastState && lastState.snapshot) || {};
     const canShow = Boolean(uiPref.floatingOnChat && currentTab === 'chat' && typeof snap.charIndex === 'number' && snap.charIndex >= 0);
     const widgets = (latestPluginFloatingUi && Array.isArray(latestPluginFloatingUi.rootWidgets)) ? latestPluginFloatingUi.rootWidgets : [];
     if (canShow && !widgets.length) primeChatFloatingWidgetsIfNeeded();
 
+    const viewportWidgets = [];
+    const dockWidgets = [];
+    for (const w of widgets) {
+      if (isViewportFixedRootWidget(w)) viewportWidgets.push(w);
+      else dockWidgets.push(w);
+    }
+
+    const vpLayer = document.getElementById('pluginViewportLayer');
+    if (vpLayer) {
+      if (!canShow || !viewportWidgets.length) {
+        if (vpLayer.style.display !== 'none' || vpLayer.innerHTML !== '') {
+          vpLayer.style.display = 'none';
+          vpLayer.innerHTML = '';
+        }
+        lastViewportFloatingSig = '';
+      } else {
+        const vpSig = JSON.stringify([latestPluginFloatingUi.rev || '', viewportWidgets.length, uiPref.assetMode]);
+        if (force || vpSig !== lastViewportFloatingSig || vpLayer.style.display !== 'block') {
+          lastViewportFloatingSig = vpSig;
+          vpLayer.innerHTML = viewportWidgets.map((w) => buildPluginRootStageHtml(w, snap)).join('');
+          vpLayer.style.display = 'block';
+          alignAnchoredPluginPopovers(vpLayer);
+          requestAnimationFrame(() => alignAnchoredPluginPopovers(vpLayer));
+        }
+      }
+    }
+
     const pinnedEl = document.getElementById('chatPinnedPluginCtrl');
     const oldInline = document.getElementById('chatEndPluginCtrl');
-    if (!canShow || !widgets.length) {
+    if (!canShow || !dockWidgets.length) {
       if (pinnedEl && (pinnedEl.style.display !== 'none' || pinnedEl.innerHTML !== '')) {
         pinnedEl.style.display = 'none';
         pinnedEl.innerHTML = '';
@@ -15354,12 +15473,12 @@
       }
       const { hostEl, inBubble, inFooterRow } = resolveChatEndFloatHost();
       if (!hostEl) return;
-      const sig = JSON.stringify([latestPluginFloatingUi.rev || '', widgets.length, uiPref.assetMode, place, align, ox, oy, isBookMode() ? 1 : 0, inBubble ? 1 : 0, inFooterRow ? 1 : 0]);
+      const sig = JSON.stringify([latestPluginFloatingUi.rev || '', dockWidgets.length, uiPref.assetMode, place, align, ox, oy, isBookMode() ? 1 : 0, inBubble ? 1 : 0, inFooterRow ? 1 : 0]);
       if (!force && sig === lastChatFloatingSig && oldInline && oldInline.parentElement === hostEl && !oldInline.nextElementSibling) {
         return;
       }
       lastChatFloatingSig = sig;
-      const innerHtml = widgets.map((w) => (
+      const innerHtml = dockWidgets.map((w) => (
         '<div class="rs-chat-float-row">' + buildPluginRootStageHtml(w, snap) + '</div>'
       )).join('');
       const el = oldInline || document.createElement('div');
@@ -15378,10 +15497,10 @@
 
     if (oldInline) oldInline.remove();
     if (!pinnedEl) return;
-    const sig = JSON.stringify([latestPluginFloatingUi.rev || '', widgets.length, uiPref.assetMode, place, align, ox, oy]);
+    const sig = JSON.stringify([latestPluginFloatingUi.rev || '', dockWidgets.length, uiPref.assetMode, place, align, ox, oy]);
     if (!force && sig === lastChatFloatingSig && pinnedEl.style.display === 'flex') return;
     lastChatFloatingSig = sig;
-    const innerHtml = widgets.map((w) => (
+    const innerHtml = dockWidgets.map((w) => (
       '<div class="rs-chat-float-row">' + buildPluginRootStageHtml(w, snap) + '</div>'
     )).join('');
     pinnedEl.className = 'rs-chat-pinned-float place-' + place;
@@ -15500,7 +15619,7 @@
   // pointermove / pointerup on the root document, then they store the new position. The
   // mirrored widget follows the pointer locally; on release the finished gesture is replayed
   // in the backend VM so the plugin moves and saves its widget exactly as in RisuAI.
-  const PLUGIN_WIDGET_STAGE_SEL = '#chatEndPluginCtrl [data-rs-rw-plugin], #chatPinnedPluginCtrl [data-rs-rw-plugin]';
+  const PLUGIN_WIDGET_STAGE_SEL = '#chatEndPluginCtrl [data-rs-rw-plugin], #chatPinnedPluginCtrl [data-rs-rw-plugin], #pluginViewportLayer [data-rs-rw-plugin]';
   const pluginWidgetDrag = { active: null, suppressClickUntil: 0 };
 
   function findFixedPluginWidget(target, stage) {
@@ -15579,7 +15698,7 @@
         latestPluginFloatingUi = mergeNextPluginFloatingUi(res.pluginFloatingUi);
         renderChatFloatingControls(true);
       }
-      if (!res || !res.matchedLive) d.widget.style.translate = '';
+      d.widget.style.translate = '';
     } catch (err) {
       d.widget.style.translate = '';
       toast('위젯 이동 실패: ' + (err && err.message ? err.message : '오류'));
@@ -15742,6 +15861,23 @@
       };
     }
     bindPluginRootStageEvents(document.getElementById('chatPinnedPluginCtrl'));
+    bindPluginRootStageEvents(document.getElementById('pluginViewportLayer'));
+    window.addEventListener('resize', () => {
+      const vpLayer = document.getElementById('pluginViewportLayer');
+      if (vpLayer && vpLayer.style.display !== 'none') alignAnchoredPluginPopovers(vpLayer);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (pluginContainerState.open || pluginGuiState.open || isPluginFloatingModalOpen()) return;
+      const vpLayer = document.getElementById('pluginViewportLayer');
+      if (!vpLayer || vpLayer.style.display === 'none') return;
+      const menuCloseBtn = vpLayer.querySelector('[x-libra-book-dock="menu"] [x-lbd-part="menu-close"]');
+      const stage = menuCloseBtn && menuCloseBtn.closest ? menuCloseBtn.closest('[data-rs-rw-plugin]') : null;
+      if (menuCloseBtn && stage) {
+        e.preventDefault();
+        void sendPluginRootInteraction(menuCloseBtn, stage, 'click').catch(() => {});
+      }
+    });
     const modal = document.getElementById('pluginFloatingModal');
     if (!modal) return;
     modal.addEventListener('click', (e) => {

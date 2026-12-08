@@ -5527,10 +5527,11 @@ impl PluginAdapter {
         &self,
         plugin_name: &str,
         theme: &str,
+        transparent: bool,
     ) -> Option<Value> {
         let reg = self.registry.read().await;
         let entry = Self::get_plugin_entry_from_reg(&reg, plugin_name)?;
-        let srcdoc = build_live_gui_viewer_srcdoc(&entry.name, &entry.display_name, theme);
+        let srcdoc = build_live_gui_viewer_srcdoc(&entry.name, &entry.display_name, theme, transparent);
         Some(json!({
             "plugin": {
                 "name": entry.name,

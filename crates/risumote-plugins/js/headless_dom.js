@@ -1326,6 +1326,7 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             this._docOrder = 0;
             this._outerHTMLOverride = '';
             this._rect = { top: 16, left: 16, right: 240, bottom: 64, width: 224, height: 48 };
+            this._hasExplicitRect = false;
             this._value = '';
             this._hasExplicitValue = false;
             this.scrollTop = 0;
@@ -2632,20 +2633,250 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             if (this.hasAttribute('data-am-floating-viewport')) {
                 return { top: 0, left: 0, right: 1024, bottom: 900, width: 1024, height: 900 };
             }
+            if (this._hasExplicitRect) {
+                return { ...this._rect };
+            }
+            const est = estimateElementRect(this, body?._rect);
+            if (est) return est;
             return { ...this._rect };
         }
     }
 
+    function parseInlineStyleDecls(raw) {
+        const out = {};
+        if (!raw) return out;
+        for (const decl of String(raw).split(';')) {
+            const idx = decl.indexOf(':');
+            if (idx <= 0) continue;
+            const k = decl.slice(0, idx).trim().toLowerCase();
+            const v = decl.slice(idx + 1).trim();
+            if (k) out[k] = v;
+        }
+        return out;
+    }
+
+    function evalCssExpr(expr, pctBase) {
+        if (!expr) return null;
+        let s = String(expr).trim();
+        if (!s || s === 'auto' || s === 'none' || s === 'normal') return null;
+        s = s.replace(/env\([^)]*\)/gi, '0px');
+        if (/^calc\(/i.test(s) && s.endsWith(')')) {
+            s = s.slice(5, -1);
+        }
+        let pos = 0;
+        const skipWs = () => {
+            while (pos < s.length && /\s/.test(s[pos])) pos += 1;
+        };
+        const parsePrimary = () => {
+            skipWs();
+            if (pos >= s.length) return NaN;
+            if (s[pos] === '(') {
+                pos += 1;
+                const val = parseAddSub();
+                skipWs();
+                if (s[pos] === ')') pos += 1;
+                return val;
+            }
+            if (s[pos] === '+' || s[pos] === '-') {
+                const sign = s[pos] === '-' ? -1 : 1;
+                pos += 1;
+                return sign * parsePrimary();
+            }
+            const m = s.slice(pos).match(/^(\d+(?:\.\d+)?|\.\d+)(px|%)?/i);
+            if (!m) return NaN;
+            pos += m[0].length;
+            const num = Number(m[1]);
+            const unit = (m[2] || '').toLowerCase();
+            if (unit === '%') return (pctBase * num) / 100;
+            return num;
+        };
+        const parseMulDiv = () => {
+            let left = parsePrimary();
+            while (pos < s.length) {
+                skipWs();
+                const ch = s[pos];
+                if (ch !== '*' && ch !== '/') break;
+                pos += 1;
+                const right = parsePrimary();
+                left = ch === '*' ? left * right : (right === 0 ? NaN : left / right);
+            }
+            return left;
+        };
+        const parseAddSub = () => {
+            let left = parseMulDiv();
+            while (pos < s.length) {
+                skipWs();
+                const ch = s[pos];
+                if (ch !== '+' && ch !== '-') break;
+                pos += 1;
+                const right = parseMulDiv();
+                left = ch === '+' ? left + right : left - right;
+            }
+            return left;
+        };
+        const res = parseAddSub();
+        skipWs();
+        if (pos !== s.length || !Number.isFinite(res)) return null;
+        return res;
+    }
+
+    function parsePxFour(raw) {
+        const out = [0, 0, 0, 0];
+        if (!raw) return out;
+        const parts = String(raw).trim().split(/\s+/).map((p) => evalCssExpr(p, 0));
+        if (parts.some((v) => v === null)) return out;
+        if (parts.length === 1) return [parts[0], parts[0], parts[0], parts[0]];
+        if (parts.length === 2) return [parts[0], parts[1], parts[0], parts[1]];
+        if (parts.length === 3) return [parts[0], parts[1], parts[2], parts[1]];
+        return [parts[0], parts[1], parts[2], parts[3]];
+    }
+
+    function parseBorderWidthPx(val) {
+        if (!val) return 0;
+        const s = String(val).trim().toLowerCase();
+        if (s === '0' || s === 'none' || s.startsWith('0 ')) return 0;
+        const m = s.match(/(\d+(?:\.\d+)?)px/);
+        return m ? Number(m[1]) : 0;
+    }
+
+    function parseBoxEdges(st) {
+        const pad = parsePxFour(st.padding);
+        const pt = evalCssExpr(st['padding-top'], 0);
+        const pr = evalCssExpr(st['padding-right'], 0);
+        const pb = evalCssExpr(st['padding-bottom'], 0);
+        const pl = evalCssExpr(st['padding-left'], 0);
+        const bAll = parseBorderWidthPx(st.border ?? st['border-width']);
+        const bt = st['border-top'] !== undefined ? parseBorderWidthPx(st['border-top']) : bAll;
+        const br = st['border-right'] !== undefined ? parseBorderWidthPx(st['border-right']) : bAll;
+        const bb = st['border-bottom'] !== undefined ? parseBorderWidthPx(st['border-bottom']) : bAll;
+        const bl = st['border-left'] !== undefined ? parseBorderWidthPx(st['border-left']) : bAll;
+        return {
+            top: (pt ?? pad[0]) + bt,
+            right: (pr ?? pad[1]) + br,
+            bottom: (pb ?? pad[2]) + bb,
+            left: (pl ?? pad[3]) + bl,
+        };
+    }
+
+    function readElStyleDecls(el) {
+        const raw = (el.attributes && el.attributes.get('style')) || el._styleRaw || '';
+        const out = parseInlineStyleDecls(raw);
+        if (el._styleMap) {
+            for (const [k, v] of Object.entries(el._styleMap)) {
+                if (v !== undefined && v !== null && v !== '') {
+                    out[String(k).toLowerCase()] = String(v);
+                }
+            }
+        }
+        return out;
+    }
+
+    function estimateChildBoxSize(el, depth = 0) {
+        if (!el || el.nodeType !== 1) return { w: 0, h: 0 };
+        const st = readElStyleDecls(el);
+        const wExp = evalCssExpr(st.width, 0);
+        const hExp = evalCssExpr(st.height, 0);
+        if (wExp !== null && hExp !== null) {
+            return { w: Math.max(0, wExp), h: Math.max(0, hExp) };
+        }
+        const edges = parseBoxEdges(st);
+        const kids = el.children || [];
+        if (depth < 2 && kids.length > 0 && String(st.display || '').includes('flex')) {
+            const isCol = String(st['flex-direction'] || '').toLowerCase() === 'column';
+            const gap = evalCssExpr(st.gap, 0) ?? 0;
+            let sumW = 0;
+            let sumH = 0;
+            let maxW = 0;
+            let maxH = 0;
+            for (const ch of kids) {
+                const sz = estimateChildBoxSize(ch, depth + 1);
+                sumW += sz.w;
+                sumH += sz.h;
+                if (sz.w > maxW) maxW = sz.w;
+                if (sz.h > maxH) maxH = sz.h;
+            }
+            const gTotal = Math.max(0, kids.length - 1) * gap;
+            return {
+                w: wExp ?? ((isCol ? maxW : sumW + gTotal) + edges.left + edges.right),
+                h: hExp ?? ((isCol ? sumH + gTotal : maxH) + edges.top + edges.bottom),
+            };
+        }
+        const txt = String(el.textContent || '').trim();
+        const fontPx = evalCssExpr(st['font-size'], 0) ?? 12;
+        const estTextW = txt ? Math.min(180, Math.max(14, txt.length * (fontPx * 0.75))) : 16;
+        const estTextH = Math.max(14, Math.round(fontPx * 1.2));
+        return {
+            w: wExp ?? (estTextW + edges.left + edges.right),
+            h: hExp ?? (estTextH + edges.top + edges.bottom),
+        };
+    }
+
+    function parseTranslateOffset(transformStr, elW, elH) {
+        let tx = 0;
+        let ty = 0;
+        if (!transformStr) return { tx, ty };
+        const m = String(transformStr).match(/translate(?:3d)?\(([^)]+)\)/i);
+        if (!m) return { tx, ty };
+        const parts = m[1].split(',').map((p) => p.trim());
+        if (parts[0]) {
+            const vx = evalCssExpr(parts[0], elW);
+            if (vx !== null) tx = vx;
+        }
+        if (parts[1]) {
+            const vy = evalCssExpr(parts[1], elH);
+            if (vy !== null) ty = vy;
+        }
+        return { tx, ty };
+    }
+
+    function estimateElementRect(el, vpRect) {
+        const st = readElStyleDecls(el);
+        if (!Object.keys(st).length) return null;
+        const pos = String(st.position || '').toLowerCase();
+        const vpW = (vpRect && Number(vpRect.width)) || 1024;
+        const vpH = (vpRect && Number(vpRect.height)) || 900;
+        const wExp = evalCssExpr(st.width, vpW);
+        const hExp = evalCssExpr(st.height, vpH);
+        const isFixed = pos === 'fixed';
+        if (!isFixed && wExp === null && hExp === null) return null;
+        let w = wExp;
+        let h = hExp;
+        if (w === null || h === null) {
+            const sz = estimateChildBoxSize(el, 0);
+            if (w === null) w = sz.w || el._rect.width;
+            if (h === null) h = sz.h || el._rect.height;
+        }
+        const { tx, ty } = parseTranslateOffset(st.transform, w, h);
+        let left = evalCssExpr(st.left, vpW);
+        if (left === null) {
+            const right = evalCssExpr(st.right, vpW);
+            left = right !== null ? vpW - right - w : el._rect.left;
+        }
+        let top = evalCssExpr(st.top, vpH);
+        if (top === null) {
+            const bottom = evalCssExpr(st.bottom, vpH);
+            top = bottom !== null ? vpH - bottom - h : el._rect.top;
+        }
+        left = Math.round((left + tx) * 100) / 100;
+        top = Math.round((top + ty) * 100) / 100;
+        w = Math.round(Math.max(0, w) * 100) / 100;
+        h = Math.round(Math.max(0, h) * 100) / 100;
+        return { top, left, right: left + w, bottom: top + h, width: w, height: h };
+    }
+
     const documentElement = new MockElement('html');
     documentElement._rect = { top: 0, left: 0, right: 1024, bottom: 900, width: 1024, height: 900 };
+    documentElement._hasExplicitRect = true;
     indexElementSelf(documentElement);
 
     const head = new MockElement('head');
     const body = new MockElement('body');
     body._rect = { top: 0, left: 0, right: 1024, bottom: 900, width: 1024, height: 900 };
+    body._hasExplicitRect = true;
     const chatScreen = new MockElement('div');
     chatScreen.className = 'default-chat-screen rs-chat-surface';
     chatScreen._rect = { top: 0, left: 0, right: 1024, bottom: 900, width: 1024, height: 900 };
+    chatScreen._hasExplicitRect = true;
     // A plugin's own iframe document (RisuAI API v3 `document`) has no chat screen;
     // only the RisuAI root document (getRootDocument) hosts `.default-chat-screen`.
     if (withChatScreen) body.appendChild(chatScreen);
@@ -2823,8 +3054,10 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             && rawTarget !== documentElement
         );
         const savedRect = isolateRect && rawTarget._rect ? { ...rawTarget._rect } : null;
+        const savedExplicitRect = isolateRect ? Boolean(rawTarget._hasExplicitRect) : false;
         if (isolateRect) {
             rawTarget._rect = { top: 14000, left: 400, right: 448, bottom: 14048, width: 48, height: 48 };
+            rawTarget._hasExplicitRect = true;
         }
         let clickX = isolateRect ? 424 : Number(x);
         let clickY = isolateRect ? 14024 : Number(y);
@@ -2910,7 +3143,10 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             return true;
         } finally {
             activePressEl = null;
-            if (isolateRect && savedRect) rawTarget._rect = savedRect;
+            if (isolateRect && savedRect) {
+                rawTarget._rect = savedRect;
+                rawTarget._hasExplicitRect = savedExplicitRect;
+            }
         }
     }
 
@@ -2960,7 +3196,9 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         if (!(w >= 200 && w <= 8192 && h >= 200 && h <= 8192)) return;
         const rect = { top: 0, left: 0, right: w, bottom: h, width: w, height: h };
         documentElement._rect = { ...rect };
+        documentElement._hasExplicitRect = true;
         body._rect = { ...rect };
+        body._hasExplicitRect = true;
     }
 
     async function dispatchKeyboard(targetEl, type = 'keydown', init = {}) {
@@ -3199,6 +3437,7 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             }
         }
         el._rect = { top: 14000, left: 400, right: 448, bottom: 14048, width: 48, height: 48 };
+        el._hasExplicitRect = true;
         if (
             el.hasAttribute('data-am-illustration-action')
             || el.hasAttribute('data-am-illustration-revision-action')
@@ -3256,6 +3495,7 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
                 const rowRect = { top: 100 + i * 120, left: 16, right: 960, bottom: 100 + i * 120 + 96, width: 944, height: 96 };
                 if (row && row._rsSourceSig === sig && row.getAttribute('data-chat-index') === String(mIdx)) {
                     row._rect = rowRect;
+                    row._hasExplicitRect = true;
                     nextRows.push(row);
                     continue;
                 }
@@ -3270,6 +3510,7 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
                 row._rsSourceSig = sig;
                 row._rsBodyMutated = false;
                 row._rect = rowRect;
+                row._hasExplicitRect = true;
                 let textEl = row.querySelector('.chattext');
                 if (!textEl) {
                     row._clearChildNodes();
@@ -4777,6 +5018,22 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         }
         return false;
     }
+    function isInlineFloatingWidgetElement(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.hasAttribute('x-libra-book-dock') || el.id === 'libra-book-dock-root' || el.id === 'libra-book-dock-menu') {
+            return true;
+        }
+        if (isExplicitModalElement(el)) return false;
+        const stAttr = (el.attributes && el.attributes.get('style')) || '';
+        if (!/position\s*:\s*fixed/i.test(stAttr)) return false;
+        const hasInsetZero = /inset\s*:\s*0(?:px|%|rem|em)?(?:\s|;|$)/i.test(stAttr);
+        const hasFullBounds = /(?:^|;)\s*top\s*:\s*0/i.test(stAttr)
+            && /(?:^|;)\s*bottom\s*:\s*0/i.test(stAttr)
+            && /(?:^|;)\s*left\s*:\s*0/i.test(stAttr)
+            && /(?:^|;)\s*right\s*:\s*0/i.test(stAttr);
+        const hasFullSize = /width\s*:\s*100(?:%|vw)/i.test(stAttr) && /height\s*:\s*100(?:%|vh|dvh)/i.test(stAttr);
+        return !(hasInsetZero || hasFullBounds || hasFullSize);
+    }
 
     function isExplicitModalElement(el) {
         if (!el || el.nodeType !== 1) return false;
@@ -4880,8 +5137,8 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
             if (!el || el === mockDom.chatScreen || el.tagName === 'STYLE' || el.tagName === 'SCRIPT') return;
             if (isNodeVisiblyHidden(el)) return;
             if (typeof el.hasAttribute === 'function' && el.hasAttribute('data-plugin-chat-panel')) return;
-            if (isPersistentToastOrBadge(el)) {
-                // Persistent floating bars/toasts stay inline; only explicit modal children inside them open overlays
+            if (isPersistentToastOrBadge(el) || isInlineFloatingWidgetElement(el)) {
+                // Persistent floating bars/toasts and compact fixed widgets stay inline; only explicit modal children inside them open overlays
                 for (const sub of el.children || []) {
                     collectModalDescendants(sub);
                 }
@@ -4987,6 +5244,7 @@ globalThis.__rsDomLib = {
   isNodeVisiblyHidden,
   hasVisibleContent,
   isPersistentToastOrBadge,
+  isInlineFloatingWidgetElement,
   isExplicitModalElement,
   describeOverlayElement,
   extractTriggerKeyFromElement,
