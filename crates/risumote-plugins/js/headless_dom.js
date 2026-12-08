@@ -4539,6 +4539,195 @@ function createHeadlessMockDom({ onToastText = null, onChatSurfaceMutated = null
         };
     }
 
+    const SURFACE_HOST_SHELL_SEG_RE = /^(?:html|body|:root|\.(?:default-chat-screen|chat-message-container|risu-chat|chattext|chat-width|prose|prose-invert))(?::(?!:)[a-zA-Z-]+(?:\([^)]*\))?)*(?=$|[\s>+~]|::)/i;
+    const SURFACE_PC_CHROME_SEG_RE = /^(?:\.z-1100|\.bg-darkbg|\.text-input-area|\.button-icon-tray|button\.text-textcolor2)(?:$|[\s.:#[>+~])/i;
+
+    function stripCssNegationPseudoForSurface(sel) {
+        const text = String(sel || '');
+        let out = '';
+        let i = 0;
+        let quote = '';
+        while (i < text.length) {
+            const c = text[i];
+            if (quote) {
+                out += c;
+                if (c === '\\' && i + 1 < text.length) { i++; out += text[i]; }
+                else if (c === quote) quote = '';
+                i++;
+                continue;
+            }
+            if (c === '"' || c === "'") { quote = c; out += c; i++; continue; }
+            if (text.slice(i, i + 5).toLowerCase() === ':not(') {
+                let depth = 1;
+                let q2 = '';
+                let j = i + 5;
+                for (; j < text.length && depth > 0; j++) {
+                    const ch = text[j];
+                    if (q2) {
+                        if (ch === '\\') { j++; continue; }
+                        if (ch === q2) q2 = '';
+                        continue;
+                    }
+                    if (ch === '"' || ch === "'") { q2 = ch; continue; }
+                    if (ch === '(') depth++;
+                    else if (ch === ')') depth--;
+                }
+                i = j;
+                continue;
+            }
+            out += c;
+            i++;
+        }
+        return out;
+    }
+
+    function hasPositivePluginSelectorForSurface(sel) {
+        return /[.#\[]/.test(stripCssNegationPseudoForSurface(sel));
+    }
+
+    function splitCssSelectorsForSurface(selText) {
+        const out = [];
+        let start = 0;
+        let pDepth = 0;
+        let bDepth = 0;
+        let quote = '';
+        const text = String(selText || '');
+        for (let i = 0; i < text.length; i++) {
+            const c = text[i];
+            if (quote) {
+                if (c === '\\') { i++; continue; }
+                if (c === quote) quote = '';
+                continue;
+            }
+            if (c === '"' || c === "'") { quote = c; continue; }
+            if (c === '(') pDepth++;
+            else if (c === ')' && pDepth > 0) pDepth--;
+            else if (c === '[') bDepth++;
+            else if (c === ']' && bDepth > 0) bDepth--;
+            else if (c === ',' && pDepth === 0 && bDepth === 0) {
+                out.push(text.slice(start, i));
+                start = i + 1;
+            }
+        }
+        out.push(text.slice(start));
+        return out;
+    }
+
+    function isPcShellOnlySelector(rawSel) {
+        let cur = String(rawSel || '').trim();
+        if (!cur) return true;
+        let strippedHostShell = false;
+        let lastComb = '';
+        while (cur) {
+            const m = cur.match(SURFACE_HOST_SHELL_SEG_RE);
+            if (!m) break;
+            strippedHostShell = true;
+            const rest = cur.slice(m[0].length);
+            if (!rest) { cur = ''; break; }
+            if (rest.startsWith('::')) { cur = rest; break; }
+            const combMatch = rest.match(/^\s*([>+~])\s*|\s+/);
+            if (!combMatch) break;
+            lastComb = combMatch[1] || ' ';
+            cur = rest.slice(combMatch[0].length).trim();
+        }
+        if (!cur || cur.startsWith('::')) return true;
+        if (strippedHostShell && lastComb === '>') {
+            const firstCompound = cur.split(/[\s>+~]/)[0] || '';
+            if (!hasPositivePluginSelectorForSurface(firstCompound)) return true;
+        }
+        if (!hasPositivePluginSelectorForSurface(cur)) return true;
+        if (SURFACE_PC_CHROME_SEG_RE.test(cur)) return true;
+        return false;
+    }
+
+    function inspectChatSurfaceStylesheet(css) {
+        const clean = String(css || '').replace(/\/\*[\s\S]*?\*\//g, '');
+        let totalRuleSels = 0;
+        let nonShellRuleSels = 0;
+        let hasImport = false;
+        let start = 0;
+        let pDepth = 0;
+        let quote = '';
+        for (let i = 0; i < clean.length; i++) {
+            const c = clean[i];
+            if (quote) {
+                if (c === '\\') { i++; continue; }
+                if (c === quote) quote = '';
+                continue;
+            }
+            if (c === '"' || c === "'") { quote = c; continue; }
+            if (c === '(') { pDepth++; continue; }
+            if (c === ')' && pDepth > 0) { pDepth--; continue; }
+            if (c === ';' && pDepth === 0) {
+                const stmt = clean.slice(start, i + 1).trim();
+                if (/^@import\b/i.test(stmt)) hasImport = true;
+                start = i + 1;
+                continue;
+            }
+            if (c === '{') {
+                const header = clean.slice(start, i).trim();
+                let depth = 1;
+                let q2 = '';
+                let j = i + 1;
+                for (; j < clean.length && depth > 0; j++) {
+                    const ch = clean[j];
+                    if (q2) {
+                        if (ch === '\\') { j++; continue; }
+                        if (ch === q2) q2 = '';
+                        continue;
+                    }
+                    if (ch === '"' || ch === "'") { q2 = ch; continue; }
+                    if (ch === '{') depth++;
+                    else if (ch === '}') depth--;
+                }
+                const body = clean.slice(i + 1, Math.max(i + 1, j - 1));
+                i = j - 1;
+                start = j;
+                pDepth = 0;
+                if (!header) continue;
+                if (/^@(?:keyframes|-webkit-keyframes|font-face|property|counter-style|page)\b/i.test(header)) {
+                    continue;
+                }
+                if (/^@(?:media|supports|layer|container|document)\b/i.test(header)) {
+                    const sub = inspectChatSurfaceStylesheet(body);
+                    totalRuleSels += sub.totalRuleSels;
+                    nonShellRuleSels += sub.nonShellRuleSels;
+                    if (sub.hasImport) hasImport = true;
+                } else if (!header.startsWith('@')) {
+                    for (const rawSel of splitCssSelectorsForSurface(header)) {
+                        if (!rawSel || !rawSel.trim()) continue;
+                        totalRuleSels += 1;
+                        if (!isPcShellOnlySelector(rawSel)) nonShellRuleSels += 1;
+                    }
+                }
+            }
+        }
+        return { totalRuleSels, nonShellRuleSels, hasImport };
+    }
+
+    function collectChatSurfaceStyles(mockDom) {
+        const rawStyles = collectMockDomStyles(mockDom);
+        if (!rawStyles.length) return [];
+        const infos = rawStyles.map((css) => ({ css, info: inspectChatSurfaceStylesheet(css) }));
+        let droppedPcShellCount = 0;
+        let keptRuleBearingCount = 0;
+        for (const item of infos) {
+            if (item.info.totalRuleSels > 0 && item.info.nonShellRuleSels === 0) {
+                droppedPcShellCount += 1;
+            } else if (item.info.nonShellRuleSels > 0) {
+                keptRuleBearingCount += 1;
+            }
+        }
+        const dropOrphanImports = droppedPcShellCount > 0 && keptRuleBearingCount === 0;
+        const out = [];
+        for (const item of infos) {
+            if (item.info.totalRuleSels > 0 && item.info.nonShellRuleSels === 0) continue;
+            if (dropOrphanImports && item.info.totalRuleSels === 0 && item.info.hasImport) continue;
+            out.push(item.css);
+        }
+        return out;
+    }
+
     function collectMockDomStyles(mockDom) {
         const styles = [];
         const seen = new Set();
@@ -4794,6 +4983,7 @@ globalThis.__rsDomLib = {
   createHeadlessMockDom,
   buildSandboxDomGlobals,
   collectMockDomStyles,
+  collectChatSurfaceStyles,
   isNodeVisiblyHidden,
   hasVisibleContent,
   isPersistentToastOrBadge,

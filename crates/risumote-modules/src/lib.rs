@@ -10,9 +10,9 @@ pub mod types;
 
 pub use adapter::ModuleAdapter;
 pub use regex_scripts::{
-    apply_toggle_syntax_defaults, assign_both_toggle_keys, build_asset_path_index,
-    collect_trigger_lua_entries, estimate_token_count, lua_options_val_to_array,
-    normalize_prompt_messages_from_lua, run_regex_scripts,
+    apply_leave_preset_display_compat, apply_toggle_syntax_defaults, assign_both_toggle_keys,
+    build_asset_path_index, collect_trigger_lua_entries, estimate_token_count,
+    lua_options_val_to_array, normalize_prompt_messages_from_lua, run_regex_scripts,
 };
 pub use types::{
     BoxFuture, DisplayLuaResult, InteractionOptions, InteractionResult, ManualTriggerOptions,

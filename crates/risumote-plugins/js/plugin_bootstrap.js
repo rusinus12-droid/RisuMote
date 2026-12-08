@@ -924,7 +924,7 @@
           footersByChatId: proj.footersByChatId,
           footersByIndex: proj.footersByIndex,
           bodyHtmlByChatId: proj.bodyHtmlByChatId,
-          styles: domLib.collectMockDomStyles(sharedMockDom),
+          styles: domLib.collectChatSurfaceStyles(sharedMockDom),
         };
       }
       case 'extractChatSurface': {
@@ -938,7 +938,7 @@
           footersByChatId: proj.footersByChatId,
           footersByIndex: proj.footersByIndex,
           bodyHtmlByChatId: proj.bodyHtmlByChatId,
-          styles: domLib.collectMockDomStyles(sharedMockDom),
+          styles: domLib.collectChatSurfaceStyles(sharedMockDom),
         };
       }
       case 'extractOverlayBlocks': {

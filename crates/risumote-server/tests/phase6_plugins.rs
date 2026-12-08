@@ -1350,9 +1350,19 @@ async fn plugin_runvar_surface_styles_and_ooc_plugin_hooks() {
 (async () => {
   const doc = await risuai.getRootDocument();
   const st = await doc.createElement('style');
-  await st.setInnerHTML('.am-test-surface { color: red; }');
+  await st.setInnerHTML('.am-test-surface { color: red; }\n.risu-chat .chattext .x-risu-am-illustration-footer { display: flex; }');
   const head = await doc.querySelector('head');
   if (head) await head.appendChild(st);
+
+  const shellSt = await doc.createElement('style');
+  await shellSt.setInnerHTML([
+    '.default-chat-screen { background-color: #1b141c !important; }',
+    '.default-chat-screen .risu-chat { background: rgba(39, 27, 41, 0.88) !important; }',
+    '.default-chat-screen .chattext { color: #f6eaf4; }',
+    'body .chattext :where(p, div, span):not(.material-icons) { font-family: inherit; }',
+    '.default-chat-screen > div:first-child .text-input-area { border: none; }',
+  ].join('\n'));
+  if (head) await head.appendChild(shellSt);
 
   const screen = await doc.querySelector('.chat-width');
   const obs = await risuai.createMutationObserver(() => {});
@@ -1385,6 +1395,38 @@ async fn plugin_runvar_surface_styles_and_ooc_plugin_hooks() {
         .unwrap();
     assert_eq!(up_res["ok"], true);
 
+    let theme_script = r#"
+//@name pc-theme-leak-tester
+//@api 3.0
+//@version 1.0.0
+(async () => {
+  const doc = await risuai.getRootDocument();
+  const head = await doc.querySelector('head');
+  const impSt = await doc.createElement('style');
+  await impSt.setInnerHTML("@import url('https://example.invalid/pretendard.css');");
+  if (head) await head.appendChild(impSt);
+  const themeSt = await doc.createElement('style');
+  await themeSt.setInnerHTML([
+    '.default-chat-screen { background-color: #1b141c !important; }',
+    '.default-chat-screen .risu-chat { background: rgba(39, 27, 41, 0.88) !important; }',
+    '.default-chat-screen .chattext { color: #f6eaf4; }',
+    '.z-1100 > .bg-darkbg .text-gray-300 { color: #f6eaf4 !important; }',
+  ].join('\n'));
+  if (head) await head.appendChild(themeSt);
+})();
+"#;
+    let up_theme: Value = cli
+        .post(format!("{base}/api/plugins/upload"))
+        .header("x-risumote-token", token)
+        .json(&json!({ "filename": "pc-theme.js", "script": theme_script, "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up_theme["ok"], true);
+
     // 1) Re-poll to trigger rebuild_displayed_snapshot -> pluginSurfaceStyles + chatUuid populated
     poll_pc(&cli, &base, token).await;
     let st_after: Value = cli
@@ -1405,6 +1447,18 @@ async fn plugin_runvar_surface_styles_and_ooc_plugin_hooks() {
             .iter()
             .any(|s| s.as_str().is_some_and(|x| x.contains("am-test-surface"))),
         "expected injected surface stylesheet in pluginSurfaceStyles: {styles:?}"
+    );
+    assert!(
+        styles
+            .iter()
+            .any(|s| s.as_str().is_some_and(|x| x.contains("x-risu-am-illustration-footer"))),
+        "expected Asset Maid footer stylesheet in pluginSurfaceStyles: {styles:?}"
+    );
+    assert!(
+        !styles
+            .iter()
+            .any(|s| s.as_str().is_some_and(|x| x.contains("#1b141c") || x.contains("pretendard.css"))),
+        "PC shell theme styles and orphan @import must not leak into pluginSurfaceStyles: {styles:?}"
     );
 
     // 2) GUI RPC parseRisuChat(..., { runVar: true }) persists CBS variable writes + records journal commit

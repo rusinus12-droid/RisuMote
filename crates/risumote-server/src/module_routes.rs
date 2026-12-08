@@ -15,8 +15,9 @@ use risumote_media::{
     normalize_image_gen_config,
 };
 use risumote_modules::{
-    BoxFuture, InteractionOptions, ManualTriggerOptions, ModuleHost, ModuleImageRequest,
-    ModuleLlmRequest, ModuleLlmResponse, ToggleContext, TriggerNotice,
+    apply_leave_preset_display_compat, assign_both_toggle_keys, BoxFuture, InteractionOptions,
+    ManualTriggerOptions, ModuleHost, ModuleImageRequest, ModuleLlmRequest, ModuleLlmResponse,
+    ToggleContext, TriggerNotice,
 };
 use serde_json::{json, Map, Value};
 
@@ -537,6 +538,58 @@ pub async fn rebuild_displayed_snapshot(state: &Arc<AppState>, expected_seq: u64
     }
 
     let prepared = ensure_prepared_messages(&base_snap);
+    let mut leave_display_vars: HashMap<String, String> = HashMap::new();
+    if let Some(gt) = base_snap.get("globalToggleValues").and_then(Value::as_object) {
+        for (k, v) in gt {
+            if !k.is_empty() {
+                if let Some(s) = v.as_str() {
+                    assign_both_toggle_keys(&mut leave_display_vars, k, s);
+                } else if !v.is_null() {
+                    assign_both_toggle_keys(&mut leave_display_vars, k, &v.to_string());
+                }
+            }
+        }
+    }
+    if base_snap
+        .get("useLocallySetGlobalVariables")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        if let Some(lt) = base_snap.get("localToggleValues").and_then(Value::as_object) {
+            for (k, v) in lt {
+                if !k.is_empty() {
+                    if let Some(s) = v.as_str() {
+                        assign_both_toggle_keys(&mut leave_display_vars, k, s);
+                    } else if !v.is_null() {
+                        assign_both_toggle_keys(&mut leave_display_vars, k, &v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    {
+        let cfg = state.config.read().await;
+        for (k, v) in &cfg.remote_toggle_values {
+            if !k.is_empty() {
+                assign_both_toggle_keys(&mut leave_display_vars, k, v);
+            }
+        }
+    }
+    let has_leave_compat_tags = prepared.iter().any(|m| {
+        ["html", "raw"].iter().any(|field| {
+            m.get(*field)
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    let low = s.to_ascii_lowercase();
+                    low.contains("<thinking")
+                        || low.contains("<thought")
+                        || low.contains("<think")
+                        || low.contains("<statusdata")
+                        || low.contains("<ooc")
+                })
+        })
+    });
+
     let persona_name = resolve_active_persona_name(Some(&base_snap), &catalog);
     let lua_res = state
         .modules
@@ -546,7 +599,7 @@ pub async fn rebuild_displayed_snapshot(state: &Arc<AppState>, expected_seq: u64
     let has_surface = state.plugins.has_active_surface_plugins().await
         || state.plugins.has_enabled_plugins().await;
 
-    if lua_res.is_none() && !has_edit_display && !has_surface {
+    if lua_res.is_none() && !has_edit_display && !has_surface && !has_leave_compat_tags {
         return false;
     }
 
@@ -743,6 +796,9 @@ pub async fn rebuild_displayed_snapshot(state: &Arc<AppState>, expected_seq: u64
         } else {
             base_html
         };
+        if next_html.contains('<') {
+            next_html = apply_leave_preset_display_compat(&next_html, &leave_display_vars);
+        }
 
         let lower_check = next_html.to_ascii_lowercase();
         let has_asset_or_url = lower_check.contains("::")

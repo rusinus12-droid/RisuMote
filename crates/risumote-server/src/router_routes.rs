@@ -371,6 +371,7 @@ pub(crate) async fn post_router_config(
 
     let mut clear_tr_cache = false;
     let mut clear_tts_cache = false;
+    let mut remote_toggles_changed = false;
     {
         let mut cfg = state.config.write().await;
         if let Some(arr) = body.get("profiles").and_then(|v| v.as_array()) {
@@ -553,6 +554,7 @@ pub(crate) async fn post_router_config(
                     cfg.remote_toggle_values.insert(k.clone(), s);
                 }
             }
+            remote_toggles_changed = true;
         }
         if let Some(pts) = body.get("presetToggles").and_then(|v| v.as_array()) {
             let now = now_ms();
@@ -646,6 +648,9 @@ pub(crate) async fn post_router_config(
         state.sanitize_full_config_with_presets(&cfg, &presets)
     };
     state.persist_config().await;
+    if remote_toggles_changed {
+        crate::module_routes::schedule_surface_refresh(&state, 50, false);
+    }
     json_response(StatusCode::OK, sanitized, &headers)
 }
 

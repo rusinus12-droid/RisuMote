@@ -689,6 +689,7 @@
   }
   .leave-thought-box summary { cursor:pointer; font-weight:700; color:var(--text); }
   .leave-thought-body { margin-top:8px; white-space:pre-wrap; line-height:1.6; }
+  .rs-bot-html :is(thinking, thoughts, thought, think) { display:none !important; }
   .leave-hud-card {
     margin:12px 0 6px; padding:10px 14px; border-radius:12px;
     background:rgba(15,23,42,0.82); border:1px solid rgba(148,163,184,0.28);
@@ -3719,8 +3720,83 @@
     return out;
   }
 
-  function scopeBotCss(css, scopeSel = '.rs-bot-html') {
+  function stripCssNegationPseudo(sel) {
+    const text = String(sel || '');
+    let out = '';
+    let i = 0;
+    let quote = '';
+    while (i < text.length) {
+      const c = text[i];
+      if (quote) {
+        out += c;
+        if (c === '\\' && i + 1 < text.length) { i++; out += text[i]; }
+        else if (c === quote) quote = '';
+        i++;
+        continue;
+      }
+      if (c === '"' || c === "'") { quote = c; out += c; i++; continue; }
+      if (text.slice(i, i + 5).toLowerCase() === ':not(') {
+        let depth = 1;
+        let q2 = '';
+        let j = i + 5;
+        for (; j < text.length && depth > 0; j++) {
+          const ch = text[j];
+          if (q2) {
+            if (ch === '\\') { j++; continue; }
+            if (ch === q2) q2 = '';
+            continue;
+          }
+          if (ch === '"' || ch === "'") { q2 = ch; continue; }
+          if (ch === '(') depth++;
+          else if (ch === ')') depth--;
+        }
+        i = j;
+        continue;
+      }
+      out += c;
+      i++;
+    }
+    return out;
+  }
+
+  function hasPositivePluginSelector(sel) {
+    return /[.#\[]/.test(stripCssNegationPseudo(sel));
+  }
+
+  const PLUGIN_SURFACE_HOST_SEG_RE = /^(?:html|body|:root|\.(?:default-chat-screen|chat-message-container|risu-chat|chattext|chat-width|prose|prose-invert))(?::(?!:)[a-zA-Z-]+(?:\([^)]*\))?)*(?=$|[\s>+~]|::)/i;
+
+  function rewritePluginSurfaceSelector(rawSel, scopeSel) {
+    const s = String(rawSel || '').trim();
+    if (!s) return null;
+    if (s.indexOf(scopeSel) === 0 || s.indexOf('#bookBotOverlay') === 0) return s;
+    let cur = s;
+    let strippedHostShell = false;
+    let lastComb = '';
+    while (cur) {
+      const m = cur.match(PLUGIN_SURFACE_HOST_SEG_RE);
+      if (!m) break;
+      strippedHostShell = true;
+      const rest = cur.slice(m[0].length);
+      if (!rest) { cur = ''; break; }
+      if (rest.startsWith('::')) { cur = rest; break; }
+      const combMatch = rest.match(/^\s*([>+~])\s*|\s+/);
+      if (!combMatch) break;
+      lastComb = combMatch[1] || ' ';
+      cur = rest.slice(combMatch[0].length).trim();
+    }
+    if (!cur || cur.startsWith('::')) return null;
+    if (strippedHostShell && lastComb === '>') {
+      const firstCompound = cur.split(/[\s>+~]/)[0] || '';
+      if (!hasPositivePluginSelector(firstCompound)) return null;
+    }
+    if (!hasPositivePluginSelector(cur)) return null;
+    return scopeSel + ' ' + cur;
+  }
+
+  function scopeBotCss(css, scopeSel = '.rs-bot-html', opts = null) {
     const clean = String(css || '').replace(/\/\*[\s\S]*?\*\//g, '');
+    const isPluginSurface = Boolean(opts && opts.pluginSurface);
+    const isPluginWidget = Boolean(opts && opts.pluginWidget);
     let out = '';
     let start = 0;
     let pDepth = 0;
@@ -3765,7 +3841,8 @@
         if (/^@(?:keyframes|-webkit-keyframes|font-face|property|counter-style|page)\b/i.test(header)) {
           out += header + '{' + body + '}\n';
         } else if (/^@(?:media|supports|layer|container|document)\b/i.test(header)) {
-          out += header + '{\n' + scopeBotCss(body, scopeSel) + '}\n';
+          const inner = scopeBotCss(body, scopeSel, opts);
+          if (inner.trim()) out += header + '{\n' + inner + '}\n';
         } else if (header.startsWith('@')) {
           out += header + '{' + body + '}\n';
         } else {
@@ -3775,12 +3852,19 @@
           for (const rawSel of splitCssSelectors(header)) {
             const s = rawSel.trim();
             if (!s) continue;
+            if (isPluginSurface) {
+              const rewritten = rewritePluginSurfaceSelector(s, scopeSel);
+              if (rewritten) normalSels.push(rewritten);
+              continue;
+            }
             if (s.indexOf(scopeSel) === 0 || s.indexOf('#botBgHost') === 0 || s.indexOf('#bookBotOverlay') === 0) {
               normalSels.push(s);
             } else if (/^:root(?=[.#:\[]|$)/i.test(s)) {
               bareRootSels.push(s.replace(/^:root/i, scopeSel));
             } else if (/^(?:html(?:\s*>?\s*body)?|body)(?=[.#:\[]|$)/i.test(s)) {
-              bareDocSels.push(s.replace(/^(?:html(?:\s*>?\s*body)?|body)/i, '#botBgHost'));
+              if (!isPluginWidget) {
+                bareDocSels.push(s.replace(/^(?:html(?:\s*>?\s*body)?|body)/i, '#botBgHost'));
+              }
             } else if (/^(?:html|body|:root)(?=[\s.:#[>+~]|$)/i.test(s)) {
               normalSels.push(s.replace(/^(?:html|body|:root)/i, scopeSel));
             } else if (/^\.(?:chattext|risu-chat|default-chat-screen|chat-width|prose|prose-invert)(?=[\s.:#[>+~]|$)/i.test(s)) {
@@ -3836,7 +3920,7 @@
       }
       if (ch.nodeType !== 1) continue;
       const tag = (ch.tagName || '').toLowerCase();
-      if (tag === 'script' || tag === 'iframe' || tag === 'object' || tag === 'embed' || tag === 'applet' || tag === 'base' || tag === 'meta' || tag === 'link' || (tag === 'form' && !allowForms && !ch.hasAttribute('risu-form'))) {
+      if (tag === 'script' || tag === 'iframe' || tag === 'object' || tag === 'embed' || tag === 'applet' || tag === 'base' || tag === 'meta' || tag === 'link' || (tag === 'form' && !allowForms && !ch.hasAttribute('risu-form')) || (scopeSel === '.rs-bot-html' && (tag === 'thinking' || tag === 'thoughts' || tag === 'thought' || tag === 'think'))) {
         node.removeChild(ch);
         continue;
       }
@@ -4941,7 +5025,11 @@
     lastPluginSurfaceStyleSig = sig;
     if (!list.length) { host.innerHTML = ''; return; }
     const scopeSel = ':is(#tab-chat, #bookBotOverlay) .rs-bot-html';
-    host.innerHTML = list.map((s) => '<style>' + scopeBotCss(sanitizeBotCss(s), scopeSel) + '</style>').join('');
+    host.innerHTML = list
+      .map((s) => scopeBotCss(sanitizeBotCss(s), scopeSel, { pluginSurface: true }).trim())
+      .filter(Boolean)
+      .map((scoped) => '<style>' + scoped + '</style>')
+      .join('');
   }
 
   let lastChatBotStyleSig = '';
@@ -15041,7 +15129,9 @@
     const safeAttrName = activeActionOverlayPlugin.replace(/[^a-zA-Z0-9_-]/g, '');
     const scopeSel = '.rs-pfm-stage[data-rs-rw-plugin="' + safeAttrName + '"]';
     const styleHtml = (Array.isArray(overlay.styles) ? overlay.styles : [])
-      .map((s) => '<style>' + scopeBotCss(sanitizeBotCss(s), scopeSel) + '</style>')
+      .map((s) => scopeBotCss(sanitizeBotCss(s), scopeSel, { pluginWidget: true }).trim())
+      .filter(Boolean)
+      .map((scoped) => '<style>' + scoped + '</style>')
       .join('');
     const bodyHtml = sanitizePluginWidgetHtml(overlay.html || '', scopeSel, snap.assetMap || {});
     modal.classList.add('is-action-overlay');
@@ -15067,7 +15157,11 @@
   function buildPluginRootStageHtml(w, snap) {
     const safeAttrName = w.pluginName.replace(/[^a-zA-Z0-9_-]/g, '');
     const scopeSel = '.rs-pfm-stage[data-rs-rw-plugin="' + safeAttrName + '"]';
-    const styleHtml = (w.styles || []).map((s) => '<style>' + scopeBotCss(sanitizeBotCss(s), scopeSel) + '</style>').join('');
+    const styleHtml = (w.styles || [])
+      .map((s) => scopeBotCss(sanitizeBotCss(s), scopeSel, { pluginWidget: true }).trim())
+      .filter(Boolean)
+      .map((scoped) => '<style>' + scoped + '</style>')
+      .join('');
     const bodyHtml = sanitizePluginWidgetHtml(w.html || '', scopeSel, snap.assetMap || {});
     return '<div class="rs-pfm-stage" data-rs-rw-plugin="' + esc(safeAttrName) + '" data-rs-plugin-raw="' + esc(w.pluginName) + '">' +
       styleHtml + bodyHtml +

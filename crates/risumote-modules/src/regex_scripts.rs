@@ -754,18 +754,22 @@ pub fn apply_leave_preset_display_compat(
         .or_else(|| global_vars.get("thought_display"))
         .map(|s| s.trim())
         == Some("1");
-    if show_thought && out.contains('<') {
+    if out.contains('<') {
         if let Ok(re_think) = Regex::with_flags(
             r"<(thinking|thoughts?|think)\b[^>]*>([\s\S]*?)</\1>\s*",
             "i",
         ) {
-            out = replace_all_regex_fn(&out, &re_think, |src, m| {
-                let inner = m.group(2).and_then(|r| src.get(r)).unwrap_or("");
-                format!(
-                    "<details class=\"leave-thought-box\"><summary>💭 생각의 사슬</summary><div class=\"leave-thought-body\">{}</div></details>",
-                    escape_html_basic(inner)
-                )
-            });
+            if show_thought {
+                out = replace_all_regex_fn(&out, &re_think, |src, m| {
+                    let inner = m.group(2).and_then(|r| src.get(r)).unwrap_or("");
+                    format!(
+                        "<details class=\"leave-thought-box\"><summary>💭 생각의 사슬</summary><div class=\"leave-thought-body\">{}</div></details>",
+                        escape_html_basic(inner)
+                    )
+                });
+            } else {
+                out = replace_all_regex_fn(&out, &re_think, |_, _| String::new());
+            }
         }
     }
 
@@ -888,5 +892,32 @@ mod tests {
         let stripped = apply_leave_preset_display_compat(src, &vars);
         assert!(!stripped.contains("leave-hud-card"));
         assert!(!stripped.contains("<statusdata>"));
+
+        let multi_thought = "<thinking>t1</thinking>\n<Thoughts>t2</Thoughts>\n<thought>t3</thought>\n<think>t4</think>\n본문입니다.\n<img class=\"msg-img\" src=\"a1.png\" />";
+        let mut shown_vars = HashMap::new();
+        shown_vars.insert("toggle_thought_display".into(), "1".into());
+        let shown = apply_leave_preset_display_compat(multi_thought, &shown_vars);
+        assert!(shown.contains("<details class=\"leave-thought-box\"><summary>💭 생각의 사슬</summary><div class=\"leave-thought-body\">t1</div></details>"));
+        assert!(shown.contains("<details class=\"leave-thought-box\"><summary>💭 생각의 사슬</summary><div class=\"leave-thought-body\">t2</div></details>"));
+
+        let mut hidden_vars = HashMap::new();
+        hidden_vars.insert("toggle_thought_display".into(), "0".into());
+        let hidden = apply_leave_preset_display_compat(multi_thought, &hidden_vars);
+        assert!(!hidden.contains("t1"));
+        assert!(!hidden.contains("t2"));
+        assert!(!hidden.contains("t3"));
+        assert!(!hidden.contains("t4"));
+        assert!(!hidden.contains("<Thoughts>"));
+        assert!(!hidden.contains("leave-thought-box"));
+        assert!(hidden.contains("본문입니다."));
+        assert!(hidden.contains("<img class=\"msg-img\" src=\"a1.png\" />"));
+
+        let default_hidden = apply_leave_preset_display_compat(multi_thought, &HashMap::new());
+        assert!(!default_hidden.contains("t1"));
+        assert!(!default_hidden.contains("t2"));
+        assert!(!default_hidden.contains("t3"));
+        assert!(!default_hidden.contains("t4"));
+        assert!(default_hidden.contains("본문입니다."));
+        assert!(default_hidden.contains("<img class=\"msg-img\" src=\"a1.png\" />"));
     }
 }

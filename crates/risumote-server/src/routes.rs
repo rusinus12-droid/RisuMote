@@ -1643,6 +1643,7 @@ async fn post_command(
                         }
                         rt.snapshot_version += 1;
                     }
+                    crate::module_routes::schedule_surface_refresh(&state, 50, false);
                 }
             }
         }
