@@ -13,6 +13,25 @@ use flate2::Compression;
 
 use crate::error::UpdateError;
 
+const CRC32_POLY: u32 = 0xedb8_8320;
+const ZIP_MAX_NAME_LEN: usize = 300;
+const ZIP_EOCD_MIN_LEN: usize = 22;
+const ZIP_CD_HEADER_LEN: usize = 46;
+const ZIP_LOCAL_HEADER_LEN: usize = 30;
+const ZIP_EOCD_MAX_COMMENT: usize = 0xffff;
+const ZIP_SIG_EOCD: u32 = 0x0605_4b50;
+const ZIP_SIG_CD: u32 = 0x0201_4b50;
+const ZIP_SIG_LOCAL: u32 = 0x0403_4b50;
+const ZIP_FLAG_ENCRYPTED: u16 = 0x01;
+const ZIP_FLAG_UTF8: u16 = 0x0800;
+const ZIP_METHOD_STORE: u16 = 0;
+const ZIP_METHOD_DEFLATE: u16 = 8;
+const ZIP_VERSION_20: u16 = 20;
+const ZIP_UNIX_CREATOR_VERSION: u16 = (3 << 8) | ZIP_VERSION_20;
+const ZIP_UNIX_REGULAR_FILE_ATTR: u32 = 0o100_000;
+const ZIP_DEFAULT_FILE_MODE: u32 = 0o644;
+const DOS_EPOCH_YEAR: u16 = 1980;
+
 #[derive(Debug, Clone)]
 pub struct ZipEntry {
     pub name: String,
@@ -35,7 +54,7 @@ fn crc_table() -> &'static [u32; 256] {
             let mut c = n as u32;
             for _ in 0..8 {
                 c = if (c & 1) != 0 {
-                    0xedb8_8320 ^ (c >> 1)
+                    CRC32_POLY ^ (c >> 1)
                 } else {
                     c >> 1
                 };
@@ -70,7 +89,7 @@ fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, UpdateError> {
 }
 
 pub fn assert_safe_entry_name(name: &str) -> Result<(), UpdateError> {
-    if name.is_empty() || name.len() > 300 {
+    if name.is_empty() || name.len() > ZIP_MAX_NAME_LEN {
         return Err(UpdateError::new(
             "zip_entry_name_invalid",
             format!("잘못된 ZIP 항목 이름: {name}"),
@@ -101,13 +120,15 @@ pub fn read_zip(
     max_entries: usize,
     max_entry_bytes: usize,
 ) -> Result<Vec<ZipEntry>, UpdateError> {
-    if buf.len() < 22 {
+    if buf.len() < ZIP_EOCD_MIN_LEN {
         return Err(UpdateError::new("zip_invalid", "ZIP 파일이 아닙니다."));
     }
-    let search_start = buf.len().saturating_sub(22 + 0xffff);
+    let search_start = buf
+        .len()
+        .saturating_sub(ZIP_EOCD_MIN_LEN + ZIP_EOCD_MAX_COMMENT);
     let mut eocd = None;
-    for i in (search_start..=buf.len() - 22).rev() {
-        if read_u32_le(buf, i)? == 0x0605_4b50 {
+    for i in (search_start..=buf.len() - ZIP_EOCD_MIN_LEN).rev() {
+        if read_u32_le(buf, i)? == ZIP_SIG_EOCD {
             eocd = Some(i);
             break;
         }
@@ -139,7 +160,7 @@ pub fn read_zip(
     let mut seen = HashSet::with_capacity(count);
     let mut p = cd_offset;
     for _ in 0..count {
-        if p + 46 > eocd || read_u32_le(buf, p)? != 0x0201_4b50 {
+        if p + ZIP_CD_HEADER_LEN > eocd || read_u32_le(buf, p)? != ZIP_SIG_CD {
             return Err(UpdateError::new(
                 "zip_invalid",
                 "ZIP 중앙 디렉터리 항목이 손상되었습니다.",
@@ -156,11 +177,11 @@ pub fn read_zip(
         let ext_attr = read_u32_le(buf, p + 38)?;
         let local = read_u32_le(buf, p + 42)? as usize;
 
-        let name_end = p + 46 + nlen;
+        let name_end = p + ZIP_CD_HEADER_LEN + nlen;
         let name_bytes = buf
-            .get(p + 46..name_end)
+            .get(p + ZIP_CD_HEADER_LEN..name_end)
             .ok_or_else(|| UpdateError::new("zip_invalid", "ZIP 파일 이름이 잘렸습니다."))?;
-        let name = if (flags & 0x0800) != 0 {
+        let name = if (flags & ZIP_FLAG_UTF8) != 0 {
             String::from_utf8(name_bytes.to_vec())
                 .map_err(|_| UpdateError::new("zip_invalid", "ZIP UTF-8 경로가 손상되었습니다."))?
         } else {
@@ -168,7 +189,7 @@ pub fn read_zip(
         };
         p = name_end + xlen + clen;
 
-        if (flags & 0x01) != 0 {
+        if (flags & ZIP_FLAG_ENCRYPTED) != 0 {
             return Err(UpdateError::new(
                 "zip_encrypted",
                 "암호화된 ZIP은 지원하지 않습니다.",
@@ -190,7 +211,7 @@ pub fn read_zip(
                 format!("ZIP 항목이 너무 큽니다: {name}"),
             ));
         }
-        if local + 30 > cd_offset || read_u32_le(buf, local)? != 0x0403_4b50 {
+        if local + ZIP_LOCAL_HEADER_LEN > cd_offset || read_u32_le(buf, local)? != ZIP_SIG_LOCAL {
             return Err(UpdateError::new(
                 "zip_invalid",
                 "ZIP 로컬 헤더가 손상되었습니다.",
@@ -198,7 +219,7 @@ pub fn read_zip(
         }
         let l_nlen = usize::from(read_u16_le(buf, local + 26)?);
         let l_xlen = usize::from(read_u16_le(buf, local + 28)?);
-        let data_start = local + 30 + l_nlen + l_xlen;
+        let data_start = local + ZIP_LOCAL_HEADER_LEN + l_nlen + l_xlen;
         let data_end = data_start
             .checked_add(csize)
             .ok_or_else(|| UpdateError::new("zip_invalid", "ZIP 오프셋 오버플로우"))?;
@@ -207,8 +228,8 @@ pub fn read_zip(
         })?;
 
         let data = match method {
-            0 => raw.to_vec(),
-            8 => {
+            ZIP_METHOD_STORE => raw.to_vec(),
+            ZIP_METHOD_DEFLATE => {
                 let mut dec = DeflateDecoder::new(raw).take((max_entry_bytes + 1) as u64);
                 let mut out = Vec::new();
                 dec.read_to_end(&mut out).map_err(|e| {
@@ -247,7 +268,7 @@ pub fn read_zip(
 
 fn dos_date_time(mtime_utc: &str) -> (u16, u16) {
     // Parse YYYY-MM-DDTHH:MM:SS...
-    let mut y = 1980u16;
+    let mut y = DOS_EPOCH_YEAR;
     let mut mo = 1u16;
     let mut d = 1u16;
     let mut h = 0u16;
@@ -256,7 +277,10 @@ fn dos_date_time(mtime_utc: &str) -> (u16, u16) {
     if let Some((date_part, rest)) = mtime_utc.trim().split_once('T') {
         let mut dp = date_part.split('-');
         if let (Some(ys), Some(ms), Some(ds)) = (dp.next(), dp.next(), dp.next()) {
-            y = ys.parse::<u16>().unwrap_or(1980).max(1980);
+            y = ys
+                .parse::<u16>()
+                .unwrap_or(DOS_EPOCH_YEAR)
+                .max(DOS_EPOCH_YEAR);
             mo = ms.parse::<u16>().unwrap_or(1).clamp(1, 12);
             d = ds.parse::<u16>().unwrap_or(1).clamp(1, 31);
         }
@@ -270,7 +294,7 @@ fn dos_date_time(mtime_utc: &str) -> (u16, u16) {
         }
     }
     let time = (h << 11) | (mi << 5) | s;
-    let date = ((y - 1980) << 9) | (mo << 5) | d;
+    let date = ((y - DOS_EPOCH_YEAR) << 9) | (mo << 5) | d;
     (time, date)
 }
 
@@ -290,17 +314,21 @@ pub fn write_zip(entries: &[ZipWriteEntry], mtime_utc: &str) -> Result<Vec<u8>, 
         enc.write_all(&e.data)?;
         let deflated = enc.finish()?;
         let (method, body): (u16, &[u8]) = if deflated.len() < e.data.len() {
-            (8, &deflated)
+            (ZIP_METHOD_DEFLATE, &deflated)
         } else {
-            (0, &e.data)
+            (ZIP_METHOD_STORE, &e.data)
         };
-        let mode = if e.mode == 0 { 0o644 } else { e.mode };
+        let mode = if e.mode == 0 {
+            ZIP_DEFAULT_FILE_MODE
+        } else {
+            e.mode
+        };
         let offset = out.len() as u32;
 
         // Local file header (30 bytes)
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&ZIP_SIG_LOCAL.to_le_bytes());
+        out.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
+        out.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes());
         out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&time.to_le_bytes());
         out.extend_from_slice(&date.to_le_bytes());
@@ -313,10 +341,10 @@ pub fn write_zip(entries: &[ZipWriteEntry], mtime_utc: &str) -> Result<Vec<u8>, 
         out.extend_from_slice(body);
 
         // Central directory header (46 bytes)
-        centrals.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        centrals.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
-        centrals.extend_from_slice(&20u16.to_le_bytes());
-        centrals.extend_from_slice(&0x0800u16.to_le_bytes());
+        centrals.extend_from_slice(&ZIP_SIG_CD.to_le_bytes());
+        centrals.extend_from_slice(&ZIP_UNIX_CREATOR_VERSION.to_le_bytes());
+        centrals.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
+        centrals.extend_from_slice(&ZIP_FLAG_UTF8.to_le_bytes());
         centrals.extend_from_slice(&method.to_le_bytes());
         centrals.extend_from_slice(&time.to_le_bytes());
         centrals.extend_from_slice(&date.to_le_bytes());
@@ -328,7 +356,11 @@ pub fn write_zip(entries: &[ZipWriteEntry], mtime_utc: &str) -> Result<Vec<u8>, 
         centrals.extend_from_slice(&0u16.to_le_bytes());
         centrals.extend_from_slice(&0u16.to_le_bytes());
         centrals.extend_from_slice(&0u16.to_le_bytes());
-        centrals.extend_from_slice(&(0o100_000u32 | mode).wrapping_shl(16).to_le_bytes());
+        centrals.extend_from_slice(
+            &(ZIP_UNIX_REGULAR_FILE_ATTR | mode)
+                .wrapping_shl(16)
+                .to_le_bytes(),
+        );
         centrals.extend_from_slice(&offset.to_le_bytes());
         centrals.extend_from_slice(name_bytes);
     }
@@ -339,7 +371,7 @@ pub fn write_zip(entries: &[ZipWriteEntry], mtime_utc: &str) -> Result<Vec<u8>, 
     out.extend_from_slice(&centrals);
 
     // End of central directory record (22 bytes)
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&ZIP_SIG_EOCD.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());

@@ -1449,9 +1449,9 @@ async fn plugin_runvar_surface_styles_and_ooc_plugin_hooks() {
         "expected injected surface stylesheet in pluginSurfaceStyles: {styles:?}"
     );
     assert!(
-        styles
-            .iter()
-            .any(|s| s.as_str().is_some_and(|x| x.contains("x-risu-am-illustration-footer"))),
+        styles.iter().any(|s| s
+            .as_str()
+            .is_some_and(|x| x.contains("x-risu-am-illustration-footer"))),
         "expected Asset Maid footer stylesheet in pluginSurfaceStyles: {styles:?}"
     );
     assert!(

@@ -15,6 +15,14 @@ use crate::atomic_fs::{resolve_read_path, write_atomic_private, write_new_privat
 pub const DEFAULT_PORT: u16 = 8787;
 pub const MIN_PORT: u16 = 1024;
 pub const MAX_PORT: u16 = 65535;
+const MIN_PORT_FILE_VALUE: u16 = 1;
+const RANDOM_TOKEN_BYTES: usize = 16;
+const MIN_CUSTOM_TOKEN_LEN: usize = 8;
+const MAX_CUSTOM_TOKEN_LEN: usize = 128;
+const ASCII_CTRL_MAX: u32 = 0x1f;
+const MASK_SHORT_MAX_LEN: usize = 8;
+const MASK_SHORT_EDGE: usize = 2;
+const MASK_LONG_EDGE: usize = 4;
 pub const TOKEN_FILE: &str = ".risumote-token";
 pub const LEGACY_TOKEN_FILE: &str = ".risustand-token";
 pub const PORT_FILE: &str = ".risumote-port";
@@ -60,7 +68,7 @@ pub fn read_port_file(root: &Path) -> u16 {
         return DEFAULT_PORT;
     }
     match trimmed.parse::<u16>() {
-        Ok(n) if n >= 1 => n,
+        Ok(n) if n >= MIN_PORT_FILE_VALUE => n,
         _ => DEFAULT_PORT,
     }
 }
@@ -87,7 +95,7 @@ pub fn read_token_file(root: &Path) -> String {
 }
 
 pub fn generate_random_token() -> String {
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; RANDOM_TOKEN_BYTES];
     rand::thread_rng().fill_bytes(&mut buf);
     hex::encode(buf)
 }
@@ -114,12 +122,15 @@ pub fn ensure_token_file(root: &Path) -> Result<String, AdminError> {
 pub fn validate_custom_token(raw: &str) -> Result<String, AdminError> {
     let tok = raw.trim();
     let len = tok.chars().count();
-    if !(8..=128).contains(&len) {
-        return Err(AdminError::Validation(
-            "토큰은 8자 이상 128자 이하여야 합니다.".to_string(),
-        ));
+    if !(MIN_CUSTOM_TOKEN_LEN..=MAX_CUSTOM_TOKEN_LEN).contains(&len) {
+        return Err(AdminError::Validation(format!(
+            "토큰은 {MIN_CUSTOM_TOKEN_LEN}자 이상 {MAX_CUSTOM_TOKEN_LEN}자 이하여야 합니다."
+        )));
     }
-    if tok.chars().any(|c| c.is_whitespace() || (c as u32) <= 0x1f) {
+    if tok
+        .chars()
+        .any(|c| c.is_whitespace() || (c as u32) <= ASCII_CTRL_MAX)
+    {
         return Err(AdminError::Validation(
             "토큰에는 공백이나 제어 문자를 포함할 수 없습니다.".to_string(),
         ));
@@ -153,20 +164,20 @@ pub fn mask_token(tok: &str) -> String {
         return "(없음)".to_string();
     }
     let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= 8 {
-        let head: String = chars.iter().take(2).collect();
+    if chars.len() <= MASK_SHORT_MAX_LEN {
+        let head: String = chars.iter().take(MASK_SHORT_EDGE).collect();
         let tail: String = chars
             .iter()
             .rev()
-            .take(2)
+            .take(MASK_SHORT_EDGE)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
             .collect();
         return format!("{head}...{tail}");
     }
-    let head: String = chars.iter().take(4).collect();
-    let tail: String = chars.iter().skip(chars.len() - 4).collect();
+    let head: String = chars.iter().take(MASK_LONG_EDGE).collect();
+    let tail: String = chars.iter().skip(chars.len() - MASK_LONG_EDGE).collect();
     format!("{head}...{tail}")
 }
 

@@ -53,6 +53,12 @@ jobs:
         if: matrix.run_tests
         run: cargo fmt --all -- --check
 
+      - name: Check generated web/plugin bundles
+        if: matrix.run_tests
+        run: |
+          node tools/build_plugin.cjs --check
+          node tools/build_web.cjs --check
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
 

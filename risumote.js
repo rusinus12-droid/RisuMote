@@ -6923,7 +6923,7 @@
                         'X-RisuMote-Token': cfg.token,
                     },
                     body: JSON.stringify({
-                        bridgeVersion: '2.0.0',
+                        bridgeVersion: RISUMOTE_VERSION,
                         pluginVersion: RISUMOTE_VERSION,
                         generating: isGenerating,
                         supportsBatchCommands: true,

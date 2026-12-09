@@ -9,12 +9,26 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
 use reqwest::Client;
+use risumote_core::bootstrap::BOOTSTRAP_CONSTANTS_JSON;
+use risumote_core::config::detect_provider_preset_id as core_detect_provider_preset_id;
+use risumote_core::constants::{ANTHROPIC_API_VERSION, HEADER_ANTHROPIC_VERSION};
+use risumote_core::util::strip_bearer_prefix;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
-use url::Url;
 
-const BOOTSTRAP_CONSTANTS_JSON: &str = include_str!("../../../web/bootstrap-constants.json");
+const MODEL_DISCOVERY_TIMEOUT_SECS: u64 = 15;
+const OLLAMA_TAGS_TIMEOUT_SECS: u64 = 8;
+const OLLAMA_DEFAULT_BASE_URL: &str = "http://localhost:11434";
+const ERR_SNIPPET_CHARS: usize = 160;
+const TRAILING_ENDPOINT_SUFFIXES: &[&str] = &[
+    "/chat/completions",
+    "/responses",
+    "/messages",
+    "/embeddings",
+    "/models",
+    "/api/tags",
+];
 
 #[derive(Debug, Error)]
 pub enum RouterError {
@@ -82,14 +96,7 @@ fn find_trailing_endpoint(base: &str) -> Option<(usize, &str)> {
         Some(idx) => &lower[..idx],
         None => &lower,
     };
-    for suffix in [
-        "/chat/completions",
-        "/responses",
-        "/messages",
-        "/embeddings",
-        "/models",
-        "/api/tags",
-    ] {
+    for &suffix in TRAILING_ENDPOINT_SUFFIXES {
         if without_q.ends_with(suffix) {
             let idx = without_q.len() - suffix.len();
             return Some((idx, &suffix[1..]));
@@ -149,41 +156,11 @@ pub fn join_provider_endpoint(base: &str, endpoint_path: &str) -> String {
 }
 
 pub fn detect_provider_preset_id(provider: &str, provider_type: &str, base_url: &str) -> String {
-    let raw_id = provider.trim().to_ascii_lowercase();
-    if !raw_id.is_empty() && find_preset(&raw_id).is_some() {
-        return raw_id;
-    }
-    let u = base_url.trim().to_ascii_lowercase();
-    if !u.is_empty() {
-        if let Ok(bu) = Url::parse(&u) {
-            for p in presets_cache() {
-                if p.endpoint.is_empty() || p.id == "custom" || p.id == "novita-coding" {
-                    continue;
-                }
-                if let Ok(pu) = Url::parse(&p.endpoint) {
-                    if pu.host_str() == bu.host_str()
-                        && pu.port_or_known_default() == bu.port_or_known_default()
-                    {
-                        if p.id == "z-ai" && u.contains("/coding/") {
-                            return "z-ai-coding".to_string();
-                        }
-                        return p.id.clone();
-                    }
-                }
-            }
-        }
-        if u.contains("11434") {
-            return "ollama".to_string();
-        }
-        if u.contains("1234") {
-            return "lmstudio".to_string();
-        }
-    }
-    match provider_type {
-        "anthropic" => "claude".to_string(),
-        "gemini" => "gemini".to_string(),
-        _ => "custom".to_string(),
-    }
+    core_detect_provider_preset_id(
+        Some(provider).filter(|s| !s.trim().is_empty()),
+        provider_type,
+        base_url,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,14 +272,7 @@ pub async fn fetch_provider_models(
     };
 
     let trimmed_key = api_key.trim();
-    let key = if trimmed_key
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
-    {
-        trimmed_key[7..].trim()
-    } else {
-        trimmed_key
-    };
+    let key = strip_bearer_prefix(trimmed_key).unwrap_or(trimmed_key);
 
     let mut live_models = Vec::new();
     let mut live_err: Option<String> = None;
@@ -319,7 +289,10 @@ pub async fn fetch_provider_models(
                 if let Ok(hv) = HeaderValue::from_str(key) {
                     headers.insert("x-api-key", hv);
                 }
-                headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+                headers.insert(
+                    HEADER_ANTHROPIC_VERSION,
+                    HeaderValue::from_static(ANTHROPIC_API_VERSION),
+                );
             } else if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
                 headers.insert("Authorization", hv);
             }
@@ -328,7 +301,7 @@ pub async fn fetch_provider_models(
         match client
             .get(&models_url)
             .headers(headers)
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(MODEL_DISCOVERY_TIMEOUT_SECS))
             .send()
             .await
         {
@@ -336,7 +309,7 @@ pub async fn fetch_provider_models(
                 let status = resp.status();
                 if !status.is_success() {
                     let detail = resp.text().await.unwrap_or_default();
-                    let snippet: String = detail.chars().take(160).collect();
+                    let snippet: String = detail.chars().take(ERR_SNIPPET_CHARS).collect();
                     live_err = Some(if snippet.is_empty() {
                         format!("HTTP {}", status.as_u16())
                     } else {
@@ -354,7 +327,7 @@ pub async fn fetch_provider_models(
 
         if (live_models.is_empty() || live_err.is_some()) && pid == "ollama" {
             let base_for_tags = if raw_url.is_empty() {
-                "http://localhost:11434"
+                OLLAMA_DEFAULT_BASE_URL
             } else {
                 raw_url
             };
@@ -362,7 +335,7 @@ pub async fn fetch_provider_models(
             if let Ok(resp) = client
                 .get(&tags_url)
                 .header(ACCEPT, "application/json")
-                .timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(OLLAMA_TAGS_TIMEOUT_SECS))
                 .send()
                 .await
             {

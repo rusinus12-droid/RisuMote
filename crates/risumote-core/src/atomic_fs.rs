@@ -9,12 +9,18 @@ use std::path::{Path, PathBuf};
 
 use rand::RngCore;
 
+use crate::constants::{RISUMOTE_DOT_PREFIX, RISUSTAND_DOT_PREFIX, TEMP_FILE_PREFIX};
+
+const TMP_RAND_BYTES: usize = 6;
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
+
 fn temp_path_for(target: &Path) -> PathBuf {
-    let mut bytes = [0u8; 6];
+    let mut bytes = [0u8; TMP_RAND_BYTES];
     rand::thread_rng().fill_bytes(&mut bytes);
     let suffix = hex::encode(bytes);
     let mut os = target.as_os_str().to_os_string();
-    os.push(format!(".rs-tmp-{suffix}"));
+    os.push(format!("{TEMP_FILE_PREFIX}{suffix}"));
     PathBuf::from(os)
 }
 
@@ -71,7 +77,7 @@ pub fn write_atomic_private(path: &Path, content: &[u8]) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(PRIVATE_FILE_MODE);
         }
         let mut f = opts.open(&tmp)?;
         f.write_all(content)?;
@@ -143,8 +149,8 @@ pub fn resolve_read_file(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-        if let Some(rest) = name.strip_prefix(".risumote-") {
-            let legacy = path.with_file_name(format!(".risustand-{rest}"));
+        if let Some(rest) = name.strip_prefix(RISUMOTE_DOT_PREFIX) {
+            let legacy = path.with_file_name(format!("{RISUSTAND_DOT_PREFIX}{rest}"));
             if legacy.exists() {
                 return legacy;
             }

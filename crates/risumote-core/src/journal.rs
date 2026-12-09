@@ -5,6 +5,8 @@
 
 use serde_json::Value;
 
+use crate::util::{FNV1A_OFFSET_BASIS, FNV1A_PRIME};
+
 pub fn make_chat_journal_key(cha_id: &str, chat_id: &str) -> String {
     format!("{}::{}", cha_id.trim(), chat_id.trim())
 }
@@ -28,12 +30,12 @@ fn to_radix_36(mut n: u32) -> String {
 /// JS `charCodeAt(i)` (UTF-16 code units) + `.length` (UTF-16 code unit count) with 32-bit FNV-1a.
 pub fn hash_chat_msg_digest(role: &str, data: &str) -> String {
     let prefix = if role == "user" { "user:" } else { "char:" };
-    let mut h: u32 = 2166136261;
+    let mut h: u32 = FNV1A_OFFSET_BASIS;
     let mut utf16_len: usize = 0;
 
     for unit in prefix.encode_utf16().chain(data.encode_utf16()) {
         h ^= u32::from(unit);
-        h = h.wrapping_mul(16777619);
+        h = h.wrapping_mul(FNV1A_PRIME);
         utf16_len += 1;
     }
 

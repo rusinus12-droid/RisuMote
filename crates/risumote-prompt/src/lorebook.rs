@@ -11,6 +11,19 @@ use serde_json::{Map, Value};
 
 use crate::cbs::{clean_preset_prompt_text, eval_preset_cbs, CbsChatItem, CbsContext};
 
+/// RisuAI default `insertorder` for lorebook entries lacking one.
+pub const DEFAULT_INSERT_ORDER: i64 = 100;
+/// Maximum recursive scan passes when `loreRecursive` is enabled.
+pub const LORE_RECURSIVE_MAX_PASSES: usize = 3;
+/// Default chat scan depth when `loreDepth` is 0/unset.
+pub const DEFAULT_LORE_DEPTH: usize = 10;
+/// Default lorebook token budget when `loreTokenBudget` is 0/unset.
+pub const DEFAULT_LORE_TOKEN_BUDGET: usize = 16000;
+/// Approximate chars-per-token used for the lorebook character budget.
+const LORE_CHARS_PER_TOKEN: usize = 3;
+/// Floor for the lorebook character budget.
+const LORE_MIN_CHAR_BUDGET: usize = 12000;
+
 /// Input representation of a character/module lorebook entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -57,7 +70,7 @@ impl Default for LoreEntry {
             always_active: false,
             selective: false,
             use_regex: false,
-            insertorder: 100,
+            insertorder: DEFAULT_INSERT_ORDER,
             extra: Map::new(),
         }
     }
@@ -563,9 +576,13 @@ pub fn evaluate_lorebook_entries(
         .collect();
     let mut active_map: BTreeMap<usize, EvaluatedLoreItem> = BTreeMap::new();
     let mut recursive_texts: Vec<String> = Vec::new();
-    let max_passes = if params.lore_recursive { 3 } else { 1 };
+    let max_passes = if params.lore_recursive {
+        LORE_RECURSIVE_MAX_PASSES
+    } else {
+        1
+    };
     let default_depth = if params.lore_depth == 0 {
-        10
+        DEFAULT_LORE_DEPTH
     } else {
         params.lore_depth
     };
@@ -694,11 +711,11 @@ pub fn evaluate_lorebook_entries(
     by_priority.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.idx.cmp(&b.idx)));
 
     let budget_tokens = if params.lore_token_budget == 0 {
-        16000
+        DEFAULT_LORE_TOKEN_BUDGET
     } else {
         params.lore_token_budget
     };
-    let max_chars = (budget_tokens * 3).max(12000);
+    let max_chars = (budget_tokens * LORE_CHARS_PER_TOKEN).max(LORE_MIN_CHAR_BUDGET);
     let mut accepted = Vec::new();
     let mut seen_lore_content = BTreeSet::new();
     let mut used_chars = 0usize;

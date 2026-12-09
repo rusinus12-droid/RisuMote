@@ -34,7 +34,7 @@ pub(crate) mod lenient_serde {
     where
         D: Deserializer<'de>,
     {
-        Ok(opt_i64(de)?.unwrap_or(100))
+        Ok(opt_i64(de)?.unwrap_or(crate::lorebook::DEFAULT_INSERT_ORDER))
     }
 
     pub fn bool_default_true<'de, D>(de: D) -> Result<bool, D::Error>

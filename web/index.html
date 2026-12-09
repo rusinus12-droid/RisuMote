@@ -2129,7 +2129,7 @@
 <div id="chatBotStyleHost" style="display:none;"></div>
 <div id="botBgHost" class="rs-bg-host rs-bot-html"></div>
 <div id="bookBotOverlay" class="bot-menu-collapsed"></div>
-<div id="rsMiniBar" class="minimized" style="display:none;" aria-label="리스스탠드 플로팅 미니바"></div>
+<div id="rsMiniBar" class="minimized" style="display:none;" aria-label="리수모트 플로팅 미니바"></div>
 <div id="chatSyncBanner" class="rs-sync-banner" style="display:none;" role="status" aria-live="polite"></div>
 <button id="botMenuFab" type="button" style="display:none;" title="봇 메뉴 펼치기 / 접기"><span class="bmf-ic">☰</span><span class="bmf-lb">메뉴</span></button>
 <div id="triggerModal" style="display:none;" role="dialog" aria-modal="true"></div>
@@ -15027,7 +15027,7 @@
       el.className = 'minimized';
       const stealthDot = uiPref.assetMode !== 'show' ? ' 🙈' : '';
       el.innerHTML = '<span style="pointer-events:none;">' + esc(shortIc + stealthDot) + '</span>';
-      el.title = '리스스탠드 미니바 펼치기 (드래그 이동 가능)';
+      el.title = '리수모트 미니바 펼치기 (드래그 이동 가능)';
     } else {
       el.className = 'expanded';
       el.removeAttribute('title');

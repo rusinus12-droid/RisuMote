@@ -7,11 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod admin;
 pub mod atomic_fs;
+pub mod bootstrap;
 pub mod config;
+pub mod constants;
 pub mod journal;
 pub mod lenient_serde;
 pub mod risup;
 pub mod security;
+pub mod util;
 
 pub const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 

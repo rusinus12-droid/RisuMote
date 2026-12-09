@@ -11,9 +11,18 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 
+use crate::constants::{HEADER_LEGACY_TOKEN_TITLE, HEADER_TOKEN_TITLE};
+use crate::util::strip_bearer_prefix;
+
 pub const AUTH_WINDOW: Duration = Duration::from_secs(60);
 pub const AUTH_MAX_FAILURES: u32 = 15;
 const MAX_TRACKED_IPS: usize = 500;
+const TRUSTED_TAURI_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
+const CORS_ALLOWED_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 
 /// Constant-time token comparison via SHA-256 digests (returns `false` if either is empty).
 pub fn safe_token_equal(provided: &str, expected: &str) -> bool {
@@ -85,10 +94,7 @@ pub fn is_trusted_origin(origin: Option<&str>, host_header: Option<&str>) -> boo
         return true;
     }
     let lower = raw.to_ascii_lowercase();
-    if lower == "tauri://localhost"
-        || lower == "http://tauri.localhost"
-        || lower == "https://tauri.localhost"
-    {
+    if TRUSTED_TAURI_ORIGINS.contains(&lower.as_str()) {
         return true;
     }
     if let Some(host) = host_header.map(str::trim).filter(|s| !s.is_empty()) {
@@ -120,11 +126,13 @@ pub fn cors_headers(
         ("Access-Control-Allow-Origin", orig.to_string()),
         (
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, X-RisuMote-Token, X-RisuStand-Token".to_string(),
+            format!(
+                "Content-Type, Authorization, {HEADER_TOKEN_TITLE}, {HEADER_LEGACY_TOKEN_TITLE}"
+            ),
         ),
         (
             "Access-Control-Allow-Methods",
-            "GET, POST, PUT, DELETE, OPTIONS".to_string(),
+            CORS_ALLOWED_METHODS.to_string(),
         ),
         ("Vary", "Origin".to_string()),
     ]
@@ -135,13 +143,8 @@ pub fn extract_request_token(x_token: Option<&str>, authorization: Option<&str>)
     if let Some(h) = x_token.map(str::trim).filter(|s| !s.is_empty()) {
         return h.to_string();
     }
-    if let Some(auth) = authorization {
-        if auth
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
-        {
-            return auth[7..].trim().to_string();
-        }
+    if let Some(token) = authorization.and_then(strip_bearer_prefix) {
+        return token.to_string();
     }
     String::new()
 }

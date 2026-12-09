@@ -17,24 +17,37 @@ use crate::verify::{
     REPOSITORY_SLUG, REPOSITORY_WEB,
 };
 
+const ENV_UPDATE_API_BASE: &str = "RISUMOTE_UPDATE_API_BASE";
+const ENV_LEGACY_UPDATE_API_BASE: &str = "RISUSTAND_UPDATE_API_BASE";
+const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+const UPDATER_USER_AGENT: &str = "RisuMote-Updater";
+const GITHUB_ACCEPT_HEADER: &str = "application/vnd.github+json";
+const ASSET_ACCEPT_HEADER: &str = "application/octet-stream";
+const CHECK_TIMEOUT_SECS: u64 = 15;
+const DOWNLOAD_TIMEOUT_SECS: u64 = 120;
+const MAX_REDIRECTS: usize = 10;
+const MAX_NOTES_CHARS: usize = 4000;
+const INITIAL_BUF_CAP_MAX: usize = 4 * 1024 * 1024;
+const HTTP_STATUS_NOT_FOUND: u16 = 404;
+
 pub fn resolve_api_base(override_base: Option<&str>) -> String {
     let raw = override_base
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            std::env::var("RISUMOTE_UPDATE_API_BASE")
+            std::env::var(ENV_UPDATE_API_BASE)
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| {
-            std::env::var("RISUSTAND_UPDATE_API_BASE")
+            std::env::var(ENV_LEGACY_UPDATE_API_BASE)
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| "https://api.github.com".to_string());
+        .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_string());
     raw.trim_end_matches('/').to_string()
 }
 
@@ -45,10 +58,7 @@ pub fn is_loopback_http_url(raw: &str) -> bool {
     if u.scheme() != "http" {
         return false;
     }
-    matches!(
-        u.host_str().unwrap_or("").to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "[::1]"
-    )
+    risumote_core::security::is_loopback_host_header(u.host_str())
 }
 
 #[derive(Debug, Clone)]
@@ -86,14 +96,14 @@ pub async fn check_latest(opts: &CheckOptions) -> Result<ReleaseCheckInfo, Updat
     let base = resolve_api_base(opts.api_base.as_deref());
     let url = format!("{base}/repos/{REPOSITORY_SLUG}/releases/latest");
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("RisuMote-Updater")
+        .timeout(Duration::from_secs(CHECK_TIMEOUT_SECS))
+        .user_agent(UPDATER_USER_AGENT)
         .build()
         .map_err(|e| UpdateError::new("network_error", e.to_string()))?;
 
     let resp = client
         .get(&url)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", GITHUB_ACCEPT_HEADER)
         .send()
         .await
         .map_err(|e| {
@@ -103,7 +113,7 @@ pub async fn check_latest(opts: &CheckOptions) -> Result<ReleaseCheckInfo, Updat
             )
         })?;
 
-    if resp.status().as_u16() == 404 {
+    if resp.status().as_u16() == HTTP_STATUS_NOT_FOUND {
         return Ok(ReleaseCheckInfo {
             ok: true,
             available: false,
@@ -194,7 +204,7 @@ pub async fn check_latest(opts: &CheckOptions) -> Result<ReleaseCheckInfo, Updat
         .and_then(Value::as_str)
         .unwrap_or("")
         .chars()
-        .take(4000)
+        .take(MAX_NOTES_CHARS)
         .collect();
 
     Ok(ReleaseCheckInfo {
@@ -259,7 +269,7 @@ pub async fn download_asset(
     }
 
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 10 {
+        if attempt.previous().len() >= MAX_REDIRECTS {
             attempt.error("too many redirects")
         } else if !local_http_ok && attempt.url().scheme() != "https" {
             attempt.error("HTTPS downgrade blocked")
@@ -269,15 +279,15 @@ pub async fn download_asset(
     });
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .user_agent("RisuMote-Updater")
+        .timeout(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
+        .user_agent(UPDATER_USER_AGENT)
         .redirect(redirect_policy)
         .build()
         .map_err(|e| UpdateError::new("network_error", e.to_string()))?;
 
     let mut resp = client
         .get(asset.url.trim())
-        .header("Accept", "application/octet-stream")
+        .header("Accept", ASSET_ACCEPT_HEADER)
         .send()
         .await
         .map_err(|e| {
@@ -296,7 +306,7 @@ pub async fn download_asset(
         ));
     }
 
-    let mut buf = Vec::with_capacity((asset.size as usize).min(4 * 1024 * 1024));
+    let mut buf = Vec::with_capacity((asset.size as usize).min(INITIAL_BUF_CAP_MAX));
     while let Some(chunk) = resp
         .chunk()
         .await

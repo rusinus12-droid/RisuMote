@@ -1,0 +1,31 @@
+{
+  "output": "web/index.html",
+  "parts": [
+    "shell/00_head.html",
+    "styles/00_tokens_base_header.css",
+    "styles/01_chat_modules_book.css",
+    "styles/02_logs_modals_plugin_gui.css",
+    "styles/03_plugin_drawers_floating.css",
+    "styles/04_composer_nav_forms_responsive.css",
+    "styles/05_tts_player.css",
+    "shell/10_head_close.html",
+    "markup/00_body.html",
+    "shell/20_script_open.html",
+    "scripts/00_state_core.js",
+    "scripts/01_minibar_state_chat.js",
+    "scripts/02_translation_render.js",
+    "scripts/03_settings_masonry.js",
+    "scripts/04_chat_render_book.js",
+    "scripts/05_bot_menu_widgets.js",
+    "scripts/06_tts_player.js",
+    "scripts/07_tts_config_cast.js",
+    "scripts/08_remote_update.js",
+    "scripts/09_request_logs.js",
+    "scripts/10_plugin_adapter.js",
+    "scripts/11_plugin_browser_actions.js",
+    "scripts/12_plugin_container.js",
+    "scripts/13_minibar.js",
+    "scripts/14_floating_widgets_boot.js",
+    "shell/30_tail.html"
+  ]
+}

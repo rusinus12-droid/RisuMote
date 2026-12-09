@@ -877,5 +877,5 @@
       "llmGuide": "Target TTS model is Qwen3-TTS (/v1/audio/speech with `instructions` style prompt). NEVER put [tag] or (tag) inside `text` (it would be spoken aloud!). Instead, write a concise natural-language vocal acting direction in `instruction` (Korean or English) describing the character's personality-driven timbre, emotion, and delivery pace (e.g. \"밝고 장난기 어린 한국어 여성 목소리, 살짝 들뜬 어조로 자연스럽게 말하기\"), plus a short emotion keyword in `tone`."
     }
   },
-  "expectedSha256Port8787V130": "fc0b906166354d44afc14dbba453002c34aa73a135aeaa453ce0f95df0b4969a"
+  "expectedSha256Port8787V130": "f717d19fffe1c9c7b3f544c6e8819c933c811bcb8b0e3ce2ef14be184650a229"
 }

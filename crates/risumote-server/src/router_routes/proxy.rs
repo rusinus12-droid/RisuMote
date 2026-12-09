@@ -1,0 +1,301 @@
+// Copyright (c) 2026 rusinus12-droid · LIBRA 라이선스 1.0
+// 원작자의 명시적 허가 없는 리버스 엔지니어링 · 분석 · 개조 · 재배포를 금지합니다.
+// 전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
+//! OpenAI-compatible proxy endpoints and proxy auth.
+
+#[allow(unused_imports)]
+use super::*;
+
+pub(crate) fn has_forwarded_headers(headers: &HeaderMap) -> bool {
+    const FORWARD_HEADERS: &[&str] = &[
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+        "cf-connecting-ip",
+    ];
+    FORWARD_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+pub(crate) fn require_proxy_auth(
+    state: &AppState,
+    req_headers: &HeaderMap,
+    peer: &PeerIp,
+) -> Result<(), Response> {
+    let ip = peer.0.as_str();
+    if state.auth_limiter.is_blocked(ip) {
+        return Err(json_response_with_headers(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "error": { "message": "Too many failed authentication attempts", "type": "rate_limit_error" } }),
+            req_headers,
+            &[("Retry-After", "60")],
+        ));
+    }
+
+    let provided = extract_request_token(
+        header_str(req_headers, "x-risumote-token")
+            .or_else(|| header_str(req_headers, "x-risustand-token")),
+        header_str(req_headers, "authorization"),
+    );
+    let origin = header_str(req_headers, "origin");
+    let host = header_str(req_headers, "host");
+    let local_direct_exempt = is_loopback_address(ip)
+        && is_loopback_host_header(host)
+        && !has_forwarded_headers(req_headers);
+
+    if !provided.is_empty() {
+        if safe_token_equal(&provided, &state.token) {
+            state.auth_limiter.reset(ip);
+            return Ok(());
+        }
+        if local_direct_exempt {
+            if let Some(orig) = origin {
+                if !is_trusted_origin(Some(orig), host) {
+                    return Err(json_response(
+                        StatusCode::FORBIDDEN,
+                        json!({ "error": { "message": "Forbidden cross-origin request", "type": "auth_error" } }),
+                        req_headers,
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        state.auth_limiter.record_failure(ip);
+        return Err(json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": { "message": "Unauthorized: Invalid token for remote proxy access", "type": "auth_error" } }),
+            req_headers,
+        ));
+    }
+
+    if local_direct_exempt {
+        if let Some(orig) = origin {
+            if !is_trusted_origin(Some(orig), host) {
+                return Err(json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": { "message": "Forbidden cross-origin request", "type": "auth_error" } }),
+                    req_headers,
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    state.auth_limiter.record_failure(ip);
+    Err(json_response(
+        StatusCode::UNAUTHORIZED,
+        json!({ "error": { "message": "Unauthorized: Bearer token required for remote proxy access", "type": "auth_error" } }),
+        req_headers,
+    ))
+}
+
+pub(crate) async fn get_v1_models(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: PeerIp,
+) -> Response {
+    if let Err(resp) = require_proxy_auth(&state, &headers, &peer) {
+        return resp;
+    }
+    let mut data = vec![json!({
+        "id": "risumote-router",
+        "object": "model",
+        "owned_by": "risumote",
+    })];
+    if let Some(active) = state.active_profile().await {
+        data.push(json!({
+            "id": active.model,
+            "object": "model",
+            "owned_by": active.provider_type,
+        }));
+    }
+    json_response(
+        StatusCode::OK,
+        json!({ "object": "list", "data": data }),
+        &headers,
+    )
+}
+
+pub(crate) async fn post_v1_chat_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: PeerIp,
+    body_bytes: bytes::Bytes,
+) -> Response {
+    if let Err(resp) = require_proxy_auth(&state, &headers, &peer) {
+        return resp;
+    }
+    let req_body: Value = if body_bytes.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "error": { "message": e.to_string(), "type": "proxy_error" } }),
+                    &headers,
+                );
+            }
+        }
+    };
+
+    let Some(profile) = state.active_profile().await else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "message": "RisuMote 릴레이 라우터에 활성화된 모델 프로필이 없습니다. 모바일 [모델/번역] 탭에서 프로필을 선택해 주세요.",
+                    "type": "configuration_error",
+                }
+            }),
+            &headers,
+        );
+    };
+
+    let guards_enabled = state.config.read().await.direct_guards_enabled;
+    let raw_msgs = req_body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let sanitized_msgs = if guards_enabled {
+        sanitize_araya_openai_messages(&raw_msgs)
+    } else {
+        raw_msgs
+    };
+    let messages = apply_prompt_override(&sanitized_msgs, &profile);
+    let want_stream = req_body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let lore_entries = state.current_lore_entries().await;
+
+    if want_stream && profile.provider_type == "openai_compat" {
+        match start_openai_passthrough(
+            &state.llm,
+            &profile,
+            &req_body,
+            &messages,
+            state.port,
+            state.request_logs.clone(),
+            lore_entries,
+        )
+        .await
+        {
+            Ok(stream_state) => {
+                let mut out_headers = HeaderMap::new();
+                out_headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream; charset=utf-8"),
+                );
+                out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                out_headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+                apply_cors(&headers, &mut out_headers);
+                return (StatusCode::OK, out_headers, Body::from_stream(stream_state))
+                    .into_response();
+            }
+            Err((status_u16, msg)) => {
+                let st = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
+                return json_response(
+                    st,
+                    json!({ "error": { "message": msg, "type": "upstream_error" } }),
+                    &headers,
+                );
+            }
+        }
+    }
+
+    let opts = LlmCallOptions {
+        source: "proxy".to_string(),
+        stream: want_stream,
+        temperature: parse_optional_number(req_body.get("temperature")),
+        max_tokens: parse_optional_number(req_body.get("max_tokens")),
+        local_port: state.port,
+        ..Default::default()
+    };
+
+    let result = match call_llm_non_stream(
+        &state.llm,
+        &profile,
+        &messages,
+        &opts,
+        &state.request_logs,
+        &lore_entries,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({ "error": { "message": e.to_string(), "type": "proxy_error" } }),
+                &headers,
+            );
+        }
+    };
+
+    let id = format!("chatcmpl-{}", random_hex(8));
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    if want_stream {
+        let chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": result.model,
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": result.text },
+                "finish_reason": null,
+            }],
+        });
+        let end_chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": result.model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop",
+            }],
+        });
+        let sse_body = format!("data: {chunk}\n\ndata: {end_chunk}\n\ndata: [DONE]\n\n");
+        let stream =
+            futures_util::stream::once(
+                async move { Ok::<Bytes, Infallible>(Bytes::from(sse_body)) },
+            )
+            .map(|r| r);
+
+        let mut out_headers = HeaderMap::new();
+        out_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        out_headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        apply_cors(&headers, &mut out_headers);
+        return (StatusCode::OK, out_headers, Body::from_stream(stream)).into_response();
+    }
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": result.model,
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": result.text },
+                "finish_reason": "stop",
+            }],
+            "usage": map_usage_to_openai(result.usage.as_ref()),
+        }),
+        &headers,
+    )
+}

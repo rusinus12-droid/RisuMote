@@ -17,7 +17,6 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -77,21 +76,8 @@ const META_FILES = Object.freeze(['update-manifest.json', 'SHA256SUMS.txt']);
 
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
-const CRC_TABLE = (() => {
-    const t = new Uint32Array(256);
-    for (let n = 0; n < 256; n += 1) {
-        let c = n;
-        for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-        t[n] = c >>> 0;
-    }
-    return t;
-})();
-
-function crc32(buf) {
-    let c = 0xffffffff;
-    for (let i = 0; i < buf.length; i += 1) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-    return (c ^ 0xffffffff) >>> 0;
-}
+const { writeZip, readZip } = require('./zip32.cjs');
+const { verifyBinaryMagic } = require('./binary_verify.cjs');
 
 function detectHostPlatform() {
     if (process.platform === 'win32') return 'windows-x86_64';
@@ -108,143 +94,7 @@ function expectedAssetName(version, platform) {
     return `RisuMote-${version}-${platform}.zip`;
 }
 
-function verifyBinaryMagic(buf, platform, binName) {
-    if (!Buffer.isBuffer(buf) || buf.length < 16) throw new Error(`binary_invalid_size:${binName}`);
-    if (platform.startsWith('windows')) {
-        if (buf.length < 64 || buf[0] !== 0x4d || buf[1] !== 0x5a) throw new Error(`binary_invalid_pe:${binName}`);
-        if (buf.length >= 4096) {
-            const peOff = buf.readUInt32LE(0x3c);
-            if (peOff + 6 > buf.length || buf.readUInt32LE(peOff) !== 0x00004550 || buf.readUInt16LE(peOff + 4) !== 0x8664) {
-                throw new Error(`binary_arch_mismatch:${binName}`);
-            }
-        }
-        return;
-    }
-    if (platform.startsWith('linux')) {
-        if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
-            throw new Error(`binary_invalid_elf:${binName}`);
-        }
-        if (buf.length >= 4096 && buf.readUInt16LE(18) !== 0x003e) {
-            throw new Error(`binary_arch_mismatch:${binName}`);
-        }
-        return;
-    }
-    if (platform.startsWith('macos')) {
-        const magic = buf.readUInt32LE(0);
-        const valid = new Set([0xfeedfacf, 0xcffaedfe, 0xfeedface, 0xcefaedfe, 0xbebafeca, 0xcafebabe]);
-        if (!valid.has(magic)) throw new Error(`binary_invalid_macho:${binName}`);
-        if (buf.length >= 4096 && (magic === 0xfeedfacf || magic === 0xcffaedfe)) {
-            const cputype = buf.readUInt32LE(4);
-            const expectedCpu = platform === 'macos-arm64' ? 0x0100000c : 0x01000007;
-            if (cputype !== expectedCpu) {
-                throw new Error(`binary_arch_mismatch:${binName}`);
-            }
-        }
-        return;
-    }
-}
 
-function dosDateTime(date) {
-    const d = new Date(date);
-    const y = Math.max(1980, d.getUTCFullYear());
-    return {
-        time: (d.getUTCHours() << 11) | (d.getUTCMinutes() << 5) | Math.floor(d.getUTCSeconds() / 2),
-        date: ((y - 1980) << 9) | ((d.getUTCMonth() + 1) << 5) | d.getUTCDate(),
-    };
-}
-
-/** entries: [{ name, data: Buffer, mode? }] -> Buffer (ZIP32, UTF-8 names, deflate) */
-function writeZip(entries, { mtime = '1980-01-01T00:00:00Z' } = {}) {
-    const { time, date } = dosDateTime(mtime);
-    const locals = [];
-    const centrals = [];
-    let offset = 0;
-    for (const e of [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-        const name = Buffer.from(e.name, 'utf8');
-        const crc = crc32(e.data);
-        const deflated = zlib.deflateRawSync(e.data, { level: 9 });
-        const useDeflate = deflated.length < e.data.length;
-        const body = useDeflate ? deflated : e.data;
-        const method = useDeflate ? 8 : 0;
-        const mode = e.mode || 0o644;
-
-        const lh = Buffer.alloc(30);
-        lh.writeUInt32LE(0x04034b50, 0);
-        lh.writeUInt16LE(20, 4);
-        lh.writeUInt16LE(0x0800, 6);
-        lh.writeUInt16LE(method, 8);
-        lh.writeUInt16LE(time, 10);
-        lh.writeUInt16LE(date, 12);
-        lh.writeUInt32LE(crc, 14);
-        lh.writeUInt32LE(body.length, 18);
-        lh.writeUInt32LE(e.data.length, 22);
-        lh.writeUInt16LE(name.length, 26);
-        lh.writeUInt16LE(0, 28);
-        locals.push(lh, name, body);
-
-        const ch = Buffer.alloc(46);
-        ch.writeUInt32LE(0x02014b50, 0);
-        ch.writeUInt16LE((3 << 8) | 20, 4);
-        ch.writeUInt16LE(20, 6);
-        ch.writeUInt16LE(0x0800, 8);
-        ch.writeUInt16LE(method, 10);
-        ch.writeUInt16LE(time, 12);
-        ch.writeUInt16LE(date, 14);
-        ch.writeUInt32LE(crc, 16);
-        ch.writeUInt32LE(body.length, 20);
-        ch.writeUInt32LE(e.data.length, 24);
-        ch.writeUInt16LE(name.length, 28);
-        ch.writeUInt32LE(((0o100000 | mode) << 16) >>> 0, 38);
-        ch.writeUInt32LE(offset, 42);
-        centrals.push(ch, name);
-        offset += lh.length + name.length + body.length;
-    }
-    const cd = Buffer.concat(centrals);
-    const count = entries.length;
-    const eocd = Buffer.alloc(22);
-    eocd.writeUInt32LE(0x06054b50, 0);
-    eocd.writeUInt16LE(count, 8);
-    eocd.writeUInt16LE(count, 10);
-    eocd.writeUInt32LE(cd.length, 12);
-    eocd.writeUInt32LE(offset, 16);
-    return Buffer.concat([...locals, cd, eocd]);
-}
-
-function readZip(buf) {
-    if (!Buffer.isBuffer(buf) || buf.length < 22) throw new Error('zip_invalid');
-    let eocd = -1;
-    for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xffff); i -= 1) {
-        if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
-    }
-    if (eocd < 0) throw new Error('zip_invalid_eocd');
-    const count = buf.readUInt16LE(eocd + 10);
-    const cdSize = buf.readUInt32LE(eocd + 12);
-    const cdOffset = buf.readUInt32LE(eocd + 16);
-    if (cdOffset + cdSize > eocd) throw new Error('zip_invalid_cd');
-    const entries = [];
-    let p = cdOffset;
-    for (let i = 0; i < count; i += 1) {
-        if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('zip_invalid_entry');
-        const flags = buf.readUInt16LE(p + 8);
-        const method = buf.readUInt16LE(p + 10);
-        const crc = buf.readUInt32LE(p + 16);
-        const csize = buf.readUInt32LE(p + 20);
-        const usize = buf.readUInt32LE(p + 24);
-        const nlen = buf.readUInt16LE(p + 28);
-        const xlen = buf.readUInt16LE(p + 30);
-        const clen = buf.readUInt16LE(p + 32);
-        const extAttr = buf.readUInt32LE(p + 38);
-        const local = buf.readUInt32LE(p + 42);
-        const name = buf.slice(p + 46, p + 46 + nlen).toString(flags & 0x800 ? 'utf8' : 'latin1');
-        p += 46 + nlen + xlen + clen;
-        const dataStart = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
-        const raw = buf.slice(dataStart, dataStart + csize);
-        const data = method === 0 ? Buffer.from(raw) : zlib.inflateRawSync(raw);
-        if (data.length !== usize || crc32(data) !== crc) throw new Error(`zip_crc_mismatch:${name}`);
-        entries.push({ name, data, mode: (extAttr >>> 16) & 0o777 });
-    }
-    return entries;
-}
 
 function verifyBuiltArchive(buf, expectedVersion, expectedPlatform) {
     const prefix = `RisuMote-${expectedVersion}/`;

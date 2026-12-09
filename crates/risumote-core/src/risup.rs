@@ -59,8 +59,14 @@ pub enum RisupError {
     Encrypt,
 }
 
+const RISUP_AES_KEY_SEED: &[u8] = b"risupreset";
+const RISUP_NONCE: [u8; 12] = [0u8; 12];
+const AES_GCM_TAG_LEN: usize = 16;
+const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const RISUP_PRESET_VERSION: i64 = 2;
+
 fn aes_key() -> [u8; 32] {
-    let digest = Sha256::digest(b"risupreset");
+    let digest = Sha256::digest(RISUP_AES_KEY_SEED);
     let mut key = [0u8; 32];
     key.copy_from_slice(&digest);
     key
@@ -133,7 +139,6 @@ fn json_to_mp(val: &JsonValue) -> MpValue {
 }
 
 pub fn decode_risup_preset(buf: &[u8]) -> Result<JsonValue, RisupError> {
-    const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
     if buf.is_empty() {
         return Err(RisupError::Empty);
     }
@@ -182,12 +187,12 @@ pub fn decode_risup_preset(buf: &[u8]) -> Result<JsonValue, RisupError> {
         _ => return Err(RisupError::InvalidPayload),
     };
 
-    if enc_bytes.len() <= 16 {
+    if enc_bytes.len() <= AES_GCM_TAG_LEN {
         return Err(RisupError::InvalidPayload);
     }
 
     let cipher = Aes256Gcm::new_from_slice(&aes_key()).map_err(|_| RisupError::Decrypt)?;
-    let nonce = Nonce::from_slice(&[0u8; 12]);
+    let nonce = Nonce::from_slice(&RISUP_NONCE);
     let decrypted = cipher
         .decrypt(nonce, enc_bytes.as_slice())
         .map_err(|_| RisupError::Decrypt)?;
@@ -208,7 +213,7 @@ pub fn encode_risup_preset(preset: &JsonValue) -> Result<Vec<u8>, RisupError> {
         .map_err(|e| RisupError::MsgPackEncode(e.to_string()))?;
 
     let cipher = Aes256Gcm::new_from_slice(&aes_key()).map_err(|_| RisupError::Encrypt)?;
-    let nonce = Nonce::from_slice(&[0u8; 12]);
+    let nonce = Nonce::from_slice(&RISUP_NONCE);
     let enc_buf = cipher
         .encrypt(nonce, inner_bytes.as_slice())
         .map_err(|_| RisupError::Encrypt)?;
@@ -216,7 +221,7 @@ pub fn encode_risup_preset(preset: &JsonValue) -> Result<Vec<u8>, RisupError> {
     let outer = MpValue::Map(vec![
         (
             MpValue::String("presetVersion".into()),
-            MpValue::Integer(2.into()),
+            MpValue::Integer(RISUP_PRESET_VERSION.into()),
         ),
         (
             MpValue::String("type".into()),

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const INDEX_HTML_TEMPLATE: &str = include_str!("../../../web/index.html");
-const BOOTSTRAP_CONSTANTS_JSON: &str = include_str!("../../../web/bootstrap-constants.json");
+use risumote_core::bootstrap::BOOTSTRAP_CONSTANTS_JSON;
 
 /// Matches ECMAScript `encodeURIComponent` unescaped set: `A-Za-z0-9 - _ . ! ~ * ' ( )`.
 const ECMA_URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC

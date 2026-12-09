@@ -31,7 +31,11 @@ pub fn build_live_gui_viewer_srcdoc(
     transparent: bool,
 ) -> String {
     let (scheme, opaque_bg, text) = theme_palette(theme);
-    let bg = if transparent { "transparent" } else { opaque_bg };
+    let bg = if transparent {
+        "transparent"
+    } else {
+        opaque_bg
+    };
     let safe_meta_json = escape_json_for_script_tag(&json!({
         "name": plugin_name,
         "displayName": if display_name.is_empty() { plugin_name } else { display_name },

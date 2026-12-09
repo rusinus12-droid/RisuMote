@@ -3,7 +3,9 @@
 // 전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
 //! RisuMote HTTP/SSE server, PC bridge broker, and CLI.
 
+pub(crate) mod constants;
 pub(crate) mod direct_routes;
+pub(crate) mod http_util;
 pub(crate) mod media_routes;
 pub(crate) mod module_routes;
 pub(crate) mod plugin_routes;
