@@ -143,3 +143,71 @@ fn lenient_config_loading_and_38_provider_detection() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn embedding_config_defaults_normalization_sanitization_and_readiness() {
+    let def = EmbeddingConfig::default();
+    assert_eq!(def.provider, "openai");
+    assert_eq!(def.model, "text-embedding-3-small");
+    assert_eq!(def.timeout_ms, 30_000);
+    assert!(!is_embedding_configured(&def));
+
+    let mut ollama_cfg = EmbeddingConfig {
+        provider: "ollama".to_string(),
+        base_url: String::new(),
+        api_key: String::new(),
+        model: "nomic-embed-text".to_string(),
+        timeout_ms: 100,
+        extra: Default::default(),
+    };
+    normalize_embedding_config(&mut ollama_cfg);
+    assert_eq!(ollama_cfg.base_url, "http://localhost:11434/api/embed");
+    assert_eq!(ollama_cfg.timeout_ms, 1_000);
+    assert!(is_embedding_configured(&ollama_cfg));
+
+    let mut gem_cfg = EmbeddingConfig {
+        provider: "Google AI".to_string(),
+        base_url: String::new(),
+        api_key: "AIzaSy-secret-key-1234".to_string(),
+        model: "gemini-embedding-001".to_string(),
+        timeout_ms: 0,
+        extra: Default::default(),
+    };
+    normalize_embedding_config(&mut gem_cfg);
+    assert_eq!(gem_cfg.provider, "gemini");
+    assert_eq!(gem_cfg.timeout_ms, 30_000);
+    assert!(is_embedding_configured(&gem_cfg));
+
+    let mut vertex_cfg = EmbeddingConfig {
+        provider: "vertex-gemini".to_string(),
+        base_url: String::new(),
+        api_key: "{\"client_email\":\"a@b.iam.gserviceaccount.com\"}".to_string(),
+        model: "text-embedding-005".to_string(),
+        timeout_ms: 999_999,
+        extra: Default::default(),
+    };
+    normalize_embedding_config(&mut vertex_cfg);
+    assert_eq!(vertex_cfg.provider, "vertex");
+    assert_eq!(vertex_cfg.timeout_ms, 600_000);
+    assert!(!is_embedding_configured(&vertex_cfg));
+    vertex_cfg.base_url = "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/text-embedding-005:predict".to_string();
+    assert!(is_embedding_configured(&vertex_cfg));
+
+    let custom_cfg = EmbeddingConfig {
+        provider: "custom".to_string(),
+        base_url: "http://127.0.0.1:9000/v1".to_string(),
+        api_key: String::new(),
+        model: String::new(),
+        timeout_ms: 30_000,
+        extra: Default::default(),
+    };
+    assert!(is_embedding_configured(&custom_cfg));
+
+    let mut relay = RelayConfig::default();
+    relay.embedding = gem_cfg;
+    let sanitized = sanitize_config_for_client(&relay);
+    assert!(sanitized["embedding"].get("apiKey").is_none());
+    assert_eq!(sanitized["embedding"]["hasKey"], true);
+    assert_eq!(sanitized["embedding"]["keyPreview"], "AIza...1234");
+    assert_eq!(sanitized["embedding"]["configured"], true);
+}

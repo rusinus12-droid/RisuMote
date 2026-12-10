@@ -11,8 +11,9 @@ use serde_json::{Map, Value};
 use super::{DEFAULT_AUX_PROFILE_ID, DEFAULT_NEGATIVE_BASE};
 use crate::constants::{
     BUNDLED_LEAVE_PRESET_ID, DEFAULT_ANTHROPIC_MESSAGES_URL, DEFAULT_CLAUDE_MAX_TOKENS,
-    DEFAULT_COMFY_TIMEOUT_MS, DEFAULT_GEMINI_API_BASE, DEFAULT_IMAGE_HEIGHT, DEFAULT_IMAGE_SCALE,
-    DEFAULT_IMAGE_STEPS, DEFAULT_IMAGE_WIDTH, DEFAULT_TTS_TIMEOUT_MS,
+    DEFAULT_COMFY_TIMEOUT_MS, DEFAULT_EMBED_MODEL, DEFAULT_EMBED_TIMEOUT_MS,
+    DEFAULT_GEMINI_API_BASE, DEFAULT_IMAGE_HEIGHT, DEFAULT_IMAGE_SCALE, DEFAULT_IMAGE_STEPS,
+    DEFAULT_IMAGE_WIDTH, DEFAULT_TTS_TIMEOUT_MS,
 };
 use crate::lenient_serde;
 
@@ -257,6 +258,36 @@ impl Default for TtsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct EmbeddingConfig {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
+    pub provider: String,
+    #[serde(alias = "url", deserialize_with = "lenient_serde::string_or_default")]
+    pub base_url: String,
+    #[serde(alias = "key", deserialize_with = "lenient_serde::string_or_default")]
+    pub api_key: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
+    pub model: String,
+    #[serde(alias = "timeout", deserialize_with = "lenient_serde::u64_or_default")]
+    pub timeout_ms: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            provider: "openai".to_string(),
+            base_url: String::new(),
+            api_key: String::new(),
+            model: DEFAULT_EMBED_MODEL.to_string(),
+            timeout_ms: DEFAULT_EMBED_TIMEOUT_MS,
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct RelayConfig {
     #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub active_profile_id: String,
@@ -288,6 +319,7 @@ pub struct RelayConfig {
     pub bot_thumbs: BTreeMap<String, Value>,
     pub image_gen: ImageGenConfig,
     pub tts: TtsConfig,
+    pub embedding: EmbeddingConfig,
     #[serde(deserialize_with = "lenient_serde::vec_skip_invalid")]
     pub profiles: Vec<ModelProfile>,
     pub translator: TranslatorConfig,
@@ -314,6 +346,7 @@ impl Default for RelayConfig {
             bot_thumbs: BTreeMap::new(),
             image_gen: ImageGenConfig::default(),
             tts: TtsConfig::default(),
+            embedding: EmbeddingConfig::default(),
             profiles: default_profiles(),
             translator: TranslatorConfig::default(),
             extra: Map::new(),

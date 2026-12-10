@@ -48,9 +48,10 @@ use crate::module_routes::{
     post_modules_interaction, post_triggers_run, rebuild_displayed_snapshot,
 };
 use crate::router_routes::{
-    delete_logs, get_log_detail, get_logs, get_router_providers, get_v1_models, post_router_config,
-    post_router_models, post_translate, post_translations_lookup, post_translations_segments,
-    post_v1_chat_completions,
+    delete_logs, get_embedding_status, get_log_detail, get_logs, get_router_providers,
+    get_v1_models, post_embedding_cache_clear, post_embedding_embed, post_embedding_test,
+    post_router_config, post_router_models, post_translate, post_translations_lookup,
+    post_translations_segments, post_v1_chat_completions, post_v1_embeddings,
 };
 use crate::state::{
     now_ms, parse_data_image_uri, AppState, CachedAsset, CachedCharAssetList, CharAssetItem,
@@ -142,6 +143,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/router/providers", get(get_router_providers))
         .route("/api/router/models", post(post_router_models))
+        .route("/api/embedding/status", get(get_embedding_status))
+        .route("/api/embedding/test", post(post_embedding_test))
+        .route(
+            "/api/embedding/embed",
+            post(post_embedding_embed).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route("/api/embedding/cache/clear", post(post_embedding_cache_clear))
         .route("/api/logs", get(get_logs).delete(delete_logs))
         .route("/api/logs/{req_id}", get(get_log_detail))
         .route("/api/translations/lookup", post(post_translations_lookup))
@@ -295,6 +303,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/chat/completions",
             post(post_v1_chat_completions).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/embeddings",
+            post(post_v1_embeddings).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

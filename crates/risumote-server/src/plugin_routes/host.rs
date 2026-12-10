@@ -128,6 +128,86 @@ impl PluginHost for ServerPluginHost {
         Box::pin(async move { run_unified_backend_llm(&state, req, &label).await })
     }
 
+    fn run_embedding(&self, req: Value, _plugin_name: &str) -> BoxFuture<'_, Value> {
+        let Some(state) = self.state.upgrade() else {
+            return Box::pin(async {
+                json!({ "ok": false, "error": "Server unavailable" })
+            });
+        };
+        Box::pin(async move {
+            let action = req
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let cfg = state.config.read().await.embedding.clone();
+            if action == "status" {
+                let st = state.embedding.status(&cfg);
+                let mut obj = match serde_json::to_value(&st) {
+                    Ok(Value::Object(m)) => m,
+                    _ => Map::new(),
+                };
+                obj.insert("ok".to_string(), Value::Bool(true));
+                return Value::Object(obj);
+            }
+            if action == "similarity" {
+                let a: Vec<f64> = req
+                    .get("a")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_f64).collect())
+                    .unwrap_or_default();
+                let b: Vec<f64> = req
+                    .get("b")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_f64).collect())
+                    .unwrap_or_default();
+                return json!({
+                    "ok": true,
+                    "score": risumote_router::embedding::cosine_similarity(&a, &b),
+                });
+            }
+            if action == "embedMany" || req.get("texts").and_then(Value::as_array).is_some() {
+                let texts: Vec<String> = req
+                    .get("texts")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if texts.is_empty() {
+                    return json!({ "ok": false, "error": "texts array is empty" });
+                }
+                return match state.embedding.embed_many(&cfg, &texts).await {
+                    Ok(res) => json!({
+                        "ok": true,
+                        "provider": res.provider,
+                        "model": res.model,
+                        "dims": res.dims,
+                        "embeddings": res.embeddings,
+                    }),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                };
+            }
+            let text = req.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.trim().is_empty() {
+                return json!({ "ok": false, "error": "text is required" });
+            }
+            match state.embedding.embed(&cfg, text).await {
+                Ok(res) => json!({
+                    "ok": true,
+                    "provider": res.provider,
+                    "model": res.model,
+                    "dims": res.dims,
+                    "cached": res.cached,
+                    "embedding": res.embedding,
+                }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        })
+    }
+
     fn eval_cbs(&self, src: &str, ctx: Value) -> String {
         let mut cbs = build_cbs_ctx_from_eval_args(&ctx);
         eval_preset_cbs(src, &mut cbs)

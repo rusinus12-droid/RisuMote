@@ -575,6 +575,10 @@ impl PluginAdapter {
                 }
                 Ok(self.host.run_llm(req, plugin_name).await)
             }
+            "runEmbedding" => {
+                let req = a.first().cloned().unwrap_or_else(|| json!({}));
+                Ok(self.host.run_embedding(req, plugin_name).await)
+            }
             "ipcPost" => {
                 let target = arg0_str;
                 let channel = a.get(1).map(value_to_plain_str).unwrap_or_default();

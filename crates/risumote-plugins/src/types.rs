@@ -429,6 +429,10 @@ pub trait PluginHost: Send + Sync {
 
     fn run_llm(&self, req: Value, plugin_name: &str) -> BoxFuture<'_, Value>;
 
+    fn run_embedding(&self, _req: Value, _plugin_name: &str) -> BoxFuture<'_, Value> {
+        Box::pin(async { serde_json::json!({ "ok": false, "error": "Embedding host unavailable" }) })
+    }
+
     fn eval_cbs(&self, src: &str, ctx: Value) -> String;
 
     fn eval_cbs_with_vars(&self, src: &str, ctx: Value) -> (String, Map<String, Value>) {

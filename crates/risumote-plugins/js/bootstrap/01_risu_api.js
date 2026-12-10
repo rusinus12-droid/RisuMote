@@ -358,6 +358,7 @@
       nativeFetch: (url, opts) => makeHostFetch(url, opts, false),
       risuFetch: (url, opts) => makeHostFetch(url, opts, true),
       runLLMModel: (req) => __rsHostCall('runLLMModel', [req || {}]),
+      runEmbedding: (req) => __rsHostCall('runEmbedding', [req || {}]),
 
       getCurrentCharacterIndex: () => __rsHostCall('dbGetCurrentCharacterIndex', []),
       getCurrentChatIndex: () => __rsHostCall('dbGetCurrentChatIndex', []),

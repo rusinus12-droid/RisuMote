@@ -16,11 +16,15 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::atomic_fs::{resolve_read_path, write_atomic_private};
-use crate::constants::BUNDLED_LEAVE_PRESET_ID;
+use crate::constants::{
+    BUNDLED_LEAVE_PRESET_ID, DEFAULT_EMBED_TIMEOUT_MS, DEFAULT_OLLAMA_EMBED_URL,
+};
 
 pub use provider_detect::detect_provider_preset_id;
 pub use sanitize::{mask_key, sanitize_config_for_client};
-pub use schema::{ImageGenConfig, ModelProfile, RelayConfig, TranslatorConfig, TtsConfig};
+pub use schema::{
+    EmbeddingConfig, ImageGenConfig, ModelProfile, RelayConfig, TranslatorConfig, TtsConfig,
+};
 
 pub const CONFIG_FILE: &str = ".risumote-config.json";
 pub const LEGACY_CONFIG_FILE: &str = ".risustand-config.json";
@@ -38,6 +42,56 @@ pub fn normalize_direct_pipeline_mode(raw: &str) -> String {
     match raw {
         "single" | "two_pass" => raw.to_string(),
         _ => "single".to_string(),
+    }
+}
+
+pub fn canonical_embed_provider(raw: &str) -> String {
+    let norm: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .collect();
+    match norm.as_str() {
+        "" => "openai".to_string(),
+        "google" | "google_ai" => "gemini".to_string(),
+        "lm_studio" => "lmstudio".to_string(),
+        "vertex-gemini" | "vertex-openai" => "vertex".to_string(),
+        _ => norm,
+    }
+}
+
+pub fn embed_provider_allows_empty_key(provider: &str) -> bool {
+    matches!(
+        canonical_embed_provider(provider).as_str(),
+        "ollama" | "lmstudio"
+    )
+}
+
+pub fn normalize_embedding_config(cfg: &mut EmbeddingConfig) {
+    cfg.provider = canonical_embed_provider(&cfg.provider);
+    cfg.base_url = cfg.base_url.trim().to_string();
+    cfg.api_key = cfg.api_key.trim().to_string();
+    cfg.model = cfg.model.trim().to_string();
+    if cfg.provider == "ollama" && cfg.base_url.is_empty() {
+        cfg.base_url = DEFAULT_OLLAMA_EMBED_URL.to_string();
+    }
+    if cfg.timeout_ms == 0 {
+        cfg.timeout_ms = DEFAULT_EMBED_TIMEOUT_MS;
+    } else {
+        cfg.timeout_ms = cfg.timeout_ms.clamp(1_000, 600_000);
+    }
+}
+
+pub fn is_embedding_configured(cfg: &EmbeddingConfig) -> bool {
+    let prov = canonical_embed_provider(&cfg.provider);
+    if cfg.model.trim().is_empty() && prov != "custom" {
+        return false;
+    }
+    match prov.as_str() {
+        "vertex" => !cfg.api_key.trim().is_empty() && !cfg.base_url.trim().is_empty(),
+        "custom" => !cfg.base_url.trim().is_empty(),
+        _ => embed_provider_allows_empty_key(&prov) || !cfg.api_key.trim().is_empty(),
     }
 }
 
@@ -86,6 +140,7 @@ pub fn load_config(root: &Path) -> RelayConfig {
     }
     cfg.direct_history_mode = normalize_direct_history_mode(&cfg.direct_history_mode);
     cfg.direct_pipeline_mode = normalize_direct_pipeline_mode(&cfg.direct_pipeline_mode);
+    normalize_embedding_config(&mut cfg.embedding);
     if !cfg.backend_plugins.is_object() {
         cfg.backend_plugins = Value::Object(Map::new());
     }

@@ -355,8 +355,10 @@
     <div class="card">
       <h3>🔗 PC RisuAI 프록시 연동 주소</h3>
       <div class="mono">http://127.0.0.1:__RS_PORT__/v1/chat/completions</div>
+      <div class="mono" style="margin-top:6px;">http://127.0.0.1:__RS_PORT__/v1/embeddings</div>
       <div class="hint">
         PC RisuAI의 모델(Reverse Proxy / OpenAI 호환) URL을 위 주소로, API 키에 <b>Security Token</b>(로컬 PC 외 원격 프록시 호출 시 필수), 모델 이름에 <code>risumote-router</code>를 지정하면 아래에서 고른 모델·프롬프트가 실시간 반영됩니다.<br>
+        임베딩 프록시(<code>/v1/embeddings</code>, 모델명 <code>risumote-embedding</code>)도 동일한 보안 토큰으로 아래 <b>임베딩 연결</b> 설정을 그대로 공유합니다.<br>
         프로필의 Temperature · Max Tokens를 입력하면 모든 프로바이더(OpenAI 호환 · Anthropic · Gemini)에서 RisuAI 값보다 우선 적용되며, 비우면 RisuAI 설정을 유지합니다.
       </div>
     </div>
@@ -460,6 +462,42 @@
         <input type="file" id="directPresetFile" accept=".risup,.json" style="display:none;" />
         <button type="button" class="btn danger" id="directPresetDelBtn" style="display:none; margin-left:auto;">삭제</button>
       </div>
+    </div>
+
+    <div class="card" id="embeddingConfigCard">
+      <h3>
+        <span>⌬ 임베딩 연결</span>
+        <span class="badge" id="embStatusBadge">미사용</span>
+      </h3>
+      <div class="hint" style="margin-top:0; margin-bottom:6px;">
+        의미가 비슷한 과거 장면·기억을 벡터로 검색할 때 사용하는 임베딩 모델 연결입니다. OpenAI 호환 프록시(<code>/v1/embeddings</code>)와 백엔드 플러그인(<code>runEmbedding</code>)이 함께 사용합니다.
+      </div>
+      <label class="f-label">임베딩 제공사</label>
+      <select class="f-inp" id="embProvider"></select>
+      <div class="hint" id="embProviderHint" style="margin-top:4px;"></div>
+      <label class="f-label">엔드포인트 URL (비우면 제공사 기본 주소)</label>
+      <input class="f-inp" id="embUrl" placeholder="https://api.openai.com/v1" />
+      <div id="embKeyWrap">
+        <label class="f-label" id="embKeyLabel">API 키 (PC 로컬 파일에만 저장, 비우면 기존 유지)</label>
+        <input class="f-inp" id="embKey" type="password" placeholder="sk-..." />
+        <textarea class="f-inp" id="embVertexKey" rows="4" placeholder='{"client_email":"...","private_key":"-----BEGIN PRIVATE KEY-----..."}' style="display:none; font-family:monospace; font-size:12px;"></textarea>
+      </div>
+      <label class="f-label">임베딩 모델 ID</label>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <input class="f-inp" id="embModel" placeholder="text-embedding-3-small" style="flex:1; min-width:0;" />
+        <button type="button" class="btn sec" id="embLoadModelsBtn" style="flex-shrink:0;">🔄 모델 불러오기</button>
+      </div>
+      <select class="f-inp" id="embModelPick" style="display:none; margin-top:6px;"></select>
+      <div class="hint" id="embModelStatus" style="margin-top:4px;"></div>
+      <label class="f-label">타임아웃 (ms)</label>
+      <input class="f-inp" id="embTimeout" type="number" min="1000" max="600000" step="1000" value="30000" />
+      <div class="btn-row" style="margin-top:10px;">
+        <button type="button" class="btn" id="saveEmbBtn">💾 임베딩 설정 저장</button>
+        <button type="button" class="btn sec" id="testEmbBtn">🧪 연결 테스트</button>
+        <button type="button" class="btn sec" id="clearEmbCacheBtn">🗑️ 캐시 비우기</button>
+      </div>
+      <div class="hint" id="embTestStatus" style="margin-top:6px;"></div>
+      <div class="hint" id="embStatsHint" style="margin-top:4px;"></div>
     </div>
 
     <div class="card" id="imageGenCard">

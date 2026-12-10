@@ -28,6 +28,10 @@ pub const DEFAULT_IMAGE_STEPS: u32 = 28;
 pub const DEFAULT_IMAGE_SCALE: f64 = 5.0;
 pub const DEFAULT_COMFY_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_TTS_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_EMBED_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_EMBED_MODEL: &str = "text-embedding-3-small";
+pub const DEFAULT_OLLAMA_EMBED_URL: &str = "http://localhost:11434/api/embed";
+pub const DEFAULT_OLLAMA_EMBED_MODEL: &str = "nomic-embed-text";
 pub const DEFAULT_CLAUDE_MAX_TOKENS: &str = "4096";
 
 pub const MEDIA_EXTENSIONS: &[&str] = &[

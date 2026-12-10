@@ -6,8 +6,8 @@
 use serde_json::{Map, Value};
 
 use super::{
-    detect_provider_preset_id, normalize_direct_history_mode, normalize_direct_pipeline_mode,
-    RelayConfig, DEFAULT_AUX_PROFILE_ID,
+    detect_provider_preset_id, is_embedding_configured, normalize_direct_history_mode,
+    normalize_direct_pipeline_mode, RelayConfig, DEFAULT_AUX_PROFILE_ID,
 };
 use crate::constants::BUNDLED_LEAVE_PRESET_ID;
 use crate::util::json_scalar_to_string;
@@ -50,6 +50,15 @@ pub fn sanitize_config_for_client(cfg: &RelayConfig) -> Value {
     let mut tr_val = serde_json::to_value(&cfg.translator).unwrap_or(Value::Object(Map::new()));
     strip_api_key_field(&mut tr_val);
 
+    let mut emb_val = serde_json::to_value(&cfg.embedding).unwrap_or(Value::Object(Map::new()));
+    strip_api_key_field(&mut emb_val);
+    if let Some(obj) = emb_val.as_object_mut() {
+        obj.insert(
+            "configured".to_string(),
+            Value::Bool(is_embedding_configured(&cfg.embedding)),
+        );
+    }
+
     let profiles: Vec<Value> = cfg
         .profiles
         .iter()
@@ -89,6 +98,7 @@ pub fn sanitize_config_for_client(cfg: &RelayConfig) -> Value {
         "remoteDirectOnly": cfg.remote_direct_only,
         "imageGen": img_val,
         "tts": tts_val,
+        "embedding": emb_val,
         "profiles": profiles,
         "translator": tr_val,
     })

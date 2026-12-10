@@ -821,3 +821,374 @@ async fn router_config_presets_state_update_flag_and_sse_shutdown() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn embedding_config_proxy_test_and_cache() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct EmbedUpstreamState {
+        openai_calls: AtomicUsize,
+        cohere_calls: AtomicUsize,
+        gemini_calls: AtomicUsize,
+        ollama_embed_calls: AtomicUsize,
+        ollama_legacy_calls: AtomicUsize,
+        ollama_404: AtomicBool,
+    }
+
+    let up_state = Arc::new(EmbedUpstreamState::default());
+
+    async fn up_openai_embed(
+        State(st): State<Arc<EmbedUpstreamState>>,
+        headers: HeaderMap,
+        body: bytes::Bytes,
+    ) -> Response {
+        st.openai_calls.fetch_add(1, Ordering::SeqCst);
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(auth, "Bearer sk-embed-secret-9999");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let text = v["input"][0].as_str().unwrap_or("");
+        let vec = if text == "connection probe" {
+            vec![0.5, 0.5, 0.5]
+        } else {
+            vec![0.1, 0.2, 0.3]
+        };
+        axum::Json(json!({
+            "object": "list",
+            "data": [{ "object": "embedding", "index": 0, "embedding": vec }],
+            "model": v["model"]
+        }))
+        .into_response()
+    }
+
+    async fn up_cohere_embed(
+        State(st): State<Arc<EmbedUpstreamState>>,
+        headers: HeaderMap,
+        body: bytes::Bytes,
+    ) -> Response {
+        st.cohere_calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer co-secret-1234")
+        );
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["input_type"], "search_document");
+        axum::Json(json!({ "embeddings": { "float": [[0.2, 0.4, 0.6, 0.8]] } })).into_response()
+    }
+
+    async fn up_gemini_embed(
+        State(st): State<Arc<EmbedUpstreamState>>,
+        headers: HeaderMap,
+        _body: bytes::Bytes,
+    ) -> Response {
+        st.gemini_calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+            Some("AIza-embed-1234")
+        );
+        axum::Json(json!({ "embedding": { "values": [0.9, 0.1] } })).into_response()
+    }
+
+    async fn up_ollama_embed(
+        State(st): State<Arc<EmbedUpstreamState>>,
+        headers: HeaderMap,
+        _body: bytes::Bytes,
+    ) -> Response {
+        st.ollama_embed_calls.fetch_add(1, Ordering::SeqCst);
+        assert!(headers.get("authorization").is_none());
+        if st.ollama_404.load(Ordering::SeqCst) {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
+        axum::Json(json!({ "embeddings": [[0.3, 0.6, 0.9]] })).into_response()
+    }
+
+    async fn up_ollama_legacy(
+        State(st): State<Arc<EmbedUpstreamState>>,
+        body: bytes::Bytes,
+    ) -> Response {
+        st.ollama_legacy_calls.fetch_add(1, Ordering::SeqCst);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["prompt"].as_str().is_some());
+        axum::Json(json!({ "embedding": [0.7, 0.8] })).into_response()
+    }
+
+    async fn up_models() -> Response {
+        axum::Json(json!({
+            "data": [{ "id": "text-embedding-3-small" }, { "id": "text-embedding-3-large" }]
+        }))
+        .into_response()
+    }
+
+    let up_app = Router::new()
+        .route("/v1/embeddings", post(up_openai_embed))
+        .route("/v2/embed", post(up_cohere_embed))
+        .route("/models/{model_action}", post(up_gemini_embed))
+        .route("/api/embed", post(up_ollama_embed))
+        .route("/api/embeddings", post(up_ollama_legacy))
+        .route("/v1/models", get(up_models))
+        .with_state(up_state.clone());
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_handle = tokio::spawn(async move {
+        axum::serve(up_listener, up_app).await.unwrap();
+    });
+    let up_base = format!("http://{up_addr}");
+
+    let cfg = RelayConfig {
+        active_profile_id: "p1".into(),
+        profiles: vec![ModelProfile {
+            id: "p1".into(),
+            name: "Main".into(),
+            provider_type: "openai_compat".into(),
+            model: "gpt-main-test".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (base, state, handle) = spawn_relay_with_config("emb-proxy-secret", cfg).await;
+    let client = Client::new();
+
+    // 1) Save OpenAI-compatible embedding config and check sanitization
+    let save_resp: Value = client
+        .post(format!("{base}/api/router/config"))
+        .header("X-RisuMote-Token", "emb-proxy-secret")
+        .json(&json!({
+            "embedding": {
+                "provider": "openai",
+                "baseUrl": format!("{up_base}/v1"),
+                "apiKey": "sk-embed-secret-9999",
+                "model": "text-embedding-3-small",
+                "timeoutMs": 10000
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(save_resp["embedding"].get("apiKey").is_none());
+    assert_eq!(save_resp["embedding"]["hasKey"], true);
+    assert_eq!(save_resp["embedding"]["keyPreview"], "sk-e...9999");
+    assert_eq!(save_resp["embedding"]["configured"], true);
+
+    // Preserves stored apiKey when updated with empty apiKey
+    let save_resp2: Value = client
+        .post(format!("{base}/api/router/config"))
+        .header("X-RisuMote-Token", "emb-proxy-secret")
+        .json(&json!({
+            "embedding": {
+                "provider": "openai",
+                "baseUrl": format!("{up_base}/v1"),
+                "apiKey": "",
+                "model": "text-embedding-3-large"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(save_resp2["embedding"]["hasKey"], true);
+    assert_eq!(save_resp2["embedding"]["model"], "text-embedding-3-large");
+
+    // 2) Cross-origin stored-key guard rejects test & model fetch to different origin without apiKey
+    let bad_origin_test = client
+        .post(format!("{base}/api/embedding/test"))
+        .header("X-RisuMote-Token", "emb-proxy-secret")
+        .json(&json!({
+            "embedding": {
+                "provider": "openai",
+                "baseUrl": "https://evil.example/v1",
+                "apiKey": "",
+                "model": "text-embedding-3-small"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin_test.status(), 400);
+
+    // Same-origin test uses stored key
+    let test_ok: Value = client
+        .post(format!("{base}/api/embedding/test"))
+        .header("X-RisuMote-Token", "emb-proxy-secret")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_ok["ok"], true);
+    assert_eq!(test_ok["dims"], 3);
+
+    // 3) GET /v1/models preserves index 0/1 and appends risumote-embedding
+    let models_json: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models_json["data"][0]["id"], "risumote-router");
+    assert_eq!(models_json["data"][1]["id"], "gpt-main-test");
+    assert!(models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "risumote-embedding"));
+
+    // 4) POST /v1/embeddings (loopback + remote bearer auth + LRU cache)
+    let calls_before = up_state.openai_calls.load(Ordering::SeqCst);
+    let proxy_res: Value = client
+        .post(format!("{base}/v1/embeddings"))
+        .json(&json!({ "model": "risumote-embedding", "input": ["hello libra", "second item"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(proxy_res["object"], "list");
+    assert_eq!(proxy_res["data"].as_array().unwrap().len(), 2);
+    assert_eq!(proxy_res["data"][0]["embedding"], json!([0.1, 0.2, 0.3]));
+    assert_eq!(
+        up_state.openai_calls.load(Ordering::SeqCst),
+        calls_before + 2
+    );
+
+    // Repeat identical input via /api/embedding/embed -> cache hit
+    let embed_cached: Value = client
+        .post(format!("{base}/api/embedding/embed"))
+        .header("X-RisuMote-Token", "emb-proxy-secret")
+        .json(&json!({ "text": "hello libra" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(embed_cached["ok"], true);
+    assert_eq!(embed_cached["cached"], true);
+    assert_eq!(
+        up_state.openai_calls.load(Ordering::SeqCst),
+        calls_before + 2
+    );
+
+    // Remote proxy auth check on /v1/embeddings
+    let app = build_router(state.clone());
+    let unauth = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let authed = app
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("authorization", "Bearer emb-proxy-secret")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"input":"hello libra"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), 200);
+
+    // Status & cache clear
+    let st_json: Value = client
+        .get(format!("{base}/api/embedding/status"))
+        .header("X-RisuMote-Token", "emb-proxy-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_json["configured"], true);
+    assert!(st_json["cacheHits"].as_u64().unwrap() >= 1);
+
+    let clr_json: Value = client
+        .post(format!("{base}/api/embedding/cache/clear"))
+        .header("X-RisuMote-Token", "emb-proxy-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clr_json["ok"], true);
+    assert!(clr_json["cleared"].as_u64().unwrap() >= 1);
+
+    // 5) Gemini, Cohere, and Ollama (including 404 fallback) through /api/router/config + /api/embedding/embed
+    for (prov, url, key, model, expected_dims) in [
+        ("gemini", up_base.clone(), "AIza-embed-1234", "gemini-embedding-001", 2),
+        ("cohere", up_base.clone(), "co-secret-1234", "embed-multilingual-v3.0", 4),
+        ("ollama", format!("{up_base}/api/embed"), "", "nomic-embed-text", 3),
+    ] {
+        let mut emb_patch = json!({
+            "provider": prov,
+            "baseUrl": url,
+            "model": model
+        });
+        if key.is_empty() {
+            emb_patch["clearKey"] = json!(true);
+        } else {
+            emb_patch["apiKey"] = json!(key);
+        }
+        client
+            .post(format!("{base}/api/router/config"))
+            .header("X-RisuMote-Token", "emb-proxy-secret")
+            .json(&json!({ "embedding": emb_patch }))
+            .send()
+            .await
+            .unwrap();
+        let res: Value = client
+            .post(format!("{base}/api/embedding/embed"))
+            .header("X-RisuMote-Token", "emb-proxy-secret")
+            .json(&json!({ "text": format!("probe-{prov}") }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true, "failed for provider {prov}: {res}");
+        assert_eq!(res["dims"], expected_dims);
+    }
+
+    up_state.ollama_404.store(true, Ordering::SeqCst);
+    let ol_fallback: Value = client
+        .post(format!("{base}/api/embedding/embed"))
+        .header("X-RisuMote-Token", "emb-proxy-secret")
+        .json(&json!({ "text": "ollama-legacy-fallback" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ol_fallback["ok"], true);
+    assert_eq!(ol_fallback["dims"], 2);
+    assert_eq!(up_state.ollama_legacy_calls.load(Ordering::SeqCst), 1);
+
+    handle.abort();
+    up_handle.abort();
+}

@@ -109,11 +109,137 @@ pub(crate) async fn get_v1_models(
             "owned_by": active.provider_type,
         }));
     }
+    let emb_cfg = state.config.read().await.embedding.clone();
+    if is_embedding_configured(&emb_cfg) {
+        data.push(json!({
+            "id": "risumote-embedding",
+            "object": "model",
+            "owned_by": "risumote",
+        }));
+        let emb_model = emb_cfg.model.trim();
+        if !emb_model.is_empty()
+            && !data
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some(emb_model))
+        {
+            data.push(json!({
+                "id": emb_model,
+                "object": "model",
+                "owned_by": canonical_embed_provider(&emb_cfg.provider),
+            }));
+        }
+    }
     json_response(
         StatusCode::OK,
         json!({ "object": "list", "data": data }),
         &headers,
     )
+}
+
+pub(crate) async fn post_v1_embeddings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: PeerIp,
+    body_bytes: bytes::Bytes,
+) -> Response {
+    if let Err(resp) = require_proxy_auth(&state, &headers, &peer) {
+        return resp;
+    }
+    let req_body: Value = if body_bytes.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": { "message": e.to_string(), "type": "invalid_request_error" } }),
+                    &headers,
+                );
+            }
+        }
+    };
+
+    let inputs: Vec<String> = match req_body.get("input") {
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.clone()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    if inputs.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "message": "input (string or non-empty string array) is required",
+                    "type": "invalid_request_error",
+                }
+            }),
+            &headers,
+        );
+    }
+
+    let embed_cfg = state.config.read().await.embedding.clone();
+    if !is_embedding_configured(&embed_cfg) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "message": "RisuMote 임베딩 연결이 설정되지 않았습니다. [모델/번역] 탭의 임베딩 연결 카드에서 설정해 주세요.",
+                    "type": "configuration_error",
+                }
+            }),
+            &headers,
+        );
+    }
+
+    let est_tokens: u64 = inputs
+        .iter()
+        .map(|s| ((s.chars().count() as f64) / 3.0).ceil().max(1.0) as u64)
+        .sum();
+
+    match state.embedding.embed_many(&embed_cfg, &inputs).await {
+        Ok(res) => {
+            let data: Vec<Value> = res
+                .embeddings
+                .into_iter()
+                .enumerate()
+                .map(|(idx, vec)| {
+                    json!({
+                        "object": "embedding",
+                        "index": idx,
+                        "embedding": vec,
+                    })
+                })
+                .collect();
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "object": "list",
+                    "data": data,
+                    "model": res.model,
+                    "usage": {
+                        "prompt_tokens": est_tokens,
+                        "total_tokens": est_tokens,
+                    }
+                }),
+                &headers,
+            )
+        }
+        Err(e) => json_response(
+            StatusCode::BAD_GATEWAY,
+            json!({
+                "error": {
+                    "message": e.to_string(),
+                    "type": "proxy_error",
+                }
+            }),
+            &headers,
+        ),
+    }
 }
 
 pub(crate) async fn post_v1_chat_completions(

@@ -2,6 +2,7 @@
 // 원작자의 명시적 허가 없는 리버스 엔지니어링 · 분석 · 개조 · 재배포를 금지합니다.
 // 전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
   const AI_PROVIDERS = __RS_AI_PROVIDER_PRESETS__;
+  const EMBEDDING_PROVIDERS = __RS_EMBEDDING_PROVIDER_PRESETS__;
   let token = localStorage.getItem('rs_token') || '';
   let currentTab = 'home';
   let lastState = null;

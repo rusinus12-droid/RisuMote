@@ -445,6 +445,150 @@
       "allowEmptyKey": true
     }
   ],
+  "embeddingProviderPresets": [
+    {
+      "id": "openai",
+      "label": "OpenAI",
+      "endpoint": "",
+      "placeholder": "https://api.openai.com/v1",
+      "modelsUrl": "https://api.openai.com/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "text-embedding-3-small",
+      "allowEmptyKey": false,
+      "keyType": "api_key",
+      "builtinModels": [
+        "text-embedding-3-small",
+        "text-embedding-3-large",
+        "text-embedding-ada-002"
+      ]
+    },
+    {
+      "id": "gemini",
+      "label": "Google Gemini",
+      "endpoint": "",
+      "placeholder": "https://generativelanguage.googleapis.com/v1beta",
+      "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/models",
+      "modelsPath": "/v1beta/models",
+      "defaultModel": "gemini-embedding-001",
+      "allowEmptyKey": false,
+      "keyType": "api_key",
+      "builtinModels": [
+        "gemini-embedding-001",
+        "text-embedding-004"
+      ]
+    },
+    {
+      "id": "vertex",
+      "label": "Google Vertex AI",
+      "endpoint": "",
+      "placeholder": "https://REGION-aiplatform.googleapis.com/v1/projects/PROJECT/locations/REGION/publishers/google/models/MODEL:predict",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "text-embedding-005",
+      "allowEmptyKey": false,
+      "keyType": "service_account_json",
+      "builtinModels": []
+    },
+    {
+      "id": "ollama",
+      "label": "Ollama (로컬)",
+      "endpoint": "http://localhost:11434/api/embed",
+      "placeholder": "http://localhost:11434/api/embed",
+      "modelsUrl": "http://127.0.0.1:11434/api/tags",
+      "modelsPath": "/api/tags",
+      "defaultModel": "nomic-embed-text",
+      "allowEmptyKey": true,
+      "keyType": "api_key",
+      "builtinModels": []
+    },
+    {
+      "id": "lmstudio",
+      "label": "LM Studio (로컬)",
+      "endpoint": "",
+      "placeholder": "http://localhost:1234/v1",
+      "modelsUrl": "http://127.0.0.1:1234/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "",
+      "allowEmptyKey": true,
+      "keyType": "api_key",
+      "builtinModels": []
+    },
+    {
+      "id": "voyageai",
+      "label": "Voyage AI",
+      "endpoint": "",
+      "placeholder": "https://api.voyageai.com/v1",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "voyage-3.5",
+      "allowEmptyKey": false,
+      "keyType": "api_key",
+      "builtinModels": [
+        "voyage-3.5",
+        "voyage-3.5-lite",
+        "voyage-3-large",
+        "voyage-multilingual-2"
+      ]
+    },
+    {
+      "id": "cohere",
+      "label": "Cohere",
+      "endpoint": "",
+      "placeholder": "https://api.cohere.com/v2",
+      "modelsUrl": "https://api.cohere.com/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "embed-multilingual-v3.0",
+      "allowEmptyKey": false,
+      "keyType": "api_key",
+      "builtinModels": [
+        "embed-v4.0",
+        "embed-multilingual-v3.0",
+        "embed-english-v3.0",
+        "embed-multilingual-light-v3.0"
+      ]
+    },
+    {
+      "id": "jina",
+      "label": "Jina AI",
+      "endpoint": "",
+      "placeholder": "https://api.jina.ai/v1",
+      "modelsUrl": "",
+      "modelsPath": "",
+      "defaultModel": "jina-embeddings-v3",
+      "allowEmptyKey": false,
+      "keyType": "api_key",
+      "builtinModels": [
+        "jina-embeddings-v3",
+        "jina-embeddings-v2-base-en"
+      ]
+    },
+    {
+      "id": "mistral",
+      "label": "Mistral",
+      "endpoint": "",
+      "placeholder": "https://api.mistral.ai/v1",
+      "modelsUrl": "https://api.mistral.ai/v1/models",
+      "modelsPath": "/v1/models",
+      "defaultModel": "mistral-embed",
+      "allowEmptyKey": false,
+      "keyType": "api_key",
+      "builtinModels": [
+        "mistral-embed"
+      ]
+    },
+    {
+      "id": "custom",
+      "label": "사용자 지정 (OpenAI 호환)",
+      "endpoint": "",
+      "placeholder": "https://.../v1",
+      "modelsUrl": "",
+      "modelsPath": "/v1/models",
+      "defaultModel": "",
+      "allowEmptyKey": true,
+      "keyType": "api_key",
+      "builtinModels": []
+    }
+  ],
   "emptyInputContinueText": "직전 상황을 이어서 묘사하세요.",
   "ttsVoiceGroups": [
     {
@@ -877,5 +1021,5 @@
       "llmGuide": "Target TTS model is Qwen3-TTS (/v1/audio/speech with `instructions` style prompt). NEVER put [tag] or (tag) inside `text` (it would be spoken aloud!). Instead, write a concise natural-language vocal acting direction in `instruction` (Korean or English) describing the character's personality-driven timbre, emotion, and delivery pace (e.g. \"밝고 장난기 어린 한국어 여성 목소리, 살짝 들뜬 어조로 자연스럽게 말하기\"), plus a short emotion keyword in `tone`."
     }
   },
-  "expectedSha256Port8787V130": "f717d19fffe1c9c7b3f544c6e8819c933c811bcb8b0e3ce2ef14be184650a229"
+  "expectedSha256Port8787V130": "a8f8e7be6420dec98216281229dd12ae4a1e3143b33456580514b9ac4f57caa2"
 }

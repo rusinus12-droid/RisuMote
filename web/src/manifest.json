@@ -19,6 +19,7 @@
     "scripts/05_bot_menu_widgets.js",
     "scripts/06_tts_player.js",
     "scripts/07_tts_config_cast.js",
+    "scripts/07b_embedding_config.js",
     "scripts/08_remote_update.js",
     "scripts/09_request_logs.js",
     "scripts/10_plugin_adapter.js",

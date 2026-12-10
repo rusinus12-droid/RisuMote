@@ -2699,6 +2699,7 @@
       document.getElementById('imgGenComfyBox').style.display = provVal === 'comfyui' ? 'block' : 'none';
     }
     if (typeof hydrateTtsConfigUI === 'function') hydrateTtsConfigUI();
+    if (typeof hydrateEmbeddingConfigUI === 'function') hydrateEmbeddingConfigUI();
     document.getElementById('profileList').innerHTML = profs.map((p) => {
       const active = p.id === routerCfg.activeProfileId;
       const pMeta = getProviderMeta(inferClientProviderId(p.provider, p.providerType, p.baseUrl));

@@ -15,8 +15,9 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::stream::StreamExt;
 use risumote_core::config::{
-    normalize_direct_history_mode, normalize_direct_pipeline_mode, ImageGenConfig, ModelProfile,
-    TtsConfig,
+    canonical_embed_provider, is_embedding_configured, normalize_direct_history_mode,
+    normalize_direct_pipeline_mode, normalize_embedding_config, EmbeddingConfig, ImageGenConfig,
+    ModelProfile, TtsConfig,
 };
 use risumote_core::security::{
     extract_request_token, is_loopback_address, is_loopback_host_header, is_trusted_origin,
@@ -30,7 +31,8 @@ use risumote_router::messages::{
     apply_prompt_override, map_usage_to_openai, parse_optional_number,
 };
 use risumote_router::providers::{
-    detect_provider_preset_id, fetch_provider_models, list_provider_presets,
+    detect_provider_preset_id, fetch_embedding_models, fetch_provider_models,
+    list_embedding_provider_presets, list_provider_presets,
 };
 use risumote_router::translator::{
     is_valid_translation_key, translate_segments, translate_text, TRANSLATION_MAX_SEGMENTS,
@@ -49,3 +51,5 @@ mod config_logs;
 pub(crate) use config_logs::*;
 mod translate;
 pub(crate) use translate::*;
+mod embedding;
+pub(crate) use embedding::*;

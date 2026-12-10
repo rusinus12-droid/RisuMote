@@ -30,6 +30,7 @@ struct BootstrapConstants {
     rs_logo_svg: String,
     rs_mark_svg: String,
     ai_provider_presets: Value,
+    embedding_provider_presets: Value,
     empty_input_continue_text: String,
     tts_voice_groups: Value,
     tts_builtin_voice_references: Value,
@@ -54,6 +55,9 @@ pub fn render_web_app(port: u16, relay_version: &str) -> String {
     let presets_json = serde_json::to_string(&c.ai_provider_presets)
         .expect("serialize aiProviderPresets")
         .replace("</", "<\\/");
+    let embed_presets_json = serde_json::to_string(&c.embedding_provider_presets)
+        .expect("serialize embeddingProviderPresets")
+        .replace("</", "<\\/");
     let empty_cont = serde_json::to_string(&c.empty_input_continue_text)
         .expect("serialize emptyInputContinueText");
     let tts_groups = serde_json::to_string(&c.tts_voice_groups).expect("serialize ttsVoiceGroups");
@@ -70,6 +74,7 @@ pub fn render_web_app(port: u16, relay_version: &str) -> String {
         .replace("__RS_MARK_SVG__", &c.rs_mark_svg)
         .replace("__RS_PORT__", &port.to_string())
         .replace("__RS_AI_PROVIDER_PRESETS__", &presets_json)
+        .replace("__RS_EMBEDDING_PROVIDER_PRESETS__", &embed_presets_json)
         .replace("__RS_EMPTY_INPUT_CONTINUE_TEXT__", &empty_cont)
         .replace("__RS_TTS_VOICE_GROUPS__", &tts_groups)
         .replace("__RS_TTS_BUILTIN_VOICE_REFERENCES__", &tts_refs)

@@ -21,6 +21,7 @@ use risumote_media::{
     sanitize_image_gen_for_client, sanitize_tts_for_client, TtsProvider, TtsScriptStore,
 };
 use risumote_modules::ModuleAdapter;
+use risumote_router::embedding::EmbeddingService;
 use risumote_router::llm::{
     estimate_output_tokens, extract_completion_tokens, GenerationStartInfo, GenerationTracker,
     LlmClient,
@@ -126,6 +127,7 @@ pub struct AppState {
     pub fallback_inlays: RwLock<HashMap<String, Value>>,
     pub activity: Arc<ActivityTracker>,
     pub llm: Arc<LlmClient>,
+    pub embedding: Arc<EmbeddingService>,
     pub request_logs: Arc<RequestLogStore>,
     pub translation_store: Arc<TranslationStore>,
     pub translation_cache: Mutex<HashMap<String, String>>,
@@ -209,6 +211,7 @@ impl AppState {
                 fallback_inlays: RwLock::new(HashMap::new()),
                 activity,
                 llm,
+                embedding: Arc::new(EmbeddingService::new()),
                 request_logs: Arc::new(RequestLogStore::new()),
                 translation_store: Arc::new(TranslationStore::new(
                     Some(translations_path),
