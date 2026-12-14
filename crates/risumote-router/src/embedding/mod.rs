@@ -344,7 +344,9 @@ impl EmbeddingService {
         }
 
         let tx = tx.expect("leader sender");
-        let outcome = self.execute_upstream_embed(cfg, &prov, &model, &sig, &cache_key, &clean).await;
+        let outcome = self
+            .execute_upstream_embed(cfg, &prov, &model, &sig, &cache_key, &clean)
+            .await;
         {
             let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&cache_key);
@@ -504,9 +506,7 @@ impl EmbeddingService {
             .await
             .map_err(|e| RouterError::Message(e.to_string()))?;
         if !is_valid_vector(&vec) {
-            return Err(RouterError::Message(
-                "벡터를 받지 못했습니다.".to_string(),
-            ));
+            return Err(RouterError::Message("벡터를 받지 못했습니다.".to_string()));
         }
         Ok(EmbeddingTestResult {
             ok: true,
@@ -536,11 +536,7 @@ impl EmbeddingService {
     }
 
     pub fn clear_cache(&self) -> usize {
-        let cleared = self
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let cleared = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.auth_lock.lock().unwrap_or_else(|e| e.into_inner()) = AuthFailureLock::default();
         self.vertex_cache
             .lock()
@@ -588,7 +584,10 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent"
         );
         assert_eq!(
-            normalize_gemini_embed_endpoint("https://proxy.example.com/gem", "gemini-embedding-001"),
+            normalize_gemini_embed_endpoint(
+                "https://proxy.example.com/gem",
+                "gemini-embedding-001"
+            ),
             "https://proxy.example.com/gem/models/gemini-embedding-001:embedContent"
         );
 
@@ -601,7 +600,9 @@ mod tests {
             "http://127.0.0.1:11434"
         );
 
-        assert!(is_probably_local_network_url("http://localhost:11434/api/embed"));
+        assert!(is_probably_local_network_url(
+            "http://localhost:11434/api/embed"
+        ));
         assert!(is_probably_local_network_url("http://192.168.1.50:11434"));
         assert!(!is_probably_local_network_url("https://api.openai.com/v1"));
 
@@ -682,7 +683,8 @@ mod tests {
         let _ = stream.write_all(resp.as_bytes()).await;
     }
 
-    async fn spawn_mock_embed_server() -> (String, Arc<MockEmbedState>, tokio::task::JoinHandle<()>) {
+    async fn spawn_mock_embed_server() -> (String, Arc<MockEmbedState>, tokio::task::JoinHandle<()>)
+    {
         let st = Arc::new(MockEmbedState::default());
         let st_bg = st.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -737,7 +739,8 @@ mod tests {
                             &mut stream,
                             200,
                             "OK",
-                            &json!({ "embeddings": { "float": [[0.4, 0.5, 0.6, 0.7]] } }).to_string(),
+                            &json!({ "embeddings": { "float": [[0.4, 0.5, 0.6, 0.7]] } })
+                                .to_string(),
                         )
                         .await;
                     } else if path.starts_with("/models/") && path.ends_with(":embedContent") {

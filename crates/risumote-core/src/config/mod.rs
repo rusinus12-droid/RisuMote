@@ -23,7 +23,8 @@ use crate::constants::{
 pub use provider_detect::detect_provider_preset_id;
 pub use sanitize::{mask_key, sanitize_config_for_client};
 pub use schema::{
-    EmbeddingConfig, ImageGenConfig, ModelProfile, RelayConfig, TranslatorConfig, TtsConfig,
+    AuxModelRoutes, EmbeddingConfig, ImageGenConfig, ModelProfile, RelayConfig,
+    SeparateParameterSlot, SeparateParametersConfig, TranslatorConfig, TtsConfig,
 };
 
 pub const CONFIG_FILE: &str = ".risumote-config.json";
@@ -42,6 +43,75 @@ pub fn normalize_direct_pipeline_mode(raw: &str) -> String {
     match raw {
         "single" | "two_pass" => raw.to_string(),
         _ => "single".to_string(),
+    }
+}
+
+pub fn canonical_aux_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "model" | "main" => "model",
+        "memory" | "supa" | "hypa" | "hypamemory" => "memory",
+        "emotion" => "emotion",
+        "translate" | "translator" => "translate",
+        _ => "otherAx",
+    }
+}
+
+pub fn normalize_separate_models(cfg: &mut RelayConfig) {
+    let legacy_aux = cfg.aux_profile_id.trim().to_string();
+    let mut other_ax = cfg.separate_models.other_ax.trim().to_string();
+    if (other_ax.is_empty() || other_ax == DEFAULT_AUX_PROFILE_ID)
+        && !legacy_aux.is_empty()
+        && legacy_aux != DEFAULT_AUX_PROFILE_ID
+    {
+        other_ax = legacy_aux;
+    }
+    if other_ax.is_empty() {
+        other_ax = DEFAULT_AUX_PROFILE_ID.to_string();
+    }
+    cfg.separate_models.other_ax = other_ax.clone();
+    cfg.aux_profile_id = other_ax;
+
+    for slot in [
+        &mut cfg.separate_models.memory,
+        &mut cfg.separate_models.emotion,
+        &mut cfg.separate_models.translate,
+    ] {
+        let trimmed = slot.trim().to_string();
+        *slot = if trimmed.is_empty() {
+            DEFAULT_AUX_PROFILE_ID.to_string()
+        } else {
+            trimmed
+        };
+    }
+}
+
+impl RelayConfig {
+    pub fn separate_model_id_for_mode(&self, mode: &str) -> &str {
+        match canonical_aux_mode(mode) {
+            "memory" => &self.separate_models.memory,
+            "emotion" => &self.separate_models.emotion,
+            "translate" => &self.separate_models.translate,
+            "otherAx" => &self.separate_models.other_ax,
+            _ => &self.active_profile_id,
+        }
+    }
+
+    pub fn separate_params_for_mode(&self, mode: &str) -> Option<&SeparateParameterSlot> {
+        if !self.separate_parameters_enabled {
+            return None;
+        }
+        let slot = match canonical_aux_mode(mode) {
+            "memory" => &self.separate_parameters.memory,
+            "emotion" => &self.separate_parameters.emotion,
+            "translate" => &self.separate_parameters.translate,
+            "otherAx" => &self.separate_parameters.other_ax,
+            _ => return None,
+        };
+        if slot.is_empty() {
+            None
+        } else {
+            Some(slot)
+        }
     }
 }
 
@@ -135,6 +205,7 @@ pub fn load_config(root: &Path) -> RelayConfig {
     if cfg.aux_profile_id.is_empty() {
         cfg.aux_profile_id = DEFAULT_AUX_PROFILE_ID.to_string();
     }
+    normalize_separate_models(&mut cfg);
     if cfg.direct_preset_id.is_empty() {
         cfg.direct_preset_id = BUNDLED_LEAVE_PRESET_ID.to_string();
     }

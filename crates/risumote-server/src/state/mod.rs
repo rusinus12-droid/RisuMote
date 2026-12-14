@@ -239,16 +239,27 @@ impl AppState {
         state
     }
 
-    pub async fn aux_profile(&self) -> Option<ModelProfile> {
-        let aux_id = self.config.read().await.aux_profile_id.trim().to_string();
-        if aux_id.is_empty() || aux_id == "inherit" {
+    pub async fn aux_profile_for_mode(&self, mode: &str) -> Option<ModelProfile> {
+        let canonical = risumote_core::config::canonical_aux_mode(mode);
+        if canonical == "model" {
+            return self.active_profile().await;
+        }
+        let cfg = self.config.read().await.clone();
+        let mut target = cfg.separate_model_id_for_mode(canonical).trim();
+        if target == "otherAx" && canonical != "otherAx" {
+            target = cfg.separate_models.other_ax.trim();
+        }
+        if target.is_empty() || target == "inherit" {
             return None;
         }
-        if aux_id.starts_with("maru:") {
-            return self.maru_profile_for_id(&aux_id).await;
+        if target.starts_with("maru:") {
+            return self.maru_profile_for_id(target).await;
         }
-        let cfg = self.config.read().await;
-        cfg.profiles.iter().find(|p| p.id == aux_id).cloned()
+        cfg.profiles.iter().find(|p| p.id == target).cloned()
+    }
+
+    pub async fn aux_profile(&self) -> Option<ModelProfile> {
+        self.aux_profile_for_mode("otherAx").await
     }
 
     pub async fn wait_for_snapshot_bump(&self, prev_ver: u64, timeout_ms: u64) {

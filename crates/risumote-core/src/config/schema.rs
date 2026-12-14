@@ -286,6 +286,73 @@ impl Default for EmbeddingConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AuxModelRoutes {
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
+    pub memory: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
+    pub emotion: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
+    pub translate: String,
+    #[serde(deserialize_with = "lenient_serde::string_or_default")]
+    pub other_ax: String,
+}
+
+impl Default for AuxModelRoutes {
+    fn default() -> Self {
+        Self {
+            memory: DEFAULT_AUX_PROFILE_ID.to_string(),
+            emotion: DEFAULT_AUX_PROFILE_ID.to_string(),
+            translate: DEFAULT_AUX_PROFILE_ID.to_string(),
+            other_ax: DEFAULT_AUX_PROFILE_ID.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SeparateParameterSlot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repetition_penalty: Option<f64>,
+}
+
+impl SeparateParameterSlot {
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none()
+            && self.max_tokens.is_none()
+            && self.top_p.is_none()
+            && self.min_p.is_none()
+            && self.top_k.is_none()
+            && self.frequency_penalty.is_none()
+            && self.presence_penalty.is_none()
+            && self.repetition_penalty.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SeparateParametersConfig {
+    pub memory: SeparateParameterSlot,
+    pub emotion: SeparateParameterSlot,
+    pub translate: SeparateParameterSlot,
+    pub other_ax: SeparateParameterSlot,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RelayConfig {
@@ -293,6 +360,10 @@ pub struct RelayConfig {
     pub active_profile_id: String,
     #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub aux_profile_id: String,
+    pub separate_models: AuxModelRoutes,
+    #[serde(deserialize_with = "lenient_serde::bool_or_default")]
+    pub separate_parameters_enabled: bool,
+    pub separate_parameters: SeparateParametersConfig,
     #[serde(deserialize_with = "lenient_serde::string_or_default")]
     pub direct_preset_id: String,
     #[serde(deserialize_with = "lenient_serde::string_or_default")]
@@ -332,6 +403,9 @@ impl Default for RelayConfig {
         Self {
             active_profile_id: String::new(),
             aux_profile_id: DEFAULT_AUX_PROFILE_ID.to_string(),
+            separate_models: AuxModelRoutes::default(),
+            separate_parameters_enabled: false,
+            separate_parameters: SeparateParametersConfig::default(),
             direct_preset_id: BUNDLED_LEAVE_PRESET_ID.to_string(),
             direct_history_mode: "chunked".to_string(),
             direct_pipeline_mode: "single".to_string(),

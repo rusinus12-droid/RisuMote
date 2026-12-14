@@ -196,6 +196,11 @@ pub fn cg_extract_request_segments(
                 };
                 let (text, has_cc, cc_type) = cg_flatten_content(m_obj.get("content"));
                 let msg_cc = m_obj.get("cache_control").and_then(|v| v.as_object());
+                let msg_cache_point = m_obj
+                    .get("_cachePoint")
+                    .or_else(|| m_obj.get("cachePoint"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
                 raw_items.push(RawItem {
                     role: m_obj
                         .get("role")
@@ -203,7 +208,7 @@ pub fn cg_extract_request_segments(
                         .unwrap_or("user")
                         .to_ascii_lowercase(),
                     text,
-                    has_cc: has_cc || msg_cc.is_some(),
+                    has_cc: has_cc || msg_cc.is_some() || msg_cache_point,
                     cc_type: if !cc_type.is_empty() {
                         cc_type
                     } else if let Some(mc) = msg_cc {
@@ -211,6 +216,8 @@ pub fn cg_extract_request_segments(
                             .and_then(|v| v.as_str())
                             .unwrap_or("ephemeral")
                             .to_string()
+                    } else if msg_cache_point {
+                        "cache_point".to_string()
                     } else {
                         String::new()
                     },
@@ -243,6 +250,12 @@ pub fn cg_extract_request_segments(
                 continue;
             };
             let (text, has_cc, cc_type) = cg_flatten_content(m_obj.get("content"));
+            let msg_cc = m_obj.get("cache_control").and_then(|v| v.as_object());
+            let msg_cache_point = m_obj
+                .get("_cachePoint")
+                .or_else(|| m_obj.get("cachePoint"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
             raw_items.push(RawItem {
                 role: m_obj
                     .get("role")
@@ -250,8 +263,19 @@ pub fn cg_extract_request_segments(
                     .unwrap_or("user")
                     .to_ascii_lowercase(),
                 text,
-                has_cc,
-                cc_type,
+                has_cc: has_cc || msg_cc.is_some() || msg_cache_point,
+                cc_type: if !cc_type.is_empty() {
+                    cc_type
+                } else if let Some(mc) = msg_cc {
+                    mc.get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ephemeral")
+                        .to_string()
+                } else if msg_cache_point {
+                    "cache_point".to_string()
+                } else {
+                    String::new()
+                },
             });
         }
     }

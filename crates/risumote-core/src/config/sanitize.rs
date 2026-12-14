@@ -83,6 +83,9 @@ pub fn sanitize_config_for_client(cfg: &RelayConfig) -> Value {
     serde_json::json!({
         "activeProfileId": cfg.active_profile_id,
         "auxProfileId": if cfg.aux_profile_id.is_empty() { DEFAULT_AUX_PROFILE_ID } else { &cfg.aux_profile_id },
+        "separateModels": cfg.separate_models,
+        "separateParametersEnabled": cfg.separate_parameters_enabled,
+        "separateParameters": cfg.separate_parameters,
         "directPresetId": if cfg.direct_preset_id.is_empty() { BUNDLED_LEAVE_PRESET_ID } else { &cfg.direct_preset_id },
         "directHistoryMode": normalize_direct_history_mode(&cfg.direct_history_mode),
         "directPipelineMode": normalize_direct_pipeline_mode(&cfg.direct_pipeline_mode),

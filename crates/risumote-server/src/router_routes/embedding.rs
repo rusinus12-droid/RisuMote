@@ -37,7 +37,10 @@ pub(crate) fn same_embed_origin_or_no_key(
         _ => false,
     };
     if !same_origin {
-        return Err("저장된 API 키를 다른 주소로 전송할 수 없습니다. API 키를 직접 입력해 주세요.".to_string());
+        return Err(
+            "저장된 API 키를 다른 주소로 전송할 수 없습니다. API 키를 직접 입력해 주세요."
+                .to_string(),
+        );
     }
     Ok(())
 }

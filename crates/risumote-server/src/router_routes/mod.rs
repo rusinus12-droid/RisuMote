@@ -16,8 +16,8 @@ use bytes::Bytes;
 use futures_util::stream::StreamExt;
 use risumote_core::config::{
     canonical_embed_provider, is_embedding_configured, normalize_direct_history_mode,
-    normalize_direct_pipeline_mode, normalize_embedding_config, EmbeddingConfig, ImageGenConfig,
-    ModelProfile, TtsConfig,
+    normalize_direct_pipeline_mode, normalize_embedding_config, normalize_separate_models,
+    EmbeddingConfig, ImageGenConfig, ModelProfile, RelayConfig, SeparateParameterSlot, TtsConfig,
 };
 use risumote_core::security::{
     extract_request_token, is_loopback_address, is_loopback_host_header, is_trusted_origin,

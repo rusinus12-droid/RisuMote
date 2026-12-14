@@ -5,7 +5,7 @@
 
 use std::sync::Weak;
 
-use risumote_core::config::{ModelProfile, RelayConfig};
+use risumote_core::config::{canonical_aux_mode, ModelProfile, RelayConfig};
 use risumote_plugins::{MaruEntryInfo, MaruHubStatus};
 use risumote_router::llm::{
     ExternalProviderExecutor, ExternalProviderFuture, ExternalProviderResult, LlmCallOptions,
@@ -38,30 +38,52 @@ fn map_maru_usage_to_openai(raw: Option<&Value>) -> Option<Value> {
         .get("cacheWriteTokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let total_tokens = input_tokens
-        .saturating_add(cached_read)
-        .saturating_add(cache_write)
-        .saturating_add(output_tokens);
+    // MARU's inputTokens already represents total prompt tokens (uncached + cachedRead + cacheWrite).
+    let total_tokens = input_tokens.saturating_add(output_tokens);
+    let usage_measured = obj.get("usageMeasured").and_then(Value::as_bool) != Some(false)
+        || cached_read > 0
+        || cache_write > 0;
 
-    Some(json!({
+    let mut out = json!({
         "prompt_tokens": input_tokens,
         "completion_tokens": output_tokens,
         "total_tokens": total_tokens,
-        "prompt_tokens_details": {
-            "cached_tokens": cached_read,
-        },
-        "cache_read_input_tokens": cached_read,
-        "cache_creation_input_tokens": cache_write,
-    }))
+    });
+    if usage_measured {
+        if let Some(m) = out.as_object_mut() {
+            m.insert(
+                "prompt_tokens_details".to_string(),
+                json!({
+                    "cached_tokens": cached_read,
+                    "cache_write_tokens": cache_write,
+                }),
+            );
+            m.insert("cache_read_input_tokens".to_string(), json!(cached_read));
+            m.insert(
+                "cache_creation_input_tokens".to_string(),
+                json!(cache_write),
+            );
+        }
+    }
+    Some(out)
 }
 
 fn infer_maru_call_mode(opts: &LlmCallOptions) -> String {
     let explicit = opts.call_mode.trim();
     if !explicit.is_empty() {
-        return explicit.to_string();
+        return canonical_aux_mode(explicit).to_string();
     }
     let src = opts.source.as_str();
-    if src.starts_with("translate") || src.starts_with("tts") || src == "direct_draft" {
+    if src.starts_with("translate") {
+        return "translate".to_string();
+    }
+    if src.contains("emotion") {
+        return "emotion".to_string();
+    }
+    if src.contains("memory") {
+        return "memory".to_string();
+    }
+    if src.starts_with("tts") || src == "direct_draft" {
         return "otherAx".to_string();
     }
     "model".to_string()
@@ -127,20 +149,70 @@ impl ExternalProviderExecutor for MaruPluginLlmExecutor {
                 }
             };
 
+            let call_mode = infer_maru_call_mode(opts);
+            let sep_slot = {
+                let cfg = state.config.read().await;
+                cfg.separate_params_for_mode(&call_mode).cloned()
+            };
+
             let mut req = Map::new();
             req.insert("prompt_chat".to_string(), Value::Array(messages.to_vec()));
             req.insert("useStreaming".to_string(), Value::Bool(false));
             req.insert("stream".to_string(), Value::Bool(false));
-            req.insert(
-                "mode".to_string(),
-                Value::String(infer_maru_call_mode(opts)),
-            );
-            if let Some(t) = opts.force_temperature.or(temperature) {
+            req.insert("mode".to_string(), Value::String(call_mode.clone()));
+
+            let eff_temp = sep_slot
+                .as_ref()
+                .and_then(|s| s.temperature)
+                .or(opts.force_temperature)
+                .or(temperature);
+            let eff_max_tokens = sep_slot.as_ref().and_then(|s| s.max_tokens).or_else(|| {
+                opts.force_max_tokens
+                    .or(max_tokens)
+                    .map(|m| m.max(1.0).round() as u64)
+            });
+            let eff_top_p = sep_slot.as_ref().and_then(|s| s.top_p).or(opts.top_p);
+            let eff_min_p = sep_slot.as_ref().and_then(|s| s.min_p).or(opts.min_p);
+            let eff_top_k = sep_slot.as_ref().and_then(|s| s.top_k).or(opts.top_k);
+            let eff_freq_pen = sep_slot
+                .as_ref()
+                .and_then(|s| s.frequency_penalty)
+                .or(opts.frequency_penalty);
+            let eff_pres_pen = sep_slot
+                .as_ref()
+                .and_then(|s| s.presence_penalty)
+                .or(opts.presence_penalty);
+            let eff_rep_pen = sep_slot
+                .as_ref()
+                .and_then(|s| s.repetition_penalty)
+                .or(opts.repetition_penalty);
+
+            if let Some(t) = eff_temp {
                 req.insert("temperature".to_string(), json!(t));
             }
-            if let Some(m) = opts.force_max_tokens.or(max_tokens) {
-                let rounded = m.max(1.0).round() as u64;
-                req.insert("max_tokens".to_string(), json!(rounded));
+            if let Some(m) = eff_max_tokens {
+                req.insert("max_tokens".to_string(), json!(m.max(1)));
+            }
+            if let Some(v) = eff_top_p {
+                req.insert("top_p".to_string(), json!(v));
+            }
+            if let Some(v) = eff_min_p {
+                req.insert("min_p".to_string(), json!(v));
+            }
+            if let Some(v) = eff_top_k {
+                req.insert("top_k".to_string(), json!(v));
+            }
+            if let Some(v) = eff_freq_pen {
+                req.insert("frequency_penalty".to_string(), json!(v));
+            }
+            if let Some(v) = eff_pres_pen {
+                req.insert("presence_penalty".to_string(), json!(v));
+            }
+            if let Some(v) = eff_rep_pen {
+                req.insert("repetition_penalty".to_string(), json!(v));
+            }
+            if sep_slot.is_some() || opts.force_call_params {
+                req.insert("_risuSeparateParams".to_string(), Value::Bool(true));
             }
 
             let call_id = format!("maru-{}", random_hex(8));
@@ -298,6 +370,20 @@ impl AppState {
     pub async fn resolve_translator_profile_async(&self, cfg: &RelayConfig) -> ModelProfile {
         let tr = &cfg.translator;
         let pid = tr.profile_id.trim();
+        let is_custom = pid == "custom" || (pid.is_empty() && !tr.use_active_profile);
+        if is_custom {
+            return resolve_translator_profile(cfg);
+        }
+
+        let sep_tr = cfg.separate_models.translate.trim();
+        if !sep_tr.is_empty() && sep_tr != "inherit" {
+            if let Some(mut prof) = self.aux_profile_for_mode("translate").await {
+                if !prof.name.ends_with("(Translator)") {
+                    prof.name = format!("{} (Translator)", prof.name);
+                }
+                return prof;
+            }
+        }
 
         if pid.starts_with("maru:") {
             if let Some(mut prof) = self.maru_profile_for_id(pid).await {
@@ -332,14 +418,28 @@ impl AppState {
                 .unwrap_or_default()
         };
 
-        let aux_id = cfg.aux_profile_id.trim();
-        let resolved_aux_entry_id = if aux_id.starts_with("maru:")
-            && status.entries.iter().any(|e| e.enabled && e.id == aux_id)
-        {
-            aux_id.to_string()
-        } else {
-            "inherit".to_string()
+        let resolve_slot = |raw: &str| -> String {
+            let s = raw.trim();
+            if s.is_empty() || s == "inherit" {
+                "inherit".to_string()
+            } else if s.starts_with("maru:") {
+                if status.entries.iter().any(|e| e.enabled && e.id == s) {
+                    s.to_string()
+                } else {
+                    "inherit".to_string()
+                }
+            } else {
+                s.to_string()
+            }
         };
+
+        let resolved_aux_entry_id = resolve_slot(&cfg.separate_models.other_ax);
+        let separate_models = json!({
+            "memory": resolve_slot(&cfg.separate_models.memory),
+            "emotion": resolve_slot(&cfg.separate_models.emotion),
+            "translate": resolve_slot(&cfg.separate_models.translate),
+            "otherAx": resolved_aux_entry_id,
+        });
 
         let mut val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
         if let Some(obj) = val.as_object_mut() {
@@ -351,6 +451,7 @@ impl AppState {
                 "auxEntryId".to_string(),
                 Value::String(resolved_aux_entry_id),
             );
+            obj.insert("separateModels".to_string(), separate_models);
         }
         val
     }

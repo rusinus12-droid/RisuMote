@@ -2799,7 +2799,7 @@
     };
   }
 
-  function computeCacheBreakpoints(entryId, systemText, messages, mode) {
+  function computeCacheBreakpoints(entryId, systemText, messages, mode, explicitBreakpointIndices = null) {
     const curBlocks = [];
     if (systemText) {
       curBlocks.push({
@@ -2914,6 +2914,13 @@
 
     // 해시 체인 징검다리 브레이크포인트 선정 (최대 3개 메시지 인덱스 + 시스템 블록 1개 = 최대 4개)
     const msgBreakpoints = new Set();
+    if (mode === "advisor" && Array.isArray(explicitBreakpointIndices)) {
+      for (const ep of explicitBreakpointIndices) {
+        if (Number.isInteger(ep) && ep >= 0 && ep < messages.length) {
+          msgBreakpoints.add(ep);
+        }
+      }
+    }
     if (mode === "advisor" && messages.length >= 2) {
       const ladderIdx = Math.floor((messages.length - 2) / 8) * 8;
       if (ladderIdx >= 0 && ladderIdx < messages.length) msgBreakpoints.add(ladderIdx);
@@ -8257,6 +8264,89 @@
     } catch { return ""; }
   }
 
+  function stripThoughtBlocksFromPromptText(str) {
+    const input = String(str || "");
+    if (!input.includes("<")) return input;
+    const openRe = /<(thinking|thoughts?|think|reasoning)\b([^>]*)>/gi;
+    const spans = [];
+    let cursor = 0;
+    while (cursor < input.length) {
+      openRe.lastIndex = cursor;
+      const m = openRe.exec(input);
+      if (!m) break;
+      const openStart = m.index;
+      const openEnd = openRe.lastIndex;
+      if ((m[2] || "").trimEnd().endsWith("/")) {
+        cursor = openEnd;
+        continue;
+      }
+      const tag = m[1].toLowerCase();
+      const tokRe = new RegExp(`<(\\/)?${tag}\\b([^>]*)>`, "gi");
+      tokRe.lastIndex = openEnd;
+      const tokens = [];
+      let tm;
+      while ((tm = tokRe.exec(input)) !== null) {
+        const isClose = Boolean(tm[1]);
+        const rest = tm[2] || "";
+        if (isClose) {
+          if (rest.trim()) continue;
+        } else if (rest.trimEnd().endsWith("/")) {
+          continue;
+        }
+        tokens.push({ start: tm.index, end: tokRe.lastIndex, isClose });
+      }
+      const canClose = (fromIdx, initDepth) => {
+        let d = initDepth;
+        for (let i = fromIdx; i < tokens.length; i++) {
+          d += tokens[i].isClose ? -1 : 1;
+          if (d === 0) return true;
+        }
+        return false;
+      };
+      let depth = 1;
+      let closeEnd = input.length;
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const tok = tokens[ti];
+        if (tok.isClose) {
+          depth -= 1;
+          if (depth === 0) {
+            closeEnd = tok.end;
+            while (ti + 1 < tokens.length && tokens[ti + 1].isClose) {
+              ti += 1;
+              closeEnd = tokens[ti].end;
+            }
+            break;
+          }
+        } else if (canClose(ti + 1, depth + 1)) {
+          depth += 1;
+        }
+      }
+      let outerEnd = closeEnd;
+      while (outerEnd < input.length && /\s/.test(input[outerEnd])) outerEnd++;
+      spans.push([openStart, outerEnd]);
+      cursor = Math.max(outerEnd, openEnd);
+    }
+    let pass1 = "";
+    let last = 0;
+    for (const [s, e] of spans) {
+      if (s < last) continue;
+      pass1 += input.slice(last, s);
+      last = e;
+    }
+    pass1 += input.slice(last);
+    const closeRe = /<\/(thinking|thoughts?|think|reasoning)\s*>/gi;
+    let lastCloseEnd = -1;
+    let cm;
+    while ((cm = closeRe.exec(pass1)) !== null) {
+      lastCloseEnd = closeRe.lastIndex;
+    }
+    if (lastCloseEnd >= 0) {
+      while (lastCloseEnd < pass1.length && /\s/.test(pass1[lastCloseEnd])) lastCloseEnd++;
+      return pass1.slice(lastCloseEnd);
+    }
+    return pass1;
+  }
+
   function extractThinkMarkers(text) {
     const items = [];
     if (typeof text !== "string") return { cleanText: "", items };
@@ -8264,7 +8354,7 @@
       try { items.push(JSON.parse(decodeURIComponent(escape(atob(b64))))); } catch {}
       return "";
     });
-    return { cleanText: cleanText.replace(/<Thoughts>[\s\S]*?<\/Thoughts>\s*/g, "").trim(), items };
+    return { cleanText: stripThoughtBlocksFromPromptText(cleanText).trim(), items };
   }
 
   function hasPeriodicRepetition(tail) {
@@ -8386,14 +8476,26 @@
     const pLang = resolvePromptLang(rawList);
     const tpl = PROMPT_I18N[pLang] || PROMPT_I18N.ko;
 
+    // _cachePoint 이후의 동적 system 블록(동적 로어북·메모리 등)은 leadingSystems에 섞지 않아
+    // 정적 시스템 블록의 KV 캐시 해시가 매 턴 무효화되지 않도록 경계를 보존한다.
+    let lastLeadingCachePointIdx = -1;
+    for (let i = 0; i < rawList.length; i++) {
+      if (rawList[i].role !== "system") break;
+      if (rawList[i]._cachePoint === true || rawList[i].cachePoint === true) {
+        lastLeadingCachePointIdx = i;
+      }
+    }
+
     const leadingSystems = [];
     const turns = [];
     let passedLeadingSystem = false;
 
-    for (const item of rawList) {
+    for (let rawIdx = 0; rawIdx < rawList.length; rawIdx++) {
+      const item = rawList[rawIdx];
       const role = item.role === "system" ? "system" : item.role === "assistant" || item.role === "char" || item.role === "bot" ? "assistant" : "user";
       const rawText = String(item.content || "");
       const { cleanText, items: thinkItems } = role === "assistant" ? extractThinkMarkers(rawText) : { cleanText: rawText, items: [] };
+      const cachePoint = Boolean(item._cachePoint || item.cachePoint);
 
       const images = [];
       if (flags.includes(LLM_FLAGS.hasImageInput) && Array.isArray(item.multimodals) && role !== "assistant") {
@@ -8411,14 +8513,17 @@
 
       if (role === "system" && !passedLeadingSystem) {
         if (cleanText.trim()) leadingSystems.push(cleanText);
+        if (lastLeadingCachePointIdx >= 0 && rawIdx >= lastLeadingCachePointIdx) {
+          passedLeadingSystem = true;
+        }
         continue;
       }
       passedLeadingSystem = true;
 
       if (role === "system" && !allowFullSystem) {
-        turns.push({ role: "user", content: `${tpl.stageDirection}\n${cleanText}`, images, thinkItems: [] });
+        turns.push({ role: "user", content: `${tpl.stageDirection}\n${cleanText}`, images, thinkItems: [], cachePoint });
       } else {
-        turns.push({ role, content: cleanText, images, thinkItems });
+        turns.push({ role, content: cleanText, images, thinkItems, cachePoint });
       }
     }
 
@@ -8437,8 +8542,9 @@
         prev.content = prev.content && t.content ? `${prev.content}\n\n${t.content}` : prev.content || t.content;
         if (t.images?.length) prev.images.push(...t.images);
         if (t.thinkItems?.length) prev.thinkItems.push(...t.thinkItems);
+        if (t.cachePoint) prev.cachePoint = true;
       } else {
-        merged.push({ ...t, images: [...(t.images || [])], thinkItems: [...(t.thinkItems || [])] });
+        merged.push({ ...t, images: [...(t.images || [])], thinkItems: [...(t.thinkItems || [])], cachePoint: Boolean(t.cachePoint) });
       }
     }
 
@@ -8463,7 +8569,7 @@
   }
 
   function resolveEffectiveParams(arg, entry) {
-    const preferMaru = appState.parameterPriority !== "risu";
+    const preferMaru = !arg?._risuSeparateParams && appState.parameterPriority !== "risu";
     const p = { ...BASE_PARAMS, ...(entry.params || {}) };
     const disableReasoning = Boolean(entry?.platformConfig?.disableReasoning);
     const cleanNum = (val, fb) => (typeof val === "number" && Number.isFinite(val) && val > -900 ? val : fb);
@@ -9488,11 +9594,18 @@
       const rawNorm = normalizePromptChat(arg.prompt_chat, entryForCall, eff);
       const packagedNorm = applyPromptPackaging(rawNorm, pcForCall, { supportsPrefill: entrySupportsPrefill });
       const norm = applyLicenseHeader(packagedNorm, pcForCall);
+      const callMode = typeof arg?.mode === "string" && arg.mode.trim() ? arg.mode.trim() : "model";
+      const cacheLineageKey = callMode === "model" ? entry.id : `${entry.id}::${callMode}`;
+      const explicitCachePts = [];
+      norm.messages.forEach((m, idx) => {
+        if (m && m.cachePoint) explicitCachePts.push(idx);
+      });
       const cachePlan = computeCacheBreakpoints(
-        entry.id,
+        cacheLineageKey,
         norm.systemText,
         norm.messages,
-        entry.autoCache ? pcForCall.cacheDefenseMode || "advisor" : "off"
+        entry.autoCache ? pcForCall.cacheDefenseMode || "advisor" : "off",
+        explicitCachePts
       );
 
       const localAbort = new AbortController();
@@ -9758,6 +9871,7 @@
                 if (normTier) turnUsage.actualServiceTier = normTier;
               };
               let openedThought = false;
+              let thinkTagBuf = "";
               let accText = "";
               let anthThink = "";
               let anthSig = "";
@@ -9767,6 +9881,9 @@
               let responseId = "";
               let lastSeq = undefined;
               let terminalReached = false;
+
+              const neutralizeInnerThinkTags = (s) =>
+                String(s || "").replace(/<(\/?)(thinking|thoughts?|think|reasoning)\b([^>]*)>/gi, "‹$1$2$3›");
 
               const liveTotalIn = () => usageSnapshot.inputTokens + turnUsage.inputTokens;
               const liveTotalOut = () => usageSnapshot.outputTokens + turnUsage.outputTokens;
@@ -9779,6 +9896,12 @@
               const liveActualServiceTier = () => turnUsage.actualServiceTier || usageSnapshot.actualServiceTier || "";
 
               const closeThought = () => {
+                if (thinkTagBuf) {
+                  if (thinkTagName && openedThought) {
+                    controller.enqueue(neutralizeInnerThinkTags(thinkTagBuf));
+                  }
+                  thinkTagBuf = "";
+                }
                 if (openedThought) {
                   if (thinkTagName) controller.enqueue(`\n</${thinkTagName}>\n\n`);
                   openedThought = false;
@@ -9817,7 +9940,18 @@
                     controller.enqueue(`<${thinkTagName}>\n`);
                     openedThought = true;
                   }
-                  controller.enqueue(txt);
+                  thinkTagBuf += String(txt);
+                  const lastLt = thinkTagBuf.lastIndexOf("<");
+                  let hold = 0;
+                  if (lastLt >= 0 && thinkTagBuf.indexOf(">", lastLt) < 0) {
+                    const tailLen = thinkTagBuf.length - lastLt;
+                    if (tailLen <= 32) hold = tailLen;
+                  }
+                  const flushLen = thinkTagBuf.length - hold;
+                  if (flushLen > 0) {
+                    controller.enqueue(neutralizeInnerThinkTags(thinkTagBuf.slice(0, flushLen)));
+                    thinkTagBuf = thinkTagBuf.slice(flushLen);
+                  }
                 }
                 updateLiveDashboardState({
                   stage: tUi("stageThink"),

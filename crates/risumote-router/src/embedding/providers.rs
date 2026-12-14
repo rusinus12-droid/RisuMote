@@ -9,7 +9,9 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD as B64_URL_NO_PAD};
+use base64::engine::general_purpose::{
+    STANDARD as B64_STANDARD, URL_SAFE_NO_PAD as B64_URL_NO_PAD,
+};
 use base64::Engine as _;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
@@ -60,18 +62,10 @@ impl fmt::Display for EmbedProviderError {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct VertexTokenCache {
     tokens: HashMap<String, (String, Instant)>,
     pub(crate) token_url_override: Option<String>,
-}
-
-impl Default for VertexTokenCache {
-    fn default() -> Self {
-        Self {
-            tokens: HashMap::new(),
-            token_url_override: None,
-        }
-    }
 }
 
 impl VertexTokenCache {
@@ -626,9 +620,7 @@ pub(crate) async fn request_embedding_vector(
                 .and_then(|d| d.get(0))
                 .and_then(|item| item.get("embedding"));
             parse_float_vec(vec_val).ok_or_else(|| {
-                EmbedProviderError::Other(
-                    "응답에서 임베딩 벡터를 찾을 수 없습니다.".to_string(),
-                )
+                EmbedProviderError::Other("응답에서 임베딩 벡터를 찾을 수 없습니다.".to_string())
             })
         }
     }

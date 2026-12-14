@@ -130,9 +130,7 @@ impl PluginHost for ServerPluginHost {
 
     fn run_embedding(&self, req: Value, _plugin_name: &str) -> BoxFuture<'_, Value> {
         let Some(state) = self.state.upgrade() else {
-            return Box::pin(async {
-                json!({ "ok": false, "error": "Server unavailable" })
-            });
+            return Box::pin(async { json!({ "ok": false, "error": "Server unavailable" }) });
         };
         Box::pin(async move {
             let action = req

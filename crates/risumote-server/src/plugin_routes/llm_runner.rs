@@ -11,11 +11,8 @@ pub(crate) async fn run_unified_backend_llm(
     req: Value,
     caller_label: &str,
 ) -> Value {
-    let mode = req
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("model")
-        .to_string();
+    let raw_mode = req.get("mode").and_then(Value::as_str).unwrap_or("model");
+    let mode = risumote_core::config::canonical_aux_mode(raw_mode).to_string();
     let allow_plugins = req
         .get("allowPlugins")
         .and_then(Value::as_bool)
@@ -28,7 +25,7 @@ pub(crate) async fn run_unified_backend_llm(
         .unwrap_or_default();
 
     let resolved_profile = if mode != "model" {
-        match state.aux_profile().await {
+        match state.aux_profile_for_mode(&mode).await {
             Some(p) => Some(p),
             None => state.active_profile().await,
         }
@@ -115,6 +112,30 @@ pub(crate) async fn run_unified_backend_llm(
         .get("max_tokens")
         .or_else(|| req.get("maxTokens"))
         .and_then(Value::as_f64);
+    let top_p = req
+        .get("top_p")
+        .or_else(|| req.get("topP"))
+        .and_then(Value::as_f64);
+    let min_p = req
+        .get("min_p")
+        .or_else(|| req.get("minP"))
+        .and_then(Value::as_f64);
+    let top_k = req
+        .get("top_k")
+        .or_else(|| req.get("topK"))
+        .and_then(Value::as_u64);
+    let frequency_penalty = req
+        .get("frequency_penalty")
+        .or_else(|| req.get("frequencyPenalty"))
+        .and_then(Value::as_f64);
+    let presence_penalty = req
+        .get("presence_penalty")
+        .or_else(|| req.get("presencePenalty"))
+        .and_then(Value::as_f64);
+    let repetition_penalty = req
+        .get("repetition_penalty")
+        .or_else(|| req.get("repetitionPenalty"))
+        .and_then(Value::as_f64);
 
     let has_enabled = state.plugins.has_enabled_plugins().await;
     let (_guard, prev_depth) = HookDepthGuard::acquire(&state.llm_hook_depth);
@@ -149,6 +170,12 @@ pub(crate) async fn run_unified_backend_llm(
         timeout_ms: req_timeout_ms,
         local_port: state.port,
         call_mode: mode.clone(),
+        top_p,
+        min_p,
+        top_k,
+        frequency_penalty,
+        presence_penalty,
+        repetition_penalty,
         intercept_body,
         ..Default::default()
     };

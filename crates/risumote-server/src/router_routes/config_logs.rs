@@ -14,6 +14,86 @@ pub(crate) fn scalar_or_empty(v: Option<&Value>) -> Value {
     }
 }
 
+fn parse_opt_f64_field(v: Option<&Value>) -> Option<f64> {
+    let val = v?;
+    match val {
+        Value::Null => None,
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<f64>().ok().filter(|x| x.is_finite())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_opt_u64_field(v: Option<&Value>) -> Option<u64> {
+    let val = v?;
+    match val {
+        Value::Null => None,
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .map(|x| x.round() as u64)
+        }),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<u64>().ok().or_else(|| {
+                    trimmed
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .map(|x| x.round() as u64)
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn normalize_route_target(raw: &str, cfg: &RelayConfig, allow_other_ax: bool) -> String {
+    let s = raw.trim();
+    if s.is_empty() || s == "inherit" {
+        return "inherit".to_string();
+    }
+    if allow_other_ax && s == "otherAx" {
+        return "otherAx".to_string();
+    }
+    if s.starts_with("maru:") || cfg.profiles.iter().any(|p| p.id == s) {
+        return s.to_string();
+    }
+    "inherit".to_string()
+}
+
+fn parse_separate_param_slot(obj: &Map<String, Value>) -> SeparateParameterSlot {
+    SeparateParameterSlot {
+        temperature: parse_opt_f64_field(obj.get("temperature")),
+        max_tokens: parse_opt_u64_field(obj.get("maxTokens").or_else(|| obj.get("max_tokens"))),
+        top_p: parse_opt_f64_field(obj.get("topP").or_else(|| obj.get("top_p"))),
+        min_p: parse_opt_f64_field(obj.get("minP").or_else(|| obj.get("min_p"))),
+        top_k: parse_opt_u64_field(obj.get("topK").or_else(|| obj.get("top_k"))),
+        frequency_penalty: parse_opt_f64_field(
+            obj.get("frequencyPenalty")
+                .or_else(|| obj.get("frequency_penalty")),
+        ),
+        presence_penalty: parse_opt_f64_field(
+            obj.get("presencePenalty")
+                .or_else(|| obj.get("presence_penalty")),
+        ),
+        repetition_penalty: parse_opt_f64_field(
+            obj.get("repetitionPenalty")
+                .or_else(|| obj.get("repetition_penalty")),
+        ),
+    }
+}
+
 pub(crate) async fn post_router_config(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -118,19 +198,73 @@ pub(crate) async fn post_router_config(
         if let Some(ap) = body.get("activeProfileId").and_then(|v| v.as_str()) {
             cfg.active_profile_id = ap.to_string();
         }
-        if let Some(aux) = body.get("auxProfileId").and_then(|v| v.as_str()) {
-            cfg.aux_profile_id = if aux.is_empty() {
-                "inherit".to_string()
-            } else {
-                aux.to_string()
-            };
+        let has_sep_models = body
+            .get("separateModels")
+            .and_then(|v| v.as_object())
+            .is_some();
+        if let Some(sm) = body.get("separateModels").and_then(|v| v.as_object()) {
+            let prev_tr = cfg.separate_models.translate.clone();
+            if let Some(v) = sm.get("memory").and_then(Value::as_str) {
+                cfg.separate_models.memory = normalize_route_target(v, &cfg, true);
+            }
+            if let Some(v) = sm.get("emotion").and_then(Value::as_str) {
+                cfg.separate_models.emotion = normalize_route_target(v, &cfg, true);
+            }
+            if let Some(v) = sm.get("translate").and_then(Value::as_str) {
+                cfg.separate_models.translate = normalize_route_target(v, &cfg, true);
+            }
+            if let Some(v) = sm
+                .get("otherAx")
+                .or_else(|| sm.get("other_ax"))
+                .and_then(Value::as_str)
+            {
+                cfg.separate_models.other_ax = normalize_route_target(v, &cfg, false);
+            }
+            cfg.aux_profile_id = cfg.separate_models.other_ax.clone();
+            if cfg.separate_models.translate != prev_tr {
+                clear_tr_cache = true;
+                if cfg.translator.profile_id != "custom" {
+                    if cfg.separate_models.translate == "inherit" {
+                        cfg.translator.profile_id = "active".to_string();
+                        cfg.translator.use_active_profile = true;
+                    } else if cfg.separate_models.translate != "otherAx" {
+                        cfg.translator.profile_id = cfg.separate_models.translate.clone();
+                        cfg.translator.use_active_profile = false;
+                    }
+                }
+            }
         }
-        if !cfg.aux_profile_id.is_empty()
-            && cfg.aux_profile_id != "inherit"
-            && !cfg.aux_profile_id.starts_with("maru:")
-            && !cfg.profiles.iter().any(|p| p.id == cfg.aux_profile_id)
+        if let Some(aux) = body.get("auxProfileId").and_then(|v| v.as_str()) {
+            if !has_sep_models {
+                cfg.aux_profile_id = normalize_route_target(aux, &cfg, false);
+                cfg.separate_models.other_ax = cfg.aux_profile_id.clone();
+            }
+        }
+        normalize_separate_models(&mut cfg);
+
+        if let Some(enabled) = body
+            .get("separateParametersEnabled")
+            .and_then(Value::as_bool)
         {
-            cfg.aux_profile_id = "inherit".to_string();
+            cfg.separate_parameters_enabled = enabled;
+        }
+        if let Some(sp) = body.get("separateParameters").and_then(Value::as_object) {
+            if let Some(slot) = sp.get("memory").and_then(Value::as_object) {
+                cfg.separate_parameters.memory = parse_separate_param_slot(slot);
+            }
+            if let Some(slot) = sp.get("emotion").and_then(Value::as_object) {
+                cfg.separate_parameters.emotion = parse_separate_param_slot(slot);
+            }
+            if let Some(slot) = sp.get("translate").and_then(Value::as_object) {
+                cfg.separate_parameters.translate = parse_separate_param_slot(slot);
+            }
+            if let Some(slot) = sp
+                .get("otherAx")
+                .or_else(|| sp.get("other_ax"))
+                .and_then(Value::as_object)
+            {
+                cfg.separate_parameters.other_ax = parse_separate_param_slot(slot);
+            }
         }
 
         if let Some(img_obj) = body.get("imageGen").and_then(|v| v.as_object()) {
@@ -292,6 +426,14 @@ pub(crate) async fn post_router_config(
                 match serde_json::from_value(merged) {
                     Ok(next_tr) => {
                         cfg.translator = next_tr;
+                        if !has_sep_models {
+                            let tr_pid = cfg.translator.profile_id.trim().to_string();
+                            if tr_pid.starts_with("maru:") {
+                                cfg.separate_models.translate = tr_pid;
+                            } else if tr_pid == "active" {
+                                cfg.separate_models.translate = "inherit".to_string();
+                            }
+                        }
                         clear_tr_cache = true;
                     }
                     Err(e) => {

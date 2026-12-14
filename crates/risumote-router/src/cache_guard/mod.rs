@@ -292,4 +292,23 @@ mod tests {
         assert!(!diff.tail_shift_only);
         assert_eq!(diff.cause_code, "dynamic_memory_or_plugin");
     }
+
+    #[test]
+    fn extract_segments_recognizes_cache_point_flags() {
+        let segs = cg_extract_request_segments(
+            Some(&json!({
+                "messages": [
+                    { "role": "system", "content": "Static system", "_cachePoint": true },
+                    { "role": "user", "content": "Hello", "cachePoint": true }
+                ]
+            })),
+            &[],
+            "maru",
+        );
+        assert_eq!(segs.segments.len(), 2);
+        assert!(segs.segments[0].has_cache_control);
+        assert_eq!(segs.segments[0].cache_control_type, "cache_point");
+        assert!(segs.segments[1].has_cache_control);
+        assert_eq!(segs.last_cache_breakpoint_seg_idx, 1);
+    }
 }

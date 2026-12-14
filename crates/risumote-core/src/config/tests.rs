@@ -203,11 +203,56 @@ fn embedding_config_defaults_normalization_sanitization_and_readiness() {
     };
     assert!(is_embedding_configured(&custom_cfg));
 
-    let mut relay = RelayConfig::default();
-    relay.embedding = gem_cfg;
+    let relay = RelayConfig {
+        embedding: gem_cfg,
+        ..RelayConfig::default()
+    };
     let sanitized = sanitize_config_for_client(&relay);
     assert!(sanitized["embedding"].get("apiKey").is_none());
     assert_eq!(sanitized["embedding"]["hasKey"], true);
     assert_eq!(sanitized["embedding"]["keyPreview"], "AIza...1234");
     assert_eq!(sanitized["embedding"]["configured"], true);
+}
+
+#[test]
+fn separate_models_and_parameters_normalization_and_sanitization() {
+    assert_eq!(canonical_aux_mode("model"), "model");
+    assert_eq!(canonical_aux_mode(""), "model");
+    assert_eq!(canonical_aux_mode("memory"), "memory");
+    assert_eq!(canonical_aux_mode("HypaMemory"), "memory");
+    assert_eq!(canonical_aux_mode("emotion"), "emotion");
+    assert_eq!(canonical_aux_mode("translator"), "translate");
+    assert_eq!(canonical_aux_mode("custom_unknown"), "otherAx");
+
+    let mut cfg = RelayConfig {
+        aux_profile_id: "maru:legacy-aux".to_string(),
+        ..RelayConfig::default()
+    };
+    normalize_separate_models(&mut cfg);
+    assert_eq!(cfg.separate_models.other_ax, "maru:legacy-aux");
+    assert_eq!(cfg.separate_models.memory, "inherit");
+    assert_eq!(cfg.separate_models.emotion, "inherit");
+    assert_eq!(cfg.separate_models.translate, "inherit");
+    assert_eq!(cfg.separate_model_id_for_mode("otherAx"), "maru:legacy-aux");
+
+    cfg.separate_parameters.memory.temperature = Some(0.25);
+    cfg.separate_parameters.memory.max_tokens = Some(1024);
+    assert!(cfg.separate_params_for_mode("memory").is_none());
+    cfg.separate_parameters_enabled = true;
+    let mem_params = cfg
+        .separate_params_for_mode("memory")
+        .expect("enabled memory separate params");
+    assert_eq!(mem_params.temperature, Some(0.25));
+    assert_eq!(mem_params.max_tokens, Some(1024));
+    assert!(cfg.separate_params_for_mode("emotion").is_none());
+    assert!(cfg.separate_params_for_mode("model").is_none());
+
+    let sanitized = sanitize_config_for_client(&cfg);
+    assert_eq!(sanitized["separateModels"]["otherAx"], "maru:legacy-aux");
+    assert_eq!(sanitized["separateParametersEnabled"], true);
+    assert_eq!(
+        sanitized["separateParameters"]["memory"]["temperature"],
+        0.25
+    );
+    assert_eq!(sanitized["separateParameters"]["memory"]["maxTokens"], 1024);
 }

@@ -296,8 +296,16 @@ pub(crate) async fn post_v1_chat_completions(
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
+    let virtual_mode: Option<&'static str> = match req_model {
+        "risumote-memory" | "risumote-router:memory" => Some("memory"),
+        "risumote-emotion" | "risumote-router:emotion" => Some("emotion"),
+        "risumote-translate" | "risumote-router:translate" => Some("translate"),
+        "risumote-otherAx" | "risumote-otherax" | "risumote-router:otherAx" => Some("otherAx"),
+        _ => None,
+    };
     let explicit_maru_profile = if !req_model.is_empty()
         && req_model != "risumote-router"
+        && virtual_mode.is_none()
         && (req_model.starts_with("maru:") || req_model.starts_with("[마루] "))
     {
         state.maru_profile_for_id(req_model).await
@@ -305,9 +313,16 @@ pub(crate) async fn post_v1_chat_completions(
         None
     };
 
-    let Some(profile) = (match explicit_maru_profile {
-        Some(p) => Some(p),
-        None => state.active_profile().await,
+    let Some(profile) = (if let Some(vm) = virtual_mode {
+        match state.aux_profile_for_mode(vm).await {
+            Some(p) => Some(p),
+            None => state.active_profile().await,
+        }
+    } else {
+        match explicit_maru_profile {
+            Some(p) => Some(p),
+            None => state.active_profile().await,
+        }
     }) else {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -380,6 +395,13 @@ pub(crate) async fn post_v1_chat_completions(
         temperature: parse_optional_number(req_body.get("temperature")),
         max_tokens: parse_optional_number(req_body.get("max_tokens")),
         local_port: state.port,
+        call_mode: virtual_mode.unwrap_or("model").to_string(),
+        top_p: parse_optional_number(req_body.get("top_p")),
+        min_p: parse_optional_number(req_body.get("min_p")),
+        top_k: req_body.get("top_k").and_then(Value::as_u64),
+        frequency_penalty: parse_optional_number(req_body.get("frequency_penalty")),
+        presence_penalty: parse_optional_number(req_body.get("presence_penalty")),
+        repetition_penalty: parse_optional_number(req_body.get("repetition_penalty")),
         ..Default::default()
     };
 

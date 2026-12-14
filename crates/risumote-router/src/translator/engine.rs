@@ -184,6 +184,7 @@ pub async fn translate_text_with_profile(
         ],
         &LlmCallOptions {
             source: "translate".to_string(),
+            call_mode: "translate".to_string(),
             force_temperature: Some(DEFAULT_TRANSLATE_TEMP),
             timeout_ms: Some(TRANSLATE_TEXT_TIMEOUT_MS),
             ..Default::default()
@@ -286,6 +287,7 @@ pub async fn translate_segments_with_profile(
             ],
             &LlmCallOptions {
                 source: "translate".to_string(),
+                call_mode: "translate".to_string(),
                 force_temperature: Some(DEFAULT_TRANSLATE_TEMP),
                 timeout_ms: Some(TRANSLATE_SEGMENTS_TIMEOUT_MS),
                 ..Default::default()

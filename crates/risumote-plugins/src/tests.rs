@@ -1924,3 +1924,12 @@ async fn bundled_maru_boots_and_registers_providers() {
 
     adapter.dispose().await;
 }
+
+#[test]
+fn bundled_maru_includes_cache_boundary_and_separate_params_hooks() {
+    let src = crate::maru::BUNDLED_MARU_SCRIPT;
+    assert!(src.contains("lastLeadingCachePointIdx"));
+    assert!(src.contains("explicitBreakpointIndices"));
+    assert!(src.contains("cacheLineageKey"));
+    assert!(src.contains("_risuSeparateParams"));
+}

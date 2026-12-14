@@ -8,7 +8,7 @@ use risumote_core::constants::DEFAULT_GEMINI_API_BASE;
 use serde_json::{json, Map, Value};
 
 use super::sse::{apply_body_intercepter, read_sse_events, to_reqwest_headers};
-use super::{LlmCallResult, ProviderCallContext};
+use super::{wrap_thinking_output, LlmCallResult, ProviderCallContext};
 use crate::messages::{merge_stream_usage, normalize_turn_messages};
 use crate::providers::RouterError;
 
@@ -115,6 +115,7 @@ pub(super) async fn call_gemini(
             .to_ascii_lowercase();
 
         let mut out = String::new();
+        let mut reasoning_out = String::new();
         let mut usage_obj: Option<Value> = None;
 
         if ok && ctype.contains("text/event-stream") {
@@ -137,8 +138,13 @@ pub(super) async fn call_gemini(
                     .and_then(|p| p.as_array())
                 {
                     for p in parts {
+                        let is_thought = p.get("thought").and_then(Value::as_bool) == Some(true);
                         if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                            out.push_str(t);
+                            if is_thought {
+                                reasoning_out.push_str(t);
+                            } else {
+                                out.push_str(t);
+                            }
                         }
                     }
                 }
@@ -149,18 +155,20 @@ pub(super) async fn call_gemini(
                     log_model = mv.to_string();
                 }
                 if let Some(g) = tracker_ref {
-                    if !out.is_empty() || usage_obj.is_some() {
-                        g.progress(&out, Some(&log_model), usage_obj.as_ref());
+                    if !out.is_empty() || !reasoning_out.is_empty() || usage_obj.is_some() {
+                        let preview = wrap_thinking_output(&reasoning_out, &out, true);
+                        g.progress(&preview, Some(&log_model), usage_obj.as_ref());
                     }
                 }
             })
             .await
             .map_err(RouterError::Message)?;
             if let Some(err_msg) = stream_err {
-                if out.trim().is_empty() {
+                if out.trim().is_empty() && reasoning_out.trim().is_empty() {
                     return Err(RouterError::Message(err_msg));
                 }
             }
+            out = wrap_thinking_output(&reasoning_out, &out, false);
             log_resp_data = Some(json!({
                 "modelVersion": log_model,
                 "usageMetadata": usage_obj,
@@ -186,11 +194,17 @@ pub(super) async fn call_gemini(
                 .and_then(|p| p.as_array())
             {
                 for p in parts {
+                    let is_thought = p.get("thought").and_then(Value::as_bool) == Some(true);
                     if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                        out.push_str(t);
+                        if is_thought {
+                            reasoning_out.push_str(t);
+                        } else {
+                            out.push_str(t);
+                        }
                     }
                 }
             }
+            out = wrap_thinking_output(&reasoning_out, &out, false);
             usage_obj = data.get("usageMetadata").cloned();
         }
 

@@ -144,6 +144,13 @@ pub struct LlmCallOptions {
     pub char_name: String,
     pub local_port: u16,
     pub call_mode: String,
+    pub top_p: Option<f64>,
+    pub min_p: Option<f64>,
+    pub top_k: Option<u64>,
+    pub frequency_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub repetition_penalty: Option<f64>,
+    pub force_call_params: bool,
     pub intercept_body: Option<BodyIntercepterFn>,
 }
 
@@ -167,6 +174,13 @@ impl std::fmt::Debug for LlmCallOptions {
             .field("char_name", &self.char_name)
             .field("local_port", &self.local_port)
             .field("call_mode", &self.call_mode)
+            .field("top_p", &self.top_p)
+            .field("min_p", &self.min_p)
+            .field("top_k", &self.top_k)
+            .field("frequency_penalty", &self.frequency_penalty)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("repetition_penalty", &self.repetition_penalty)
+            .field("force_call_params", &self.force_call_params)
             .field(
                 "intercept_body",
                 &if self.intercept_body.is_some() {
@@ -461,9 +475,74 @@ pub async fn call_llm_non_stream(
     res
 }
 
+pub(super) fn neutralize_inner_thinking_tags(s: &str) -> String {
+    let Ok(re) =
+        regress::Regex::with_flags(r"<(/?)(thinking|thoughts?|think|reasoning)\b([^>]*)>", "i")
+    else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0usize;
+    for m in re.find_iter(s) {
+        if m.start() < last {
+            continue;
+        }
+        out.push_str(&s[last..m.start()]);
+        let slash = m.group(1).and_then(|r| s.get(r)).unwrap_or("");
+        let tag = m.group(2).and_then(|r| s.get(r)).unwrap_or("");
+        let rest = m.group(3).and_then(|r| s.get(r)).unwrap_or("");
+        out.push('‹');
+        out.push_str(slash);
+        out.push_str(tag);
+        out.push_str(rest);
+        out.push('›');
+        last = m.end();
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+pub(super) fn wrap_thinking_output(
+    reasoning: &str,
+    out: &str,
+    trailing_newline_when_empty: bool,
+) -> String {
+    let trimmed = reasoning.trim();
+    if trimmed.is_empty() {
+        return out.to_string();
+    }
+    let safe_reasoning = neutralize_inner_thinking_tags(trimmed);
+    if out.is_empty() {
+        if trailing_newline_when_empty {
+            format!("<thinking>\n{safe_reasoning}\n</thinking>\n")
+        } else {
+            format!("<thinking>\n{safe_reasoning}\n</thinking>")
+        }
+    } else {
+        format!("<thinking>\n{safe_reasoning}\n</thinking>\n{out}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::sse::{consume_sse_line, drain_utf8_lines};
+    use super::{neutralize_inner_thinking_tags, wrap_thinking_output};
+
+    #[test]
+    fn wrap_thinking_output_neutralizes_inner_closing_tags() {
+        let wrapped = wrap_thinking_output(
+            "plan </thinking> and </Thoughts> done",
+            "Story line.",
+            false,
+        );
+        assert!(wrapped.starts_with(
+            "<thinking>\nplan ‹/thinking› and ‹/Thoughts› done\n</thinking>\nStory line."
+        ));
+        assert_eq!(
+            neutralize_inner_thinking_tags("a </think> b"),
+            "a ‹/think› b"
+        );
+    }
 
     #[test]
     fn drain_utf8_lines_preserves_split_multibyte_korean() {

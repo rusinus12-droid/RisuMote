@@ -1334,3 +1334,171 @@ async fn maru_remote_provider_proxy_and_sanitized_config() {
     handle.abort();
     up_handle.abort();
 }
+
+#[tokio::test]
+async fn maru_4slot_aux_routing_separate_params_and_cache_boundary() {
+    let (up_base, up_state, up_handle) = spawn_mock_upstream().await;
+    let (base, state, handle) =
+        spawn_relay_with_config("maru-4slot-secret", RelayConfig::default()).await;
+    let client = Client::new();
+
+    let maru_state = json!({
+        "entries": [
+            {
+                "id": "maru-main-oai",
+                "displayName": "Main OpenAI",
+                "format": "openai",
+                "modelId": "gpt-main-mock",
+                "endpoint": format!("{up_base}/v1/chat/completions"),
+                "apiKey": "sk-main-test-1111",
+                "params": { "temperature": 0.9, "maxTokens": 4000 },
+                "platformConfig": { "platform": "direct", "disableStreaming": true, "enableMcpTools": false },
+                "enabled": true
+            },
+            {
+                "id": "maru-aux-anth",
+                "displayName": "Aux Anthropic",
+                "format": "anthropic",
+                "modelId": "claude-sonnet-4-20250514",
+                "endpoint": format!("{up_base}/v1/messages"),
+                "apiKey": "sk-ant-test-2222",
+                "autoCache": true,
+                "params": { "temperature": 0.95, "maxTokens": 3000 },
+                "platformConfig": {
+                    "platform": "direct",
+                    "disableStreaming": true,
+                    "enableMcpTools": false,
+                    "cacheDefenseMode": "advisor"
+                },
+                "enabled": true
+            }
+        ]
+    });
+
+    let rpc_res: Value = client
+        .post(format!("{base}/api/plugins/gui-rpc"))
+        .header("X-RisuMote-Token", "maru-4slot-secret")
+        .json(&json!({
+            "pluginName": "maru-provider-hub",
+            "method": "pluginStorage.setItem",
+            "args": ["maru_provider_state_v2", maru_state.to_string()]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rpc_res["ok"], true);
+
+    let sync_res: Value = client
+        .post(format!("{base}/api/maru/sync"))
+        .header("X-RisuMote-Token", "maru-4slot-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync_res["ok"], true);
+    assert_eq!(sync_res["maru"]["entries"].as_array().unwrap().len(), 2);
+
+    let cfg_post: Value = client
+        .post(format!("{base}/api/router/config"))
+        .header("X-RisuMote-Token", "maru-4slot-secret")
+        .json(&json!({
+            "activeProfileId": "maru:maru-main-oai",
+            "separateModels": {
+                "memory": "maru:maru-aux-anth",
+                "emotion": "otherAx",
+                "translate": "maru:maru-aux-anth",
+                "otherAx": "maru:maru-aux-anth"
+            },
+            "separateParametersEnabled": true,
+            "separateParameters": {
+                "memory": { "temperature": 0.15, "maxTokens": 777 },
+                "emotion": {},
+                "translate": { "temperature": 0.1 },
+                "otherAx": {}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(cfg_post["separateModels"]["memory"], "maru:maru-aux-anth");
+    assert_eq!(cfg_post["separateModels"]["emotion"], "otherAx");
+    assert_eq!(
+        cfg_post["separateModels"]["translate"],
+        "maru:maru-aux-anth"
+    );
+    assert_eq!(cfg_post["separateModels"]["otherAx"], "maru:maru-aux-anth");
+    assert_eq!(cfg_post["separateParametersEnabled"], true);
+    assert_eq!(
+        cfg_post["separateParameters"]["memory"]["temperature"],
+        0.15
+    );
+    assert_eq!(cfg_post["separateParameters"]["memory"]["maxTokens"], 777);
+
+    assert_eq!(
+        state.aux_profile_for_mode("memory").await.unwrap().id,
+        "maru:maru-aux-anth"
+    );
+    assert_eq!(
+        state.aux_profile_for_mode("emotion").await.unwrap().id,
+        "maru:maru-aux-anth"
+    );
+    assert_eq!(
+        state.aux_profile_for_mode("translate").await.unwrap().id,
+        "maru:maru-aux-anth"
+    );
+
+    // Memory virtual alias -> routes to Aux Anthropic with separateParameters + _cachePoint split
+    let mem_res: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", "Bearer maru-4slot-secret")
+        .json(&json!({
+            "model": "risumote-memory",
+            "messages": [
+                { "role": "system", "content": "STATIC_MEMORY_RULES", "_cachePoint": true },
+                { "role": "system", "content": "DYNAMIC_LORE_TURN_1" },
+                { "role": "user", "content": "Summarize turn 1" }
+            ],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mem_res["choices"][0]["message"]["content"], "Claude reply");
+    // Anthropic mock returns input_tokens:20 + cache_read:80 + cache_creation:0 (=100 total input) + output:5 = 105
+    assert_eq!(mem_res["usage"]["prompt_tokens"], 100);
+    assert_eq!(mem_res["usage"]["total_tokens"], 105);
+
+    {
+        let captured = up_state.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "anthropic");
+        let body = &captured[0].1;
+        assert_eq!(body["temperature"], 0.15);
+        assert_eq!(body["max_tokens"], 777);
+        let sys_arr = body["system"].as_array().expect("anthropic system array");
+        assert_eq!(sys_arr.len(), 1);
+        assert_eq!(sys_arr[0]["text"], "STATIC_MEMORY_RULES");
+        assert!(sys_arr[0].get("cache_control").is_some());
+        let msgs_arr = body["messages"].as_array().expect("anthropic messages");
+        let first_user_text = msgs_arr[0]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            first_user_text.contains("DYNAMIC_LORE_TURN_1"),
+            "dynamic system block after _cachePoint must move to turns instead of polluting systemText: {first_user_text}"
+        );
+    }
+
+    handle.abort();
+    up_handle.abort();
+}

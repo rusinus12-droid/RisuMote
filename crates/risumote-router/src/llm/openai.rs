@@ -11,7 +11,7 @@ use risumote_core::constants::DEFAULT_OPENAI_CHAT_URL;
 use serde_json::{json, Map, Value};
 
 use super::sse::{apply_body_intercepter, read_sse_events, to_reqwest_headers};
-use super::{LlmCallResult, ProviderCallContext};
+use super::{wrap_thinking_output, LlmCallResult, ProviderCallContext};
 use crate::messages::merge_stream_usage;
 use crate::providers::RouterError;
 
@@ -149,6 +149,7 @@ pub(super) async fn call_openai_compat(
                     let c_piece = delta.get("content").and_then(|v| v.as_str()).unwrap_or("");
                     let r_piece = delta
                         .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     if !c_piece.is_empty() {
@@ -161,23 +162,13 @@ pub(super) async fn call_openai_compat(
                         && tracker_ref.is_some()
                     {
                         if let Some(g) = tracker_ref {
-                            let preview = if reasoning_out.trim().is_empty() {
-                                out.clone()
-                            } else if out.is_empty() {
-                                format!("<thinking>\n{}\n</thinking>\n", reasoning_out.trim())
-                            } else {
-                                format!("<thinking>\n{}\n</thinking>\n{out}", reasoning_out.trim())
-                            };
+                            let preview = wrap_thinking_output(&reasoning_out, &out, true);
                             g.progress(&preview, Some(&log_model), usage_obj.as_ref());
                         }
                     }
                 } else if u_obj.is_some() {
                     if let Some(g) = tracker_ref {
-                        let preview = if reasoning_out.trim().is_empty() {
-                            out.clone()
-                        } else {
-                            format!("<thinking>\n{}\n</thinking>\n{out}", reasoning_out.trim())
-                        };
+                        let preview = wrap_thinking_output(&reasoning_out, &out, false);
                         g.progress(&preview, Some(&log_model), usage_obj.as_ref());
                     }
                 }
@@ -189,13 +180,7 @@ pub(super) async fn call_openai_compat(
                     return Err(RouterError::Message(err_msg));
                 }
             }
-            if !reasoning_out.trim().is_empty() {
-                out = if out.is_empty() {
-                    format!("<thinking>\n{}\n</thinking>", reasoning_out.trim())
-                } else {
-                    format!("<thinking>\n{}\n</thinking>\n{out}", reasoning_out.trim())
-                };
-            }
+            out = wrap_thinking_output(&reasoning_out, &out, false);
             log_resp_data = Some(json!({
                 "model": log_model,
                 "usage": usage_obj,
@@ -213,14 +198,20 @@ pub(super) async fn call_openai_compat(
                     .unwrap_or_else(|| format!("Upstream HTTP {log_status}"));
                 return Err(RouterError::Message(msg));
             }
-            out = data
+            let msg = data
                 .get("choices")
                 .and_then(|c| c.get(0))
-                .and_then(|c| c.get("message"))
+                .and_then(|c| c.get("message"));
+            out = msg
                 .and_then(|m| m.get("content"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let non_stream_reasoning = msg
+                .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            out = wrap_thinking_output(non_stream_reasoning, &out, false);
             if let Some(m) = data.get("model").and_then(|v| v.as_str()) {
                 log_model = m.to_string();
             }
