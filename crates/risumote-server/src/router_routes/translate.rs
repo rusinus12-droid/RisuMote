@@ -118,10 +118,12 @@ pub(crate) async fn post_translations_segments(
     };
     let cfg = state.config.read().await.clone();
     let lore = state.current_lore_entries().await;
+    let profile = state.resolve_translator_profile_async(&cfg).await;
 
-    match translate_segments(
+    match translate_segments_with_profile(
         &state.llm,
         &cfg,
+        &profile,
         &state.translation_cache,
         &segments,
         direction,
@@ -176,10 +178,12 @@ pub(crate) async fn post_translate(
         .unwrap_or("to_target");
     let cfg = state.config.read().await.clone();
     let lore = state.current_lore_entries().await;
+    let profile = state.resolve_translator_profile_async(&cfg).await;
 
-    match translate_text(
+    match translate_text_with_profile(
         &state.llm,
         &cfg,
+        &profile,
         &state.translation_cache,
         text,
         direction,

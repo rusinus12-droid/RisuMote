@@ -14,6 +14,7 @@ hmac.workspace = true
 rand.workspace = true
 regress = "0.10"
 reqwest.workspace = true
+ring.workspace = true
 risumote-core = { path = "../risumote-core" }
 rquickjs.workspace = true
 serde.workspace = true

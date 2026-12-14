@@ -127,6 +127,7 @@ pub(crate) async fn post_router_config(
         }
         if !cfg.aux_profile_id.is_empty()
             && cfg.aux_profile_id != "inherit"
+            && !cfg.aux_profile_id.starts_with("maru:")
             && !cfg.profiles.iter().any(|p| p.id == cfg.aux_profile_id)
         {
             cfg.aux_profile_id = "inherit".to_string();
@@ -367,15 +368,22 @@ pub(crate) async fn post_router_config(
     if clear_embed_cache {
         state.embedding.clear_cache();
     }
-    let sanitized = {
+    let (mut sanitized, cfg_snapshot) = {
         let presets = state.presets.read().await;
         let mut cfg = state.config.write().await;
         presets.sync_direct_preset_toggles(&mut cfg);
-        state.sanitize_full_config_with_presets(&cfg, &presets)
+        (
+            state.sanitize_full_config_with_presets(&cfg, &presets),
+            cfg.clone(),
+        )
     };
     state.persist_config().await;
     if remote_toggles_changed {
         crate::module_routes::schedule_surface_refresh(&state, 50, false);
+    }
+    let maru_payload = state.maru_ui_payload(&cfg_snapshot).await;
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.insert("maru".to_string(), maru_payload);
     }
     json_response(StatusCode::OK, sanitized, &headers)
 }
@@ -449,7 +457,9 @@ pub(crate) async fn post_router_models(
             } else {
                 base_url.trim().to_string()
             };
-            if let Err(msg) = same_embed_origin_or_no_key(&cfg.embedding.api_key, &stored_url, &draft_url) {
+            if let Err(msg) =
+                same_embed_origin_or_no_key(&cfg.embedding.api_key, &stored_url, &draft_url)
+            {
                 return json_response(StatusCode::BAD_REQUEST, json!({ "error": msg }), &headers);
             }
             api_key = cfg.embedding.api_key.clone();
@@ -482,7 +492,9 @@ pub(crate) async fn post_router_models(
                         detect_provider_preset_id(&stored_prov, &stored_ptype, &stored_url);
                     list_provider_presets()
                         .into_iter()
-                        .find(|pr| pr.get("id").and_then(Value::as_str) == Some(stored_pid.as_str()))
+                        .find(|pr| {
+                            pr.get("id").and_then(Value::as_str) == Some(stored_pid.as_str())
+                        })
                         .and_then(|pr| {
                             pr.get("endpoint")
                                 .and_then(Value::as_str)
@@ -598,4 +610,57 @@ pub(crate) async fn get_log_detail(
             &headers,
         ),
     }
+}
+
+pub(crate) async fn get_maru_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: PeerIp,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers, peer) {
+        return resp;
+    }
+    let cfg = state.config.read().await.clone();
+    let maru = state.maru_ui_payload(&cfg).await;
+    json_response(
+        StatusCode::OK,
+        json!({ "ok": true, "maru": maru }),
+        &headers,
+    )
+}
+
+pub(crate) async fn post_maru_sync(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    peer: PeerIp,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers, peer) {
+        return resp;
+    }
+    let (pc_conn, pc_seen) = {
+        let rt = state.runtime.read().await;
+        (rt.pc_connected, rt.pc_last_seen)
+    };
+    if state.rpc.is_connected(pc_conn, pc_seen) {
+        let _ = state.plugins.sync_pc_plugins().await;
+        let _ = state.plugins.flush_dirty_store_ops().await;
+    }
+    let _ = state.plugins.reload_maru().await;
+    let (mut sanitized, cfg_snapshot) = {
+        let presets = state.presets.read().await;
+        let cfg = state.config.read().await;
+        (
+            state.sanitize_full_config_with_presets(&cfg, &presets),
+            cfg.clone(),
+        )
+    };
+    let maru = state.maru_ui_payload(&cfg_snapshot).await;
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.insert("maru".to_string(), maru.clone());
+    }
+    json_response(
+        StatusCode::OK,
+        json!({ "ok": true, "maru": maru, "config": sanitized }),
+        &headers,
+    )
 }

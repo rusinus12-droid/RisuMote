@@ -665,7 +665,7 @@ impl PluginAdapter {
                             "version": "3.0",
                             "versionOfPlugin": entry.version,
                             "script": &*entry.script,
-                            "enabled": Self::is_entry_enabled(&entry, &cfg_map),
+                            "enabled": Self::is_entry_enabled(&reg, &entry, &cfg_map),
                             "allowedIPC": entry.header.allowed_ipc,
                             "realArg": Self::merge_plugin_args(&entry, &cfg_map),
                         }));

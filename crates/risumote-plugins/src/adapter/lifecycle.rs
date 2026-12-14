@@ -54,6 +54,11 @@ impl PluginAdapter {
                 updated_at: p.updated_at,
             });
         }
+        if name == crate::maru::MARU_PLUGIN_NAME {
+            if let Some(ref m) = reg.bundled_maru {
+                return Some(m.clone());
+            }
+        }
         None
     }
 
@@ -84,13 +89,24 @@ impl PluginAdapter {
                 out.push(e);
             }
         }
+        if let Some(ref m) = reg.bundled_maru {
+            if seen.insert(m.name.clone()) {
+                if let Some(e) = Self::get_plugin_entry_from_reg(reg, &m.name) {
+                    out.push(e);
+                }
+            }
+        }
         out
     }
 
     pub(crate) fn is_entry_enabled(
+        reg: &PluginRegistry,
         entry: &ResolvedPluginEntry,
         cfg_map: &Map<String, Value>,
     ) -> bool {
+        if reg.bundled_maru.is_some() && entry.name == crate::maru::MARU_PLUGIN_NAME {
+            return true;
+        }
         if let Some(en) = cfg_map
             .get(&entry.name)
             .and_then(|v| v.get("enabled"))
@@ -245,7 +261,7 @@ impl PluginAdapter {
             Self::all_known_entries_from_reg(&reg)
                 .into_iter()
                 .map(|e| {
-                    let want = Self::is_entry_enabled(&e, &cfg_map);
+                    let want = Self::is_entry_enabled(&reg, &e, &cfg_map);
                     let active = reg.active_hosts.contains_key(&e.name);
                     (e.name, want, active)
                 })
@@ -265,9 +281,12 @@ impl PluginAdapter {
         let reg = self.registry.read().await;
         Self::all_known_entries_from_reg(&reg)
             .into_iter()
+            .filter(|entry| {
+                !(reg.bundled_maru.is_some() && entry.name == crate::maru::MARU_PLUGIN_NAME)
+            })
             .map(|entry| {
                 let inst = reg.active_hosts.get(&entry.name);
-                let enabled = Self::is_entry_enabled(&entry, &cfg_map);
+                let enabled = Self::is_entry_enabled(&reg, &entry, &cfg_map);
                 let (ui_items, hooks, has_body_intercepter) = match inst {
                     Some(i) => match i.meta.read() {
                         Ok(m) => (m.ui_items.clone(), m.hooks.clone(), m.has_body_intercepter),
@@ -299,11 +318,142 @@ impl PluginAdapter {
     }
 
     pub async fn has_enabled_plugins(&self) -> bool {
-        !self.registry.read().await.active_hosts.is_empty()
+        let reg = self.registry.read().await;
+        reg.active_hosts
+            .keys()
+            .any(|name| !(reg.bundled_maru.is_some() && name == crate::maru::MARU_PLUGIN_NAME))
     }
 
     pub async fn has_active_surface_plugins(&self) -> bool {
         self.has_enabled_plugins().await
+    }
+
+    async fn wait_for_maru_providers(&self, max_wait_ms: u64) {
+        let deadline = now_ms().saturating_add(max_wait_ms);
+        loop {
+            let ready = {
+                let reg = self.registry.read().await;
+                if reg.last_errors.contains_key(crate::maru::MARU_PLUGIN_NAME) {
+                    true
+                } else if let Some(inst) = reg.active_hosts.get(crate::maru::MARU_PLUGIN_NAME) {
+                    inst.meta
+                        .read()
+                        .map(|m| !m.providers.is_empty())
+                        .unwrap_or(false)
+                } else {
+                    true
+                }
+            };
+            if ready || now_ms() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn ensure_maru_loaded(&self) -> bool {
+        if !self.bundle_maru_provider {
+            return false;
+        }
+        let already = self
+            .registry
+            .read()
+            .await
+            .active_hosts
+            .contains_key(crate::maru::MARU_PLUGIN_NAME);
+        if !already {
+            let ok = self.load_plugin(crate::maru::MARU_PLUGIN_NAME).await;
+            if ok {
+                self.wait_for_maru_providers(2000).await;
+            }
+            return ok;
+        }
+        self.wait_for_maru_providers(1000).await;
+        true
+    }
+
+    pub async fn reload_maru(&self) -> crate::maru::MaruHubStatus {
+        if self.bundle_maru_provider {
+            self.invalidate_read_cache().await;
+            let ok = self.load_plugin(crate::maru::MARU_PLUGIN_NAME).await;
+            if ok {
+                self.wait_for_maru_providers(2000).await;
+            }
+        }
+        self.get_maru_status().await
+    }
+
+    pub async fn get_maru_status(&self) -> crate::maru::MaruHubStatus {
+        if self.bundle_maru_provider {
+            let _ = self.ensure_maru_loaded().await;
+        }
+        let (loaded, version, source, last_error, provider_details) = {
+            let reg = self.registry.read().await;
+            let entry = Self::get_plugin_entry_from_reg(&reg, crate::maru::MARU_PLUGIN_NAME);
+            let inst = reg.active_hosts.get(crate::maru::MARU_PLUGIN_NAME);
+            let details = inst
+                .and_then(|i| i.meta.read().ok())
+                .map(|m| {
+                    if !m.provider_details.is_empty() {
+                        m.provider_details.clone()
+                    } else {
+                        m.providers
+                            .iter()
+                            .map(|p| (p.clone(), Value::Null))
+                            .collect()
+                    }
+                })
+                .unwrap_or_default();
+            (
+                inst.is_some(),
+                entry
+                    .as_ref()
+                    .map(|e| e.version.clone())
+                    .unwrap_or_default(),
+                entry
+                    .as_ref()
+                    .map(|e| e.source.clone())
+                    .unwrap_or_else(|| "builtin".to_string()),
+                reg.last_errors
+                    .get(crate::maru::MARU_PLUGIN_NAME)
+                    .cloned()
+                    .unwrap_or_default(),
+                details,
+            )
+        };
+
+        let mut raw_state = self
+            .store_get(
+                "pluginStorage",
+                crate::maru::MARU_STORAGE_KEY,
+                crate::maru::MARU_PLUGIN_NAME,
+            )
+            .await;
+        if raw_state.is_null() || raw_state.as_str() == Some("") {
+            let legacy = self
+                .store_get(
+                    "pluginStorage",
+                    crate::maru::MARU_LEGACY_STORAGE_KEY,
+                    crate::maru::MARU_PLUGIN_NAME,
+                )
+                .await;
+            if !legacy.is_null() && legacy.as_str() != Some("") {
+                raw_state = legacy;
+            }
+        }
+        let (has_saved_state, vault_locked, entries) =
+            crate::maru::parse_maru_entries_from_storage(Some(&raw_state), &provider_details);
+
+        crate::maru::MaruHubStatus {
+            plugin_name: crate::maru::MARU_PLUGIN_NAME.to_string(),
+            loaded,
+            version,
+            source,
+            vault_locked,
+            has_saved_state,
+            last_error,
+            entries,
+        }
     }
 
     pub async fn has_edit_display_handlers(&self) -> bool {
@@ -342,6 +492,16 @@ impl PluginAdapter {
     }
 
     pub async fn invoke_provider(&self, provider_name: &str, req: Value) -> Result<Value, String> {
+        self.invoke_provider_with_abort(provider_name, req, None)
+            .await
+    }
+
+    pub async fn invoke_provider_with_abort(
+        &self,
+        provider_name: &str,
+        req: Value,
+        call_id: Option<&str>,
+    ) -> Result<Value, String> {
         let vm_opt: Option<Arc<PluginVmHandle>> = {
             let reg = self.registry.read().await;
             reg.active_order.iter().find_map(|pn| {
@@ -361,12 +521,37 @@ impl PluginAdapter {
         let Some(vm) = vm_opt else {
             return Err(format!("Plugin provider '{provider_name}' not found"));
         };
-        vm.call_js(
-            "invokeProvider",
-            json!({ "providerName": provider_name, "req": req }),
-            HOOK_TIMEOUT_MS,
-        )
-        .await
+        let mut payload = json!({ "providerName": provider_name, "req": req });
+        if let Some(cid) = call_id {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("callId".to_string(), Value::String(cid.to_string()));
+            }
+        }
+        vm.call_js("invokeProvider", payload, HOOK_TIMEOUT_MS).await
+    }
+
+    pub async fn abort_provider_call(&self, provider_name: &str, call_id: &str) {
+        let vm_opt: Option<Arc<PluginVmHandle>> = {
+            let reg = self.registry.read().await;
+            reg.active_order.iter().find_map(|pn| {
+                let inst = reg.active_hosts.get(pn)?;
+                let has = inst
+                    .meta
+                    .read()
+                    .map(|m| m.providers.iter().any(|p| p == provider_name))
+                    .unwrap_or(false);
+                if has {
+                    Some(inst.vm.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(vm) = vm_opt {
+            let _ = vm
+                .call_js("abortProviderCall", json!({ "callId": call_id }), 2000)
+                .await;
+        }
     }
 
     pub(crate) async fn fetch_pc_plugin_list_for_sync(&self) -> Result<Vec<Value>, String> {
@@ -571,7 +756,11 @@ impl PluginAdapter {
                 )
             };
             if let Some(entry) = entry_opt {
-                if Self::is_entry_enabled(&entry, &cfg_map) {
+                let is_en = {
+                    let reg = self.registry.read().await;
+                    Self::is_entry_enabled(&reg, &entry, &cfg_map)
+                };
+                if is_en {
                     self.load_plugin(t).await;
                 } else if active {
                     self.unload_plugin(t).await;
@@ -579,18 +768,19 @@ impl PluginAdapter {
             }
             return Ok(self.list_plugins().await);
         }
-        let entries: Vec<(ResolvedPluginEntry, bool)> = {
+        let entries: Vec<(ResolvedPluginEntry, bool, bool)> = {
             let reg = self.registry.read().await;
             Self::all_known_entries_from_reg(&reg)
                 .into_iter()
                 .map(|e| {
                     let act = reg.active_hosts.contains_key(&e.name);
-                    (e, act)
+                    let is_en = Self::is_entry_enabled(&reg, &e, &cfg_map);
+                    (e, act, is_en)
                 })
                 .collect()
         };
-        for (entry, active) in entries {
-            if Self::is_entry_enabled(&entry, &cfg_map) {
+        for (entry, active, is_en) in entries {
+            if is_en {
                 self.load_plugin(&entry.name).await;
             } else if active {
                 self.unload_plugin(&entry.name).await;

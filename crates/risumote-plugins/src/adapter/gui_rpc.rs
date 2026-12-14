@@ -170,26 +170,67 @@ impl PluginAdapter {
                 match op {
                     "getItem" => return Ok(self.store_get(kind, &arg0, plugin_name).await),
                     "setItem" => {
-                        return Ok(Value::Bool(
-                            self.store_set(
+                        let ok = self
+                            .store_set(
                                 kind,
                                 &arg0,
                                 args.get(1).cloned().unwrap_or(Value::Null),
                                 plugin_name,
                             )
-                            .await,
-                        ))
+                            .await;
+                        if ok
+                            && self.bundle_maru_provider
+                            && kind == "pluginStorage"
+                            && (arg0 == crate::maru::MARU_STORAGE_KEY
+                                || arg0 == crate::maru::MARU_LEGACY_STORAGE_KEY)
+                        {
+                            if let Some(self_arc) =
+                                self.self_weak.read().ok().and_then(|w| w.upgrade())
+                            {
+                                self.tokio_handle.spawn(async move {
+                                    let _ = self_arc.reload_maru().await;
+                                });
+                            }
+                        }
+                        return Ok(Value::Bool(ok));
                     }
                     "removeItem" => {
-                        return Ok(Value::Bool(
-                            self.store_remove(kind, &arg0, plugin_name).await,
-                        ))
+                        let ok = self.store_remove(kind, &arg0, plugin_name).await;
+                        if ok
+                            && self.bundle_maru_provider
+                            && kind == "pluginStorage"
+                            && (arg0 == crate::maru::MARU_STORAGE_KEY
+                                || arg0 == crate::maru::MARU_LEGACY_STORAGE_KEY)
+                        {
+                            if let Some(self_arc) =
+                                self.self_weak.read().ok().and_then(|w| w.upgrade())
+                            {
+                                self.tokio_handle.spawn(async move {
+                                    let _ = self_arc.reload_maru().await;
+                                });
+                            }
+                        }
+                        return Ok(Value::Bool(ok));
                     }
                     "clear" => {
                         if let Ok(mut st) = self.storage.lock() {
                             st.drop_gui_overlay_kind(plugin_name, gui_instance_id, kind);
                         }
-                        return Ok(Value::Bool(self.store_clear(kind, plugin_name).await));
+                        let ok = self.store_clear(kind, plugin_name).await;
+                        if ok
+                            && self.bundle_maru_provider
+                            && kind == "pluginStorage"
+                            && plugin_name == crate::maru::MARU_PLUGIN_NAME
+                        {
+                            if let Some(self_arc) =
+                                self.self_weak.read().ok().and_then(|w| w.upgrade())
+                            {
+                                self.tokio_handle.spawn(async move {
+                                    let _ = self_arc.reload_maru().await;
+                                });
+                            }
+                        }
+                        return Ok(Value::Bool(ok));
                     }
                     "keys" | "key" | "length" => {
                         let raw_keys = self.store_keys(kind, plugin_name).await;

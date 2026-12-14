@@ -381,6 +381,18 @@ impl PluginAdapter {
                                 .filter_map(|v| v.as_str().map(str::to_string))
                                 .collect();
                         }
+                        if let Some(details) =
+                            payload.get("providerDetails").and_then(Value::as_array)
+                        {
+                            meta.provider_details = details
+                                .iter()
+                                .filter_map(|v| {
+                                    let name = v.get("name").and_then(Value::as_str)?.to_string();
+                                    let options = v.get("options").cloned().unwrap_or(Value::Null);
+                                    Some((name, options))
+                                })
+                                .collect();
+                        }
                     }
                 }
             }

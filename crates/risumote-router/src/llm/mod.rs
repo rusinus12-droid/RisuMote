@@ -37,10 +37,34 @@ const CONNECT_TIMEOUT_SECS: u64 = 20;
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 180_000;
 const MIN_CALL_TIMEOUT_MS: u64 = 1_000;
 
+#[derive(Debug, Clone)]
+pub struct ExternalProviderResult {
+    pub text: String,
+    pub model: String,
+    pub endpoint: String,
+    pub usage: Option<Value>,
+}
+
+pub type ExternalProviderFuture<'a> = Pin<
+    Box<dyn std::future::Future<Output = Result<ExternalProviderResult, RouterError>> + Send + 'a>,
+>;
+
+pub trait ExternalProviderExecutor: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        profile: &'a ModelProfile,
+        messages: &'a [Value],
+        opts: &'a LlmCallOptions,
+        temperature: Option<f64>,
+        max_tokens: Option<f64>,
+    ) -> ExternalProviderFuture<'a>;
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: Client,
     generation_tracker: Option<Arc<dyn GenerationTracker>>,
+    external_executor: Option<Arc<dyn ExternalProviderExecutor>>,
 }
 
 impl Default for LlmClient {
@@ -58,6 +82,7 @@ impl LlmClient {
         Self {
             http,
             generation_tracker: None,
+            external_executor: None,
         }
     }
 
@@ -65,6 +90,11 @@ impl LlmClient {
         let mut client = Self::new();
         client.generation_tracker = Some(tracker);
         client
+    }
+
+    pub fn with_external_executor(mut self, exec: Arc<dyn ExternalProviderExecutor>) -> Self {
+        self.external_executor = Some(exec);
+        self
     }
 
     fn begin_generation(&self, source: &str, profile: &ModelProfile) -> Option<GenerationGuard> {
@@ -113,6 +143,7 @@ pub struct LlmCallOptions {
     pub narrative_scope_key: String,
     pub char_name: String,
     pub local_port: u16,
+    pub call_mode: String,
     pub intercept_body: Option<BodyIntercepterFn>,
 }
 
@@ -135,6 +166,7 @@ impl std::fmt::Debug for LlmCallOptions {
             .field("narrative_scope_key", &self.narrative_scope_key)
             .field("char_name", &self.char_name)
             .field("local_port", &self.local_port)
+            .field("call_mode", &self.call_mode)
             .field(
                 "intercept_body",
                 &if self.intercept_body.is_some() {
@@ -268,39 +300,79 @@ pub async fn call_llm_non_stream(
     let mut gen_guard = llm.begin_generation(&source, profile);
     let tracker_ref = gen_guard.as_ref();
 
-    let res: Result<LlmCallResult, RouterError> = async {
-        if profile.api_key.is_empty() && profile.provider_type != "openai_compat" {
-            return Err(RouterError::Message(format!(
-                "프로필 \"{}\"의 API 키가 비어 있습니다.",
-                profile.name
-            )));
+    let res: Result<LlmCallResult, RouterError> = if profile.provider_type == "maru" {
+        if let Some(exec) = llm.external_executor.as_ref() {
+            log_body_obj = Some(serde_json::json!({
+                "model": profile.model,
+                "messages": messages,
+            }));
+            match exec
+                .execute(profile, messages, opts, temp_val, max_tok_val)
+                .await
+            {
+                Ok(ext) => {
+                    log_status = 200;
+                    if !ext.endpoint.is_empty() {
+                        log_endpoint = ext.endpoint;
+                    }
+                    if !ext.model.is_empty() {
+                        log_model = ext.model.clone();
+                    }
+                    Ok(LlmCallResult {
+                        text: ext.text,
+                        model: if ext.model.is_empty() {
+                            profile.model.clone()
+                        } else {
+                            ext.model
+                        },
+                        usage: ext.usage,
+                    })
+                }
+                Err(e) => {
+                    log_status = 502;
+                    Err(e)
+                }
+            }
+        } else {
+            Err(RouterError::Message(
+                "마루 프로바이더 실행기가 초기화되지 않았습니다.".to_string(),
+            ))
         }
+    } else {
+        async {
+            if profile.api_key.is_empty() && profile.provider_type != "openai_compat" {
+                return Err(RouterError::Message(format!(
+                    "프로필 \"{}\"의 API 키가 비어 있습니다.",
+                    profile.name
+                )));
+            }
 
-        let mut ctx = ProviderCallContext {
-            llm,
-            profile,
-            messages,
-            opts,
-            temp_val,
-            max_tok_val,
-            timeout,
-            tracker_ref,
-            did_stream: &mut did_stream,
-            log_endpoint: &mut log_endpoint,
-            log_headers: &mut log_headers,
-            log_body_obj: &mut log_body_obj,
-            log_status: &mut log_status,
-            log_resp_data: &mut log_resp_data,
-            log_model: &mut log_model,
-        };
+            let mut ctx = ProviderCallContext {
+                llm,
+                profile,
+                messages,
+                opts,
+                temp_val,
+                max_tok_val,
+                timeout,
+                tracker_ref,
+                did_stream: &mut did_stream,
+                log_endpoint: &mut log_endpoint,
+                log_headers: &mut log_headers,
+                log_body_obj: &mut log_body_obj,
+                log_status: &mut log_status,
+                log_resp_data: &mut log_resp_data,
+                log_model: &mut log_model,
+            };
 
-        match profile.provider_type.as_str() {
-            "anthropic" => anthropic::call_anthropic(&mut ctx).await,
-            "gemini" => gemini::call_gemini(&mut ctx).await,
-            _ => openai::call_openai_compat(&mut ctx).await,
+            match profile.provider_type.as_str() {
+                "anthropic" => anthropic::call_anthropic(&mut ctx).await,
+                "gemini" => gemini::call_gemini(&mut ctx).await,
+                _ => openai::call_openai_compat(&mut ctx).await,
+            }
         }
-    }
-    .await;
+        .await
+    };
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let req_json = log_body_obj

@@ -1139,9 +1139,27 @@ async fn embedding_config_proxy_test_and_cache() {
 
     // 5) Gemini, Cohere, and Ollama (including 404 fallback) through /api/router/config + /api/embedding/embed
     for (prov, url, key, model, expected_dims) in [
-        ("gemini", up_base.clone(), "AIza-embed-1234", "gemini-embedding-001", 2),
-        ("cohere", up_base.clone(), "co-secret-1234", "embed-multilingual-v3.0", 4),
-        ("ollama", format!("{up_base}/api/embed"), "", "nomic-embed-text", 3),
+        (
+            "gemini",
+            up_base.clone(),
+            "AIza-embed-1234",
+            "gemini-embedding-001",
+            2,
+        ),
+        (
+            "cohere",
+            up_base.clone(),
+            "co-secret-1234",
+            "embed-multilingual-v3.0",
+            4,
+        ),
+        (
+            "ollama",
+            format!("{up_base}/api/embed"),
+            "",
+            "nomic-embed-text",
+            3,
+        ),
     ] {
         let mut emb_patch = json!({
             "provider": prov,
@@ -1188,6 +1206,130 @@ async fn embedding_config_proxy_test_and_cache() {
     assert_eq!(ol_fallback["ok"], true);
     assert_eq!(ol_fallback["dims"], 2);
     assert_eq!(up_state.ollama_legacy_calls.load(Ordering::SeqCst), 1);
+
+    handle.abort();
+    up_handle.abort();
+}
+
+#[tokio::test]
+async fn maru_remote_provider_proxy_and_sanitized_config() {
+    let (up_base, up_state, up_handle) = spawn_mock_upstream().await;
+    let (base, _state, handle) =
+        spawn_relay_with_config("maru-proxy-secret", RelayConfig::default()).await;
+    let client = Client::new();
+
+    let maru_state = json!({
+        "entries": [{
+            "id": "maru-mock-oai",
+            "displayName": "Mock GPT via MARU",
+            "format": "openai",
+            "modelId": "gpt-mock-maru",
+            "endpoint": format!("{up_base}/v1/chat/completions"),
+            "apiKey": "sk-test-maru-secret-9999",
+            "platformConfig": {
+                "platform": "direct",
+                "disableStreaming": true,
+                "enableMcpTools": false
+            },
+            "enabled": true
+        }]
+    });
+
+    let rpc_res: Value = client
+        .post(format!("{base}/api/plugins/gui-rpc"))
+        .header("X-RisuMote-Token", "maru-proxy-secret")
+        .json(&json!({
+            "pluginName": "maru-provider-hub",
+            "method": "pluginStorage.setItem",
+            "args": ["maru_provider_state_v2", maru_state.to_string()]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rpc_res["ok"], true);
+
+    let sync_res: Value = client
+        .post(format!("{base}/api/maru/sync"))
+        .header("X-RisuMote-Token", "maru-proxy-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync_res["ok"], true);
+    assert_eq!(sync_res["maru"]["loaded"], true);
+    assert_eq!(sync_res["maru"]["entries"][0]["id"], "maru:maru-mock-oai");
+
+    let cfg_post: Value = client
+        .post(format!("{base}/api/router/config"))
+        .header("X-RisuMote-Token", "maru-proxy-secret")
+        .json(&json!({ "activeProfileId": "maru:maru-mock-oai" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_post["activeProfileId"], "maru:maru-mock-oai");
+    assert_eq!(cfg_post["maru"]["activeEntryId"], "maru:maru-mock-oai");
+    assert_eq!(cfg_post["maru"]["entries"][0]["hasKey"], true);
+    assert_eq!(cfg_post["maru"]["entries"][0]["keyPreview"], "sk-t••••9999");
+    assert!(
+        !cfg_post.to_string().contains("sk-test-maru-secret-9999"),
+        "raw MARU API key must never leak in /api/router/config"
+    );
+
+    let chat_res: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", "Bearer maru-proxy-secret")
+        .json(&json!({
+            "model": "risumote-router",
+            "messages": [
+                { "role": "system", "content": "Be concise." },
+                { "role": "user", "content": "Hello MARU" }
+            ],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chat_res["choices"][0]["message"]["content"], "OpenAI reply");
+    assert_eq!(chat_res["usage"]["prompt_tokens"], 12);
+    assert_eq!(chat_res["usage"]["completion_tokens"], 4);
+
+    {
+        let captured = up_state.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "openai");
+        assert_eq!(
+            captured[0].2.as_deref(),
+            Some("Bearer sk-test-maru-secret-9999")
+        );
+    }
+
+    let logs_res: Value = client
+        .get(format!("{base}/api/logs"))
+        .header("X-RisuMote-Token", "maru-proxy-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(logs_res["ok"], true);
+    assert!(
+        logs_res["logs"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "MARU proxy call must be recorded in /api/logs"
+    );
 
     handle.abort();
     up_handle.abort();

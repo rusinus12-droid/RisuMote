@@ -109,6 +109,31 @@ pub(crate) async fn get_v1_models(
             "owned_by": active.provider_type,
         }));
     }
+    let maru_status = state.plugins.get_maru_status().await;
+    for entry in maru_status.entries.iter().filter(|e| e.enabled) {
+        if !entry.provider_label.is_empty()
+            && !data
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some(entry.provider_label.as_str()))
+        {
+            data.push(json!({
+                "id": entry.provider_label,
+                "object": "model",
+                "owned_by": "maru",
+            }));
+        }
+        if !entry.model_id.is_empty()
+            && !data
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some(entry.model_id.as_str()))
+        {
+            data.push(json!({
+                "id": entry.model_id,
+                "object": "model",
+                "owned_by": "maru",
+            }));
+        }
+    }
     let emb_cfg = state.config.read().await.embedding.clone();
     if is_embedding_configured(&emb_cfg) {
         data.push(json!({
@@ -266,12 +291,29 @@ pub(crate) async fn post_v1_chat_completions(
         }
     };
 
-    let Some(profile) = state.active_profile().await else {
+    let req_model = req_body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let explicit_maru_profile = if !req_model.is_empty()
+        && req_model != "risumote-router"
+        && (req_model.starts_with("maru:") || req_model.starts_with("[마루] "))
+    {
+        state.maru_profile_for_id(req_model).await
+    } else {
+        None
+    };
+
+    let Some(profile) = (match explicit_maru_profile {
+        Some(p) => Some(p),
+        None => state.active_profile().await,
+    }) else {
         return json_response(
             StatusCode::BAD_REQUEST,
             json!({
                 "error": {
-                    "message": "RisuMote 릴레이 라우터에 활성화된 모델 프로필이 없습니다. 모바일 [모델/번역] 탭에서 프로필을 선택해 주세요.",
+                    "message": "마루 프로바이더 허브에 활성화된 모델이 없습니다. 모바일 [모델/번역] 탭에서 마루 모델을 설정·선택해 주세요.",
                     "type": "configuration_error",
                 }
             }),

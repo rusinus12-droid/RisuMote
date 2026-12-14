@@ -87,6 +87,7 @@ pub(crate) struct ActivePluginMeta {
     hooks: PluginHooksSummary,
     has_body_intercepter: bool,
     providers: Vec<String>,
+    provider_details: Vec<(String, Value)>,
     live_gui: LiveGuiMeta,
     last_floating_snapshot: Option<FloatingWidgetCache>,
 }
@@ -188,6 +189,7 @@ pub(crate) struct PluginRegistry {
     custom_plugins: Vec<CustomPluginEntry>,
     pc_plugins: HashMap<String, PcPluginEntry>,
     pc_order: Vec<String>,
+    bundled_maru: Option<ResolvedPluginEntry>,
     active_hosts: HashMap<String, ActiveHostEntry>,
     active_order: Vec<String>,
     last_errors: HashMap<String, String>,
@@ -203,6 +205,7 @@ impl Default for PluginRegistry {
             custom_plugins: Vec::new(),
             pc_plugins: HashMap::new(),
             pc_order: Vec::new(),
+            bundled_maru: None,
             active_hosts: HashMap::new(),
             active_order: Vec::new(),
             last_errors: HashMap::new(),
@@ -223,6 +226,7 @@ pub struct PluginAdapter {
     host: Arc<dyn PluginHost>,
     tokio_handle: tokio::runtime::Handle,
     http: reqwest::Client,
+    bundle_maru_provider: bool,
     storage: Arc<StdMutex<PluginStorageState>>,
     storage_save_pending: Arc<AtomicBool>,
     ledger_save_pending: Arc<AtomicBool>,
@@ -257,16 +261,41 @@ impl PluginAdapter {
             // Fallback only if constructed outside Tokio
             tokio::runtime::Runtime::new().unwrap().handle().clone()
         });
+        let bundled_maru = if opts.bundle_maru_provider {
+            let script: PluginScript = crate::maru::BUNDLED_MARU_SCRIPT.into();
+            let header = parse_plugin_header(&script, crate::maru::MARU_PLUGIN_NAME);
+            Some(ResolvedPluginEntry {
+                name: crate::maru::MARU_PLUGIN_NAME.to_string(),
+                display_name: if header.display_name.is_empty() {
+                    "마루 프로바이더 허브".to_string()
+                } else {
+                    header.display_name.clone()
+                },
+                version: header.version.clone(),
+                filename: format!("{}.js", crate::maru::MARU_PLUGIN_NAME),
+                script,
+                header,
+                source: "builtin".to_string(),
+                default_enabled: true,
+                pc_real_arg: Map::new(),
+                pc_enabled: true,
+                updated_at: 0,
+            })
+        } else {
+            None
+        };
 
         let adapter = Arc::new(Self {
             host,
             tokio_handle,
             http,
+            bundle_maru_provider: opts.bundle_maru_provider,
             storage: Arc::new(StdMutex::new(storage_state)),
             storage_save_pending: Arc::new(AtomicBool::new(false)),
             ledger_save_pending: Arc::new(AtomicBool::new(false)),
             registry: RwLock::new(PluginRegistry {
                 custom_plugins: custom,
+                bundled_maru,
                 ..Default::default()
             }),
             tracker: Arc::new(StdMutex::new(AdapterRuntimeTracker::default())),

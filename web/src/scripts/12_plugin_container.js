@@ -297,6 +297,13 @@
       modal.style.display = 'none';
       modal.innerHTML = '';
     }
+    if (closingPlugin === 'maru-provider-hub' && typeof loadRouterConfig === 'function') {
+      const refreshMaru = () => void loadRouterConfig().then(() => {
+        if (typeof renderHome === 'function') renderHome(true);
+      }).catch(() => {});
+      refreshMaru();
+      setTimeout(refreshMaru, 450);
+    }
   }
 
   function renderPluginGuiEntriesBar() {
@@ -664,7 +671,7 @@
     const plg = backendPluginsCache.find((p) => p && p.name === pluginName);
     pluginGuiState.open = true;
     pluginGuiState.pluginName = pluginName;
-    pluginGuiState.displayName = (plg && plg.displayName) || pluginName;
+    pluginGuiState.displayName = (plg && plg.displayName) || (opts && opts.displayName) || pluginName;
     pluginGuiState.entryId = entryId || '';
     pluginGuiState.uiItems = (plg && Array.isArray(plg.uiItems)) ? plg.uiItems : [];
     pluginGuiState.viewMode = 'live';

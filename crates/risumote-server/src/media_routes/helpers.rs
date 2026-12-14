@@ -84,7 +84,7 @@ pub(crate) async fn resolve_tts_llm_profile(state: &AppState) -> Option<ModelPro
             None => state.active_profile().await,
         };
     }
-    let resolved_tr = resolve_translator_profile(&cfg);
+    let resolved_tr = state.resolve_translator_profile_async(&cfg).await;
     let tr = &cfg.translator;
     let is_custom_tr =
         tr.profile_id == "custom" || (tr.profile_id.is_empty() && !tr.use_active_profile);
@@ -94,7 +94,10 @@ pub(crate) async fn resolve_tts_llm_profile(state: &AppState) -> Option<ModelPro
     {
         return state.active_profile().await;
     }
-    if !resolved_tr.base_url.is_empty() || !resolved_tr.model.is_empty() {
+    if resolved_tr.provider_type == "maru"
+        || !resolved_tr.base_url.is_empty()
+        || !resolved_tr.model.is_empty()
+    {
         let mut prof = resolved_tr;
         prof.name = "TTS Script Director (Translator)".to_string();
         prof.temperature = json!(0.15);

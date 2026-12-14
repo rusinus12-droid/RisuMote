@@ -24,7 +24,6 @@ use risumote_media::{
 };
 use risumote_prompt::{is_module_lore_entry, parse_lore_decorators, LoreEntry};
 use risumote_router::llm::{call_llm_non_stream, LlmCallOptions};
-use risumote_router::translator::resolve_translator_profile;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 

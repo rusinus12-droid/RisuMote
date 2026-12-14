@@ -8,7 +8,7 @@ mod store;
 
 pub use engine::{
     parse_marked_translation_segments, resolve_translator_profile, translate_segments,
-    translate_text,
+    translate_segments_with_profile, translate_text, translate_text_with_profile,
 };
 pub use store::{
     is_valid_translation_key, TranslationStore, TRANSLATIONS_FILE, TRANSLATION_CHUNK_SIZE,

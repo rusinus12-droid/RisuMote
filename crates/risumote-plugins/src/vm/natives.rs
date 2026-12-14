@@ -253,6 +253,35 @@ pub(crate) fn native_crypto_aes_gcm<'js>(
     TypedArray::new(ctx, out)
 }
 
+pub(crate) fn native_crypto_rsa_sign<'js>(
+    ctx: Ctx<'js>,
+    alg: String,
+    pkcs8_der: QjsVal<'js>,
+    data: QjsVal<'js>,
+) -> rquickjs::Result<TypedArray<'js, u8>> {
+    use ring::rand::SystemRandom;
+    use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512};
+
+    let der = extract_u8_vec(&pkcs8_der);
+    let msg = extract_u8_vec(&data);
+    let Ok(key_pair) = RsaKeyPair::from_pkcs8(&der) else {
+        let s = rquickjs::String::from_str(ctx.clone(), "Invalid PKCS#8 RSA private key")?;
+        return Err(ctx.throw(s.into_value()));
+    };
+    let padding: &'static dyn ring::signature::RsaEncoding = match alg.as_str() {
+        "SHA384" | "SHA-384" => &RSA_PKCS1_SHA384,
+        "SHA512" | "SHA-512" => &RSA_PKCS1_SHA512,
+        _ => &RSA_PKCS1_SHA256,
+    };
+    let mut sig = vec![0u8; key_pair.public().modulus_len()];
+    let rng = SystemRandom::new();
+    if key_pair.sign(padding, &rng, &msg, &mut sig).is_err() {
+        let s = rquickjs::String::from_str(ctx.clone(), "RSA PKCS1 signing failed")?;
+        return Err(ctx.throw(s.into_value()));
+    }
+    TypedArray::new(ctx, sig)
+}
+
 pub(crate) fn native_compress<'js>(
     ctx: Ctx<'js>,
     fmt: String,

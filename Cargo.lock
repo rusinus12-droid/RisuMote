@@ -1475,6 +1475,7 @@ dependencies = [
  "rand 0.8.8",
  "regress",
  "reqwest",
+ "ring",
  "risumote-core",
  "rquickjs",
  "serde",

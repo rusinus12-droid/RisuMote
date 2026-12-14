@@ -1302,8 +1302,7 @@
     const snap = st.snapshot || {};
     const chars = (st.catalog && Array.isArray(st.catalog.characters)) ? st.catalog.characters : [];
     const pcActiveChar = chars.find((c) => c && c.isPcActive) || null;
-    const profs = (routerCfg && Array.isArray(routerCfg.profiles)) ? routerCfg.profiles : [];
-    const activeProf = (routerCfg && routerCfg.activeProfileId) ? profs.find((p) => p && p.id === routerCfg.activeProfileId) : null;
+    const activeProf = getActiveRemoteModelInfo();
     const recentOpens = loadRecentOpens();
     const recentItems = [];
     for (const c of chars) {
@@ -1336,7 +1335,7 @@
     html += '<div class="card"><div class="home-status-grid">';
     html += '<div class="home-stat-pill"><div class="k">PC 연결</div><div class="v">' + (st.pcConnected ? '🟢 연결됨' : '⚪ 대기 중') + '</div></div>';
     html += '<div class="home-stat-pill"><div class="k">PC 활성 봇</div><div class="v">' + esc(pcActiveChar ? pcActiveChar.name : '없음 (홈)') + '</div></div>';
-    html += '<div class="home-stat-pill"><div class="k">원격 모델</div><div class="v">' + esc(activeProf ? (activeProf.name || activeProf.model) : '미설정') + '</div></div>';
+    html += '<div class="home-stat-pill"><div class="k">원격 모델</div><div class="v">' + esc(activeProf ? (activeProf.name || activeProf.model) : '마루 미설정') + '</div></div>';
     if (st.updateAvailable) {
       html += '<div class="home-stat-pill" style="cursor:pointer; border-color:var(--accent);" data-home-tab="modules"><div class="k">업데이트</div><div class="v" style="color:var(--accent);">✨ 새 버전 있음</div></div>';
     }
@@ -2663,18 +2662,124 @@
     }
     if (st) st.textContent = statusMsg || '';
   }
-  populateProviderSelect('edProvider');
+  function getMaruEntries() {
+    const maru = routerCfg && routerCfg.maru && typeof routerCfg.maru === 'object' ? routerCfg.maru : null;
+    return maru && Array.isArray(maru.entries) ? maru.entries : [];
+  }
+  function getActiveRemoteModelInfo() {
+    if (!routerCfg) return null;
+    const maru = routerCfg.maru && typeof routerCfg.maru === 'object' ? routerCfg.maru : null;
+    const maruEntries = getMaruEntries().filter((e) => e && e.enabled !== false);
+    const activeMaruId = (routerCfg.activeProfileId && String(routerCfg.activeProfileId).startsWith('maru:'))
+      ? String(routerCfg.activeProfileId)
+      : (maru && maru.activeEntryId ? String(maru.activeEntryId) : '');
+    if (activeMaruId) {
+      const m = maruEntries.find((e) => e.id === activeMaruId);
+      if (m) return { name: m.displayName || m.modelId || m.id, model: m.modelId || m.displayName || '' };
+    }
+    const profs = Array.isArray(routerCfg.profiles) ? routerCfg.profiles : [];
+    if (routerCfg.activeProfileId) {
+      const lp = profs.find((p) => p && p.id === routerCfg.activeProfileId);
+      if (lp) return { name: lp.name || lp.model || lp.id, model: lp.model || lp.name || '' };
+    }
+    const firstCfgMaru = maruEntries.find((e) => e.hasKey || e.keylessAllowed);
+    if (firstCfgMaru) return { name: firstCfgMaru.displayName || firstCfgMaru.modelId, model: firstCfgMaru.modelId || '' };
+    return null;
+  }
   populateProviderSelect('trProvider');
+
+  function formatMaruPlatformLabel(entry) {
+    const plat = String((entry && entry.platform) || 'direct');
+    const fmt = String((entry && entry.format) || '');
+    const platMap = {
+      direct: 'Direct',
+      responses: 'Responses',
+      vertex: 'Vertex AI',
+      bedrock: 'Bedrock',
+      copilot: 'Copilot',
+      'gemini-express': 'Vertex Express',
+      novelai: 'NovelAI',
+      ollama: 'Ollama',
+    };
+    const pTxt = platMap[plat] || plat;
+    return fmt ? (pTxt + ' · ' + fmt) : pTxt;
+  }
 
   function renderRouterUI() {
     if (!routerCfg) return;
     const profs = routerCfg.profiles || [];
+    const maru = (routerCfg.maru && typeof routerCfg.maru === 'object') ? routerCfg.maru : null;
+    const maruEntries = getMaruEntries();
+    const enabledMaru = maruEntries.filter((e) => e && e.enabled !== false);
+    const activeMaruId = (maru && maru.activeEntryId) ? String(maru.activeEntryId)
+      : (routerCfg.activeProfileId && String(routerCfg.activeProfileId).startsWith('maru:') ? String(routerCfg.activeProfileId) : '');
+
+    const badgeEl = document.getElementById('maruStatusBadge');
+    if (badgeEl) {
+      if (!maru) {
+        badgeEl.textContent = '초기화 중';
+        badgeEl.className = 'badge';
+      } else if (maru.lastError) {
+        badgeEl.textContent = '오류';
+        badgeEl.className = 'badge err';
+      } else if (maru.vaultLocked) {
+        badgeEl.textContent = '🔒 금고 잠김';
+        badgeEl.className = 'badge err';
+      } else if (maru.loaded) {
+        badgeEl.textContent = '🟢 실행 중' + (maru.version ? ' v' + maru.version : '') + ' · ' + enabledMaru.length + '개';
+        badgeEl.className = 'badge ok';
+      } else {
+        badgeEl.textContent = '⚪ 대기';
+        badgeEl.className = 'badge';
+      }
+    }
+    const vaultBannerEl = document.getElementById('maruVaultBanner');
+    if (vaultBannerEl) {
+      vaultBannerEl.style.display = (maru && maru.vaultLocked) ? 'block' : 'none';
+    }
+
     const auxSel = document.getElementById('auxProfileSel');
     if (auxSel) {
       const curAux = typeof routerCfg.auxProfileId === 'string' && routerCfg.auxProfileId ? routerCfg.auxProfileId : 'inherit';
-      auxSel.innerHTML = '<option value="inherit">메인 모델과 동일 (기본 · inherit)</option>' +
-        profs.map((p) => '<option value="' + esc(p.id) + '">' + esc(p.name + ' (' + (p.model || p.providerType) + ')') + '</option>').join('');
-      auxSel.value = (curAux !== 'inherit' && profs.some((p) => p && p.id === curAux)) ? curAux : 'inherit';
+      let auxHtml = '<option value="inherit">메인 모델과 동일 (기본 · inherit)</option>';
+      auxHtml += enabledMaru.map((m) =>
+        '<option value="' + esc(m.id) + '">' + esc('[마루] ' + (m.displayName || m.entryId) + (m.modelId ? ' (' + m.modelId + ')' : '')) + '</option>'
+      ).join('');
+      auxHtml += profs.map((p) =>
+        '<option value="' + esc(p.id) + '">' + esc('[레거시] ' + p.name + ' (' + (p.model || p.providerType) + ')') + '</option>'
+      ).join('');
+      auxSel.innerHTML = auxHtml;
+      const validMaru = enabledMaru.some((m) => m.id === curAux);
+      const validLegacy = profs.some((p) => p && p.id === curAux);
+      auxSel.value = (curAux !== 'inherit' && (validMaru || validLegacy)) ? curAux : 'inherit';
+    }
+
+    const maruListEl = document.getElementById('maruModelList');
+    if (maruListEl) {
+      if (maru && maru.lastError) {
+        maruListEl.innerHTML = '<div style="padding:10px; border:1px solid var(--danger); border-radius:10px; font-size:12.5px; color:var(--danger);">⚠️ 마루 초기화 오류: ' + esc(maru.lastError) + '</div>';
+      } else if (!enabledMaru.length) {
+        maruListEl.innerHTML = '<div style="padding:10px; border:1px dashed var(--border); border-radius:10px; font-size:12.5px; color:var(--sub);">활성화된 마루 모델이 없습니다. 위 <b>⚙️ 마루 허브 열기</b>를 눌러 모델을 추가하거나 활성화하세요.</div>';
+      } else {
+        maruListEl.innerHTML = enabledMaru.map((m) => {
+          const isActive = m.id === activeMaruId;
+          const keyBadge = m.vaultEncrypted
+            ? '🔒 금고 암호화'
+            : (m.hasKey ? esc(m.keyPreview || '저장됨') : (m.keylessAllowed ? '로컬/무키' : '⚠️ 키 미설정'));
+          const tags = [];
+          if (m.isSpecialModel) tags.push('특수');
+          if (m.isLibraDedicated) tags.push('LIBRA');
+          const tagSuffix = tags.length ? (' · ' + tags.join('/')) : '';
+          return '<div class="row" style="padding:9px 11px; border:1px solid ' + (isActive ? 'var(--accent)' : 'var(--border)') + '; border-radius:10px; background:var(--bg);">' +
+            '<div style="min-width:0;">' +
+              '<div style="font-size:13.5px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + (isActive ? '🟢 ' : '') + esc(m.displayName || m.modelId || m.entryId) + '</div>' +
+              '<div style="font-size:11.5px; color:var(--sub); word-break:break-word;">' + esc(formatMaruPlatformLabel(m)) + (m.modelId ? ' · ' + esc(m.modelId) : '') + ' · 키: ' + keyBadge + esc(tagSuffix) + '</div>' +
+            '</div>' +
+            '<div style="display:flex; gap:5px; flex-shrink:0;">' +
+              '<button type="button" class="btn ' + (isActive ? '' : 'sec') + '" data-act-maru="' + esc(m.id) + '">' + (isActive ? '활성' : '선택') + '</button>' +
+            '</div></div>';
+        }).join('');
+      }
     }
     const imgCfg = (routerCfg.imageGen && typeof routerCfg.imageGen === 'object') ? routerCfg.imageGen : {};
     if (document.getElementById('imgGenSource')) {
@@ -2700,21 +2805,15 @@
     }
     if (typeof hydrateTtsConfigUI === 'function') hydrateTtsConfigUI();
     if (typeof hydrateEmbeddingConfigUI === 'function') hydrateEmbeddingConfigUI();
-    document.getElementById('profileList').innerHTML = profs.map((p) => {
-      const active = p.id === routerCfg.activeProfileId;
-      const pMeta = getProviderMeta(inferClientProviderId(p.provider, p.providerType, p.baseUrl));
-      return '<div class="row" style="padding:8px 10px; border:1px solid ' + (active ? 'var(--accent)' : 'var(--border)') + '; border-radius:10px; background:var(--bg);">' +
-        '<div style="min-width:0;"><div style="font-size:13.5px; font-weight:700;">' + (active ? '🟢 ' : '') + esc(p.name) + '</div>' +
-        '<div style="font-size:11.5px; color:var(--sub);">' + esc(pMeta.label) + ' · ' + esc(p.model) + ' · 키: ' + (p.hasKey ? esc(p.keyPreview) : '미설정') + '</div></div>' +
-        '<div style="display:flex; gap:5px; flex-shrink:0;">' +
-        '<button class="btn ' + (active ? '' : 'sec') + '" data-act-prof="' + esc(p.id) + '">' + (active ? '활성' : '선택') + '</button>' +
-        '<button class="btn sec" data-edit-prof="' + esc(p.id) + '">편집</button></div></div>';
-    }).join('');
     const tr = routerCfg.translator || {};
     const trPid = inferClientProviderId(tr.provider, tr.providerType, tr.baseUrl);
     const trSel = document.getElementById('trProfileSel');
     if (trSel) {
-      const opts = ['<option value="active">활성 모델 프로필 공용 사용 (기본)</option>'];
+      const opts = ['<option value="active">활성 마루 모델 공용 사용 (기본)</option>'];
+      enabledMaru.forEach((m) => {
+        if (!m || !m.id) return;
+        opts.push('<option value="' + esc(m.id) + '">' + esc('[마루] ' + (m.displayName || m.entryId) + (m.modelId ? ' (' + m.modelId + ')' : '')) + '</option>');
+      });
       profs.forEach((p) => {
         if (!p || !p.id) return;
         opts.push('<option value="' + esc('profile:' + p.id) + '">' + esc('저장된 프로필: ' + (p.name || p.id) + ' (' + (p.model || p.providerType || '') + ')') + '</option>');
@@ -2724,6 +2823,8 @@
       const savedPid = typeof tr.profileId === 'string' ? tr.profileId.trim() : '';
       if (savedPid === 'custom' || (!savedPid && !tr.useActiveProfile)) {
         trSel.value = 'custom';
+      } else if (savedPid.startsWith('maru:') && enabledMaru.some((m) => m.id === savedPid)) {
+        trSel.value = savedPid;
       } else if (savedPid && savedPid !== 'active' && profs.some((p) => p && p.id === savedPid)) {
         trSel.value = 'profile:' + savedPid;
       } else {
@@ -2896,23 +2997,72 @@
       }
     };
   }
-  document.getElementById('profileList').addEventListener('click', (e) => {
-    const actBtn = e.target.closest('[data-act-prof]');
-    if (actBtn) { activateProfile(actBtn.getAttribute('data-act-prof')); return; }
-    const edBtn = e.target.closest('[data-edit-prof]');
-    if (edBtn) { editProfile(edBtn.getAttribute('data-edit-prof')); }
-  });
+  const maruModelListEl = document.getElementById('maruModelList');
+  if (maruModelListEl) {
+    maruModelListEl.addEventListener('click', (e) => {
+      const actBtn = e.target.closest('[data-act-maru]');
+      if (actBtn) {
+        void activateMaruModel(actBtn.getAttribute('data-act-maru'));
+      }
+    });
+  }
+  const maruOpenHubBtnEl = document.getElementById('maruOpenHubBtn');
+  if (maruOpenHubBtnEl) {
+    maruOpenHubBtnEl.onclick = () => {
+      if (typeof openPluginGuiModal === 'function') {
+        void openPluginGuiModal('maru-provider-hub', 'maru-provider-hub-setting', {
+          view: 'gui',
+          displayName: '마루 프로바이더 허브',
+        });
+      }
+    };
+  }
+  const openMaruLive = () => {
+    if (typeof openPluginGuiModal === 'function') {
+      void openPluginGuiModal('maru-provider-hub', 'maru-provider-hub-setting', {
+        view: 'live',
+        displayName: '마루 프로바이더 허브',
+      });
+    }
+  };
+  const maruOpenLiveBtnEl = document.getElementById('maruOpenLiveBtn');
+  if (maruOpenLiveBtnEl) maruOpenLiveBtnEl.onclick = openMaruLive;
+  const maruVaultUnlockBtnEl = document.getElementById('maruVaultUnlockBtn');
+  if (maruVaultUnlockBtnEl) maruVaultUnlockBtnEl.onclick = openMaruLive;
+  const maruSyncBtnEl = document.getElementById('maruSyncBtn');
+  if (maruSyncBtnEl) {
+    maruSyncBtnEl.onclick = async () => {
+      maruSyncBtnEl.disabled = true;
+      try {
+        const res = await api('/api/maru/sync', { method: 'POST' });
+        if (res && res.config) routerCfg = res.config;
+        else if (res && res.maru && routerCfg) routerCfg.maru = res.maru;
+        renderRouterUI();
+        renderHome(true);
+        toast('마루 프로바이더 허브 동기화 완료');
+      } catch (e) {
+        toast('마루 동기화 실패: ' + (e && e.message ? e.message : '오류'));
+      } finally {
+        maruSyncBtnEl.disabled = false;
+      }
+    };
+  }
+
   function getSelectedTranslatorTargetProfile() {
     const selEl = document.getElementById('trProfileSel');
     const val = selEl ? selEl.value : 'active';
+    const maruEntries = getMaruEntries().filter((e) => e && e.enabled !== false);
     const profs = (routerCfg && Array.isArray(routerCfg.profiles)) ? routerCfg.profiles : [];
     if (val === 'custom') return null;
+    if (val.startsWith('maru:')) {
+      const m = maruEntries.find((e) => e.id === val);
+      return m ? { name: m.displayName || m.entryId, model: m.modelId || '' } : null;
+    }
     if (val.startsWith('profile:')) {
       const pid = val.slice(8);
       return profs.find((p) => p && p.id === pid) || null;
     }
-    const activeId = routerCfg && routerCfg.activeProfileId;
-    return profs.find((p) => p && p.id === activeId) || profs[0] || null;
+    return getActiveRemoteModelInfo();
   }
 
   function syncTranslatorModeUI() {
@@ -2935,7 +3085,7 @@
     const targetProf = getSelectedTranslatorTargetProfile();
     if (hintEl) {
       if (!targetProf) {
-        hintEl.textContent = '현재 적용: 활성 모델 프로필 없음 (프로필을 추가하거나 전용 설정을 선택하세요)';
+        hintEl.textContent = '현재 적용: 활성 마루 모델 없음 (마루 허브에서 모델을 설정하거나 전용 설정을 선택하세요)';
       } else {
         const effModel = targetProf.model || targetProf.providerType || '-';
         hintEl.textContent = '현재 적용: ' + (targetProf.name || targetProf.id) + ' · ' + effModel;
@@ -2947,67 +3097,11 @@
   if (trProfileSelEl) trProfileSelEl.onchange = () => syncTranslatorModeUI();
   const trModelInpEl = document.getElementById('trModel');
   if (trModelInpEl) trModelInpEl.oninput = () => syncTranslatorModeUI();
-  window.activateProfile = async (id) => {
-    routerCfg.activeProfileId = id;
-    routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify(routerCfg) });
+  window.activateMaruModel = async (id) => {
+    routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify({ activeProfileId: id }) });
     renderRouterUI();
-    toast('활성 모델 전환됨');
-  };
-  function applyEditorProvider(pid, { updateName = true, fillDefaultModel = false } = {}) {
-    const meta = getProviderMeta(pid);
-    if (!meta) return;
-    document.getElementById('edProvider').value = meta.id;
-    document.getElementById('edType').value = meta.providerType || 'openai_compat';
-    if (meta.id !== 'custom') document.getElementById('edUrl').value = meta.endpoint || '';
-    const nameEl = document.getElementById('edName');
-    const curName = nameEl.value.trim();
-    const isDefaultLabel = !curName || AI_PROVIDERS.some((x) => x.label === curName);
-    if (updateName && isDefaultLabel) nameEl.value = meta.label;
-    const modelEl = document.getElementById('edModel');
-    if (fillDefaultModel || !modelEl.value.trim()) {
-      if (meta.defaultModel) modelEl.value = meta.defaultModel;
-    }
-    if (Array.isArray(meta.builtinModels) && meta.builtinModels.length) {
-      setModelPickList('edModelPick', 'edModelStatus', meta.builtinModels, meta.label + ' 기본 제공 모델 ' + meta.builtinModels.length + '개 (API 조회 병합 가능)');
-    } else {
-      setModelPickList('edModelPick', 'edModelStatus', [], meta.modelsUrl ? '🔄 모델 불러오기 버튼으로 사용 가능한 모델을 조회할 수 있습니다.' : '이 제공사는 모델 ID를 직접 입력하세요.');
-    }
-  }
-  document.getElementById('edProvider').onchange = (e) => {
-    applyEditorProvider(e.target.value, { updateName: true, fillDefaultModel: true });
-  };
-  document.getElementById('edModelPick').onchange = (e) => {
-    const val = e.target.value;
-    if (!val) return;
-    document.getElementById('edModel').value = val;
-    toast('모델 선택됨: ' + val);
-  };
-  document.getElementById('edLoadModelsBtn').onclick = async () => {
-    const btn = document.getElementById('edLoadModelsBtn');
-    const st = document.getElementById('edModelStatus');
-    btn.disabled = true;
-    if (st) st.textContent = '모델 목록을 불러오는 중...';
-    try {
-      const r = await api('/api/router/models', {
-        method: 'POST',
-        body: JSON.stringify({
-          provider: document.getElementById('edProvider').value,
-          providerType: document.getElementById('edType').value,
-          baseUrl: document.getElementById('edUrl').value.trim(),
-          apiKey: document.getElementById('edKey').value.trim(),
-          profileId: document.getElementById('edId').value,
-          target: 'profile',
-        }),
-      });
-      const models = r.models || [];
-      setModelPickList('edModelPick', 'edModelStatus', models, models.length + '개 모델을 불러왔습니다. 아래에서 선택하면 자동 입력됩니다.');
-      toast(models.length + '개 모델 불러옴');
-    } catch (e) {
-      if (st) st.textContent = '⚠️ ' + (e && e.message ? e.message : '불러오기 실패');
-      toast('모델 불러오기 실패: ' + (e && e.message ? e.message : '오류'));
-    } finally {
-      btn.disabled = false;
-    }
+    renderHome(true);
+    toast('활성 마루 모델 전환됨');
   };
   document.getElementById('trProvider').onchange = (e) => {
     const meta = getProviderMeta(e.target.value);
@@ -3052,105 +3146,6 @@
     } finally {
       btn.disabled = false;
     }
-  };
-  function syncProfileOverrideUI() {
-    const modeEl = document.getElementById('edOvMode');
-    const txtEl = document.getElementById('edOvText');
-    const hintEl = document.getElementById('edOvHint');
-    const mode = modeEl ? modeEl.value : 'off';
-    if (txtEl) txtEl.style.display = mode === 'off' ? 'none' : 'block';
-    if (hintEl) {
-      if (mode === 'append') {
-        hintEl.textContent = 'Leave 등 선택한 프리셋과 캐릭터 설정을 유지한 채, 이 모델을 쓸 때만 시스템 지침 끝에 한두 문장을 덧붙입니다.';
-      } else if (mode === 'prepend') {
-        hintEl.textContent = 'Leave 등 선택한 프리셋과 캐릭터 설정을 유지한 채, 프롬프트 가장 앞쪽에 이 모델 전용 규칙을 강하게 우선 배치합니다.';
-      } else if (mode === 'replace') {
-        hintEl.textContent = '주의: Leave 프리셋·캐릭터 시트·로어북 같은 시스템 지침을 전부 지우고 아래 문구만 보냅니다. 테스트·단순 챗 용도 외에는 권장하지 않습니다.';
-      } else {
-        hintEl.textContent = 'Leave 프리셋 등 아래 [원격 직접 요청 프롬프트 프리셋]이나 PC RisuAI가 만든 프롬프트를 그대로 사용합니다.';
-      }
-    }
-  }
-  const edOvModeEl = document.getElementById('edOvMode');
-  if (edOvModeEl) edOvModeEl.onchange = syncProfileOverrideUI;
-
-  window.openNewProfile = (preset) => {
-    const pid = inferClientProviderId(preset, '', '');
-    const meta = getProviderMeta(pid);
-    document.getElementById('edTitle').textContent = '새 모델 프로필 추가';
-    document.getElementById('edId').value = 'prof-' + Date.now();
-    document.getElementById('edName').value = meta.label;
-    document.getElementById('edKey').value = '';
-    document.getElementById('edModel').value = meta.defaultModel || '';
-    document.getElementById('edTemp').value = '';
-    document.getElementById('edMaxTok').value = '';
-    document.getElementById('edOvMode').value = 'off';
-    document.getElementById('edOvText').value = '';
-    document.getElementById('delProfBtn').style.display = 'none';
-    syncProfileOverrideUI();
-    applyEditorProvider(meta.id, { updateName: false, fillDefaultModel: true });
-    document.getElementById('profileEditor').style.display = 'block';
-  };
-  window.editProfile = (id) => {
-    const p = (routerCfg.profiles || []).find((x) => x.id === id);
-    if (!p) return;
-    const pid = inferClientProviderId(p.provider, p.providerType, p.baseUrl);
-    const meta = getProviderMeta(pid);
-    document.getElementById('edTitle').textContent = '프로필 편집';
-    document.getElementById('edId').value = p.id;
-    document.getElementById('edName').value = p.name;
-    document.getElementById('edProvider').value = pid;
-    document.getElementById('edType').value = p.providerType;
-    document.getElementById('edUrl').value = p.baseUrl;
-    document.getElementById('edKey').value = '';
-    document.getElementById('edKey').placeholder = p.hasKey ? ('저장됨: ' + p.keyPreview + ' (비우면 유지)') : 'API 키 입력';
-    document.getElementById('edModel').value = p.model;
-    document.getElementById('edTemp').value = p.temperature !== undefined && p.temperature !== null ? p.temperature : '';
-    document.getElementById('edMaxTok').value = p.maxTokens !== undefined && p.maxTokens !== null ? p.maxTokens : '';
-    document.getElementById('edOvMode').value = p.overrideMode || 'off';
-    document.getElementById('edOvText').value = p.systemOverride || '';
-    document.getElementById('delProfBtn').style.display = 'inline-block';
-    syncProfileOverrideUI();
-    if (Array.isArray(meta.builtinModels) && meta.builtinModels.length) {
-      setModelPickList('edModelPick', 'edModelStatus', meta.builtinModels, meta.label + ' 기본 제공 모델 ' + meta.builtinModels.length + '개 (API 조회 병합 가능)');
-    } else {
-      setModelPickList('edModelPick', 'edModelStatus', [], meta.modelsUrl ? '🔄 모델 불러오기 버튼으로 사용 가능한 모델을 조회할 수 있습니다.' : '');
-    }
-    document.getElementById('profileEditor').style.display = 'block';
-  };
-  document.getElementById('saveProfBtn').onclick = async () => {
-    const id = document.getElementById('edId').value;
-    const item = {
-      id,
-      name: document.getElementById('edName').value.trim() || 'Model',
-      provider: document.getElementById('edProvider').value,
-      providerType: document.getElementById('edType').value,
-      baseUrl: document.getElementById('edUrl').value.trim(),
-      apiKey: document.getElementById('edKey').value.trim(),
-      model: document.getElementById('edModel').value.trim(),
-      temperature: document.getElementById('edTemp').value.trim(),
-      maxTokens: document.getElementById('edMaxTok').value.trim(),
-      overrideMode: document.getElementById('edOvMode').value,
-      systemOverride: document.getElementById('edOvText').value,
-    };
-    const idx = routerCfg.profiles.findIndex((x) => x.id === id);
-    if (idx >= 0) routerCfg.profiles[idx] = item;
-    else routerCfg.profiles.push(item);
-    if (!routerCfg.activeProfileId) routerCfg.activeProfileId = id;
-    routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify(routerCfg) });
-    document.getElementById('profileEditor').style.display = 'none';
-    renderRouterUI();
-    toast('프로필 저장됨');
-  };
-  document.getElementById('delProfBtn').onclick = async () => {
-    const id = document.getElementById('edId').value;
-    routerCfg.profiles = routerCfg.profiles.filter((x) => x.id !== id);
-    if (routerCfg.activeProfileId === id) routerCfg.activeProfileId = '';
-    if (routerCfg.auxProfileId === id) routerCfg.auxProfileId = 'inherit';
-    routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify(routerCfg) });
-    document.getElementById('profileEditor').style.display = 'none';
-    renderRouterUI();
-    toast('프로필 삭제됨');
   };
   const auxProfileSelEl = document.getElementById('auxProfileSel');
   if (auxProfileSelEl) {

@@ -449,14 +449,29 @@
       if (init && init.headers) {
         new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
       }
-      let bodyStr = null;
+      let bodyOut = null;
+      let bodyIsB64 = false;
       if (init && init.body !== undefined && init.body !== null) {
-        bodyStr = typeof init.body === 'string' ? init.body : JSON.stringify(init.body);
+        if (init.body instanceof Uint8Array || ArrayBuffer.isView(init.body) || init.body instanceof ArrayBuffer) {
+          const u8 = init.body instanceof Uint8Array
+            ? init.body
+            : (init.body instanceof ArrayBuffer ? new Uint8Array(init.body) : new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength));
+          bodyOut = encodeBytesToBase64(u8);
+          bodyIsB64 = true;
+        } else if (typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams) {
+          bodyOut = init.body.toString();
+          if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+            headers['content-type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+          }
+        } else {
+          bodyOut = typeof init.body === 'string' ? init.body : JSON.stringify(init.body);
+        }
       }
       const res = await rpcCall('nativeFetch', [String(url || ''), {
-        method: (init && init.method) || (bodyStr !== null ? 'POST' : 'GET'),
+        method: (init && init.method) || (bodyOut !== null ? 'POST' : 'GET'),
         headers,
-        body: bodyStr,
+        body: bodyOut,
+        bodyIsB64,
       }]);
       const bytes = decodeBase64ToBytes(res && res.bodyBase64);
       const status = Number((res && res.status) || 200);

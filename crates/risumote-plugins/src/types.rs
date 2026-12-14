@@ -203,6 +203,7 @@ pub struct PluginAdapterOptions {
     pub storage_path: Option<PathBuf>,
     pub ledger_path: Option<PathBuf>,
     pub persist_disabled: bool,
+    pub bundle_maru_provider: bool,
 }
 
 /// What a viewer currently has on screen (`rev` / `stylesRev` of the last live GUI response it
@@ -430,7 +431,9 @@ pub trait PluginHost: Send + Sync {
     fn run_llm(&self, req: Value, plugin_name: &str) -> BoxFuture<'_, Value>;
 
     fn run_embedding(&self, _req: Value, _plugin_name: &str) -> BoxFuture<'_, Value> {
-        Box::pin(async { serde_json::json!({ "ok": false, "error": "Embedding host unavailable" }) })
+        Box::pin(async {
+            serde_json::json!({ "ok": false, "error": "Embedding host unavailable" })
+        })
     }
 
     fn eval_cbs(&self, src: &str, ctx: Value) -> String;

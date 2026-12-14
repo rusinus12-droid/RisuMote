@@ -43,6 +43,8 @@ mod assets;
 pub use assets::*;
 mod activity;
 pub use activity::*;
+mod maru_bridge;
+pub use maru_bridge::*;
 
 pub(crate) type HmacSha256 = Hmac<Sha256>;
 
@@ -163,12 +165,15 @@ impl AppState {
                 )
             });
         let activity = ActivityTracker::new();
-        let llm = Arc::new(LlmClient::with_generation_tracker(Arc::new(
-            ActivityGenerationTracker(activity.clone()),
-        )));
         let translations_path = opts.root_dir.join(TRANSLATIONS_FILE);
 
         let state = Arc::new_cyclic(|weak: &Weak<Self>| {
+            let llm = Arc::new(
+                LlmClient::with_generation_tracker(Arc::new(ActivityGenerationTracker(
+                    activity.clone(),
+                )))
+                .with_external_executor(Arc::new(MaruPluginLlmExecutor::new(weak.clone()))),
+            );
             let module_host = Arc::new(crate::module_routes::ServerModuleHost::new(weak.clone()));
             let modules = Arc::new(ModuleAdapter::new(module_host));
             let plugin_host = Arc::new(crate::plugin_routes::ServerPluginHost::new(weak.clone()));
@@ -179,6 +184,7 @@ impl AppState {
                     storage_path: Some(opts.root_dir.join(".risumote-plugin-storage.json")),
                     ledger_path: Some(opts.root_dir.join(".risumote-plugin-ledger.json")),
                     persist_disabled: opts.persist_disabled,
+                    bundle_maru_provider: true,
                 },
             );
             Self {
@@ -234,11 +240,14 @@ impl AppState {
     }
 
     pub async fn aux_profile(&self) -> Option<ModelProfile> {
-        let cfg = self.config.read().await;
-        let aux_id = cfg.aux_profile_id.trim();
+        let aux_id = self.config.read().await.aux_profile_id.trim().to_string();
         if aux_id.is_empty() || aux_id == "inherit" {
             return None;
         }
+        if aux_id.starts_with("maru:") {
+            return self.maru_profile_for_id(&aux_id).await;
+        }
+        let cfg = self.config.read().await;
         cfg.profiles.iter().find(|p| p.id == aux_id).cloned()
     }
 
@@ -263,14 +272,7 @@ impl AppState {
     }
 
     pub async fn active_profile(&self) -> Option<ModelProfile> {
-        let cfg = self.config.read().await;
-        if cfg.profiles.is_empty() {
-            return None;
-        }
-        cfg.profiles
-            .iter()
-            .find(|p| p.id == cfg.active_profile_id)
-            .cloned()
+        self.active_maru_or_legacy_profile().await
     }
 
     pub async fn current_lore_entries(&self) -> Vec<Value> {

@@ -691,6 +691,13 @@
         const raw = b64UrlDecode(keyData.k);
         return new CryptoKey('secret', algObj, extractable, usages, raw);
       }
+      if (f === 'pkcs8') {
+        const algName = String(algObj.name || '').toUpperCase();
+        if (algName.includes('RSASSA-PKCS1')) {
+          return new CryptoKey('private', algObj, extractable, usages, toU8(keyData));
+        }
+        throw new Error(`Unsupported PKCS#8 algorithm: ${algObj.name}`);
+      }
       throw new Error(`Unsupported CryptoKey format: ${fmt}`);
     },
     async exportKey(fmt, key) {
@@ -710,9 +717,15 @@
     },
     async sign(alg, key, data) {
       const algName = (typeof alg === 'string' ? alg : (alg && alg.name)) || (key && key.algorithm && key.algorithm.name) || 'HMAC';
-      if (String(algName).toUpperCase().includes('HMAC')) {
+      const upper = String(algName).toUpperCase();
+      if (upper.includes('HMAC')) {
         const hashName = resolveHashName((key && key.algorithm && key.algorithm.hash) || alg || 'SHA-256');
         const sig = __native_crypto_hmac(true, hashName, key._raw, new Uint8Array(0), toU8(data));
+        return u8ToArrayBuffer(sig);
+      }
+      if (upper.includes('RSASSA-PKCS1')) {
+        const hashName = resolveHashName((key && key.algorithm && key.algorithm.hash) || alg || 'SHA-256');
+        const sig = __native_crypto_rsa_sign(hashName, key._raw, toU8(data));
         return u8ToArrayBuffer(sig);
       }
       throw new Error(`Unsupported sign algorithm: ${algName}`);

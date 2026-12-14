@@ -6,6 +6,7 @@
 pub mod adapter;
 pub mod gui_templates;
 pub mod header;
+pub mod maru;
 pub mod storage;
 pub mod types;
 pub mod vm;
@@ -16,6 +17,10 @@ pub use header::{
     check_url_allowed, compute_plugin_script_sig, diff_plugin_prompt_injection,
     is_gui_instance_lock_key, parse_plugin_header, pick_preferred_plugin_gui_entry,
     resolve_last_user_preview, URL_BLACKLIST,
+};
+pub use maru::{
+    MaruEntryInfo, MaruHubStatus, BUNDLED_MARU_SCRIPT, MARU_LEGACY_STORAGE_KEY, MARU_PLUGIN_NAME,
+    MARU_STORAGE_KEY,
 };
 pub use types::{
     BoxFuture, LiveGuiClientView, LiveGuiEventOptions, LiveGuiFileInput, PluginAdapterOptions,

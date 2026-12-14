@@ -723,6 +723,10 @@ fn install_native_globals<'js>(
         Function::new(ctx.clone(), native_crypto_aes_gcm)?,
     )?;
     g.set(
+        "__native_crypto_rsa_sign",
+        Function::new(ctx.clone(), native_crypto_rsa_sign)?,
+    )?;
+    g.set(
         "__native_compress",
         Function::new(ctx.clone(), native_compress)?,
     )?;

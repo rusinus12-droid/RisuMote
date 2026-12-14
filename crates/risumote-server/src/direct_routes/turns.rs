@@ -18,7 +18,9 @@ pub(crate) async fn run_direct_remote_chat(
     let use_plugins = should_use_plugins(&state).await;
     let res: Result<(), DirectTurnError> = async {
         let profile = state.active_profile().await.ok_or_else(|| {
-            DirectTurnError::Msg("활성 모델 프로필이 설정되어 있지 않습니다.".into())
+            DirectTurnError::Msg(
+                "마루 프로바이더 허브에 활성화된 모델이 없습니다. [모델/번역] 탭에서 마루 모델을 설정·선택해 주세요.".into(),
+            )
         })?;
         let cfg = state.config.read().await.clone();
         let preset = state
@@ -490,7 +492,9 @@ pub(crate) async fn run_direct_remote_reroll(
     };
     let res: Result<(), DirectTurnError> = async {
         let profile = state.active_profile().await.ok_or_else(|| {
-            DirectTurnError::Msg("활성 모델 프로필이 설정되어 있지 않습니다.".into())
+            DirectTurnError::Msg(
+                "마루 프로바이더 허브에 활성화된 모델이 없습니다. [모델/번역] 탭에서 마루 모델을 설정·선택해 주세요.".into(),
+            )
         })?;
         let cfg = state.config.read().await.clone();
         let preset = state
@@ -898,7 +902,7 @@ pub(crate) async fn run_direct_ooc_turn(
             async {
                 let profile = state.active_profile().await.ok_or_else(|| {
                     DirectTurnError::Msg(
-                "OOC 질문을 실행하려면 [모델/번역] 탭에서 활성 모델 프로필을 먼저 설정해야 합니다."
+                "OOC 질문을 실행하려면 [모델/번역] 탭의 마루 프로바이더 허브에서 활성 모델을 먼저 설정해야 합니다."
                     .into(),
             )
                 })?;

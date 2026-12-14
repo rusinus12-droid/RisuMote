@@ -181,7 +181,7 @@ pub async fn post_ooc_ask(
     if state.active_profile().await.is_none() {
         return json_response(
             StatusCode::BAD_REQUEST,
-            json!({ "error": "OOC 질문을 실행하려면 [모델/번역] 탭에서 활성 모델 프로필을 먼저 설정해야 합니다." }),
+            json!({ "error": "OOC 질문을 실행하려면 [모델/번역] 탭의 마루 프로바이더 허브에서 활성 모델을 먼저 설정해야 합니다." }),
             &headers,
         );
     }

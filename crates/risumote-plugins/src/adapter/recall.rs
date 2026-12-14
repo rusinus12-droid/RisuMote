@@ -123,7 +123,7 @@ impl PluginAdapter {
             let reg = self.registry.read().await;
             Self::all_known_entries_from_reg(&reg)
                 .into_iter()
-                .filter(|e| Self::is_entry_enabled(e, &cfg_map))
+                .filter(|e| Self::is_entry_enabled(&reg, e, &cfg_map))
                 .map(|e| (e.name, e.display_name))
                 .collect()
         };

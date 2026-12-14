@@ -1239,7 +1239,9 @@
     const selVal = selEl ? selEl.value : 'active';
     const isCustom = selVal === 'custom';
     const isActive = selVal === 'active';
-    const profileId = isCustom ? 'custom' : (selVal.startsWith('profile:') ? selVal.slice(8) : 'active');
+    const profileId = isCustom
+      ? 'custom'
+      : (selVal.startsWith('maru:') ? selVal : (selVal.startsWith('profile:') ? selVal.slice(8) : 'active'));
     routerCfg.translator = {
       ...routerCfg.translator,
       useActiveProfile: isActive,

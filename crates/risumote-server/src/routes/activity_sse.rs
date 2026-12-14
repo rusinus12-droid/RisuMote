@@ -73,15 +73,19 @@ pub(crate) async fn get_router_config(
     if let Err(resp) = require_auth(&state, &headers, peer) {
         return resp;
     }
-    let (changed, sanitized) = {
+    let (changed, mut sanitized, cfg_snapshot) = {
         let presets = state.presets.read().await;
         let mut cfg = state.config.write().await;
         let changed = presets.sync_direct_preset_toggles(&mut cfg);
         let sanitized = state.sanitize_full_config_with_presets(&cfg, &presets);
-        (changed, sanitized)
+        (changed, sanitized, cfg.clone())
     };
     if changed {
         state.persist_config().await;
+    }
+    let maru_payload = state.maru_ui_payload(&cfg_snapshot).await;
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.insert("maru".to_string(), maru_payload);
     }
     json_response(StatusCode::OK, sanitized, &headers)
 }

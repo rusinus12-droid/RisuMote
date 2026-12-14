@@ -114,11 +114,35 @@ pub async fn translate_text(
     log_store: &RequestLogStore,
     lore_entries: &[Value],
 ) -> Result<String, RouterError> {
+    let profile = resolve_translator_profile(cfg);
+    translate_text_with_profile(
+        llm,
+        cfg,
+        &profile,
+        cache,
+        text,
+        direction,
+        log_store,
+        lore_entries,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_text_with_profile(
+    llm: &LlmClient,
+    cfg: &RelayConfig,
+    profile: &ModelProfile,
+    cache: &Mutex<HashMap<String, String>>,
+    text: &str,
+    direction: &str,
+    log_store: &RequestLogStore,
+    lore_entries: &[Value],
+) -> Result<String, RouterError> {
     let clean = text.trim();
     if clean.is_empty() {
         return Ok(String::new());
     }
-    let profile = resolve_translator_profile(cfg);
     let digest = hex::encode(Sha256::digest(clean.as_bytes()));
     let cache_key = format!(
         "{direction}:{}:{}:{digest}",
@@ -153,7 +177,7 @@ pub async fn translate_text(
 
     let res = call_llm_non_stream(
         llm,
-        &profile,
+        profile,
         &[
             json!({ "role": "system", "content": sys_prompt }),
             json!({ "role": "user", "content": clean }),
@@ -189,8 +213,32 @@ pub async fn translate_segments(
     log_store: &RequestLogStore,
     lore_entries: &[Value],
 ) -> Result<Vec<String>, RouterError> {
-    let mut result = vec![String::new(); segments.len()];
     let profile = resolve_translator_profile(cfg);
+    translate_segments_with_profile(
+        llm,
+        cfg,
+        &profile,
+        cache,
+        segments,
+        direction,
+        log_store,
+        lore_entries,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_segments_with_profile(
+    llm: &LlmClient,
+    cfg: &RelayConfig,
+    profile: &ModelProfile,
+    cache: &Mutex<HashMap<String, String>>,
+    segments: &[String],
+    direction: &str,
+    log_store: &RequestLogStore,
+    lore_entries: &[Value],
+) -> Result<Vec<String>, RouterError> {
+    let mut result = vec![String::new(); segments.len()];
     let tr = &cfg.translator;
     let target_lang = if direction == "to_en" {
         "English"
@@ -231,7 +279,7 @@ pub async fn translate_segments(
         let mut parsed = vec![None; chunk.len()];
         match call_llm_non_stream(
             llm,
-            &profile,
+            profile,
             &[
                 json!({ "role": "system", "content": sys_prompt }),
                 json!({ "role": "user", "content": body }),
@@ -260,9 +308,10 @@ pub async fn translate_segments(
         for (j, &src_idx) in chunk.iter().enumerate() {
             let mut value = parsed[j].clone().unwrap_or_default();
             if value.is_empty() {
-                value = translate_text(
+                value = translate_text_with_profile(
                     llm,
                     cfg,
+                    profile,
                     cache,
                     &segments[src_idx],
                     direction,

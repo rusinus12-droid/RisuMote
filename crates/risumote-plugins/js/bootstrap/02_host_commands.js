@@ -127,7 +127,62 @@
         if (!rec || typeof rec.fn !== 'function') {
           return { type: 'fail', result: 'Provider not found' };
         }
-        return await rec.fn(args.req || {});
+        const req = { ...((args && args.req) || {}) };
+        if (!Array.isArray(req.prompt_chat) && Array.isArray(req.messages)) {
+          req.prompt_chat = req.messages;
+        }
+        let capturedUsage = null;
+        req.__maruUsageSink = (u) => {
+          capturedUsage = u;
+        };
+        const callId = args && args.callId ? String(args.callId) : '';
+        const ac = typeof AbortController === 'function' ? new AbortController() : null;
+        if (callId && ac) {
+          state.activeProviderCalls.set(callId, ac);
+        }
+        try {
+          let res = await rec.fn(req, ac ? ac.signal : undefined);
+          if (res && res.content && typeof res.content.getReader === 'function') {
+            const reader = res.content.getReader();
+            const decoder = typeof TextDecoder === 'function' ? new TextDecoder() : null;
+            let fullText = '';
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (typeof value === 'string') {
+                fullText += value;
+              } else if (value != null) {
+                if (decoder) {
+                  fullText += decoder.decode(value, { stream: true });
+                } else {
+                  fullText += String(value);
+                }
+              }
+            }
+            if (decoder) {
+              fullText += decoder.decode();
+            }
+            res = { ...res, content: fullText };
+          }
+          if (res && typeof res === 'object') {
+            return { ...res, usage: capturedUsage || res.usage || null };
+          }
+          return res;
+        } finally {
+          if (callId) {
+            state.activeProviderCalls.delete(callId);
+          }
+        }
+      }
+      case 'abortProviderCall': {
+        const callId = args && args.callId ? String(args.callId) : '';
+        const ac = callId ? state.activeProviderCalls.get(callId) : null;
+        if (ac) {
+          state.activeProviderCalls.delete(callId);
+          try { ac.abort(); } catch (_) {}
+          return true;
+        }
+        return false;
       }
       case 'deliverIpc': {
         const ch = String(args.channel || '');

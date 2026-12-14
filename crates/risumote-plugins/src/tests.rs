@@ -1833,3 +1833,94 @@ fn live_gui_viewer_srcdoc_transparency_mode() {
     assert!(opaque_dark.contains("--bg: #0f172a;"));
     assert!(opaque_dark.contains("\"transparent\":false"));
 }
+
+#[tokio::test]
+async fn crypto_subtle_rsa_pkcs1_v1_5_sign_works() {
+    let pkcs8_b64 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCpKXLzpEu+4KXzNN1WtoTgPQxABPeuePN23Fgny7aT+SfF+zUXaBg3uvRODrj8GpIK8jGEB9/6j5GwmrjqqcyoMRIFdBpFdiAK+ID2yU0y77oV/q6w6FitpDMwEhTEIrIebs0hNVCfF/gAT+PO/bJPoJaeTVbT3zAU2W/r1ZP7F5zdfVJCa4r9mLH5mp3BV8iAUqs72/zYh8VQ/ek1QTxKyGv3G6ozxDFbXsVSfP6CJrDODR7WPoZphnPNAIXD4OITMRH4NC+cXAyJQrSH0/zwSC1cg8L/MKvjB1Y3WXsAzIVHkCnxHnSLgIxvp/iGi+VIk01oGSGa8W4jGDPtTjX1AgMBAAECggEAJ+pH3YWe+eM4RTLsJ1HZ+K9u/IwvhVO03w8PHhTLeA8Ke4TS+jrtu/i5PNHshFAgtcSAOo9BInZOAkX/7B8001sAzZifulQtK2mHxLOrK6G1XwtBXSz1/8MG8QjTLZSiQtwSOwvBgki9lBVFw8nJEVDrOV82Zbf8OG82IYe76zs8whjGw9OB+ehWpZYDYXggwETLKdi0BygBMndNyCVYQd0CmAmjxIfyn0EhM6TeuZof5db5JC5E19zYXD6nXnRFqYSj5CtWc6r5quyNJ4ImNsvF/gTdj0xmCEyOsxe9b5hcDasl/Jw9UBcGx7iOjusjE1+1tgGz4JNn4lcoSSy84QKBgQDcXqfslX4E4veAN2z182PtPJmoNtzNGsC+0WivzTc1Tkv0kwCt1LLit0HPiCizARUFGCWHBiRkai4ftR+howfGhn94FG6NirSg8IFDcFKd79O9WkPRqFCGzZAqk/REORrfOh9Yfsdv3wSp8khgnLvp9Y4nkhz5qaqbs870mQMuVwKBgQDEgz6rhp2zcKzW8PvX4zd+r01ItCV+8NTK/lED6T7c4nEAxtVC26ED09xS0HQKXuLlUjLVeeVGDRcqfXlED3BIN6Gegvk9bv+I5mSaNl/m/6CXk+H8ZSV0EhyZsuqRpICWMVgf2mXzpnPTJdgBvSc5djO/XiO5MBBAISoUz8X2kwKBgFXNMRrHlfp3GKC+c9lLe9PJ7ZX2ToA5c2SYimcwwtcpdh9zASetkjz910zjmd0ghbunDC2HcbH7OZw03G0F2igtBAKQCf9oSy4CloHYgQJnd4zZUWCXZUsnTIOXedr6VQEnUz8Ulbh0IA+/evjK7cuJRWEY3dlDe18GYoUP8pIfAoGAAKEzCDWsN7D6vM2U4QI3YU6Kftsk65018ViTReHvc6G+HvSEJmyxvWNmZ1WHqajYLUfwJcL4Oxs7ocU5KECsaW7UM7/TsKC0bOngFKZr9D+JcjLlHHvufMq6ELwECGdwigqqb5+xh/BWmqyaXpcOkx6P1+MjViqTQsFYcyyfQ8UCgYEAx0p1gAcGjtM/rjuZt4ezLooHUrmnbkVY3VujRsJCA1PNAFDDMt/2Brm7fbryuj3fSl9Ju+niBU+QJ06jpdgdjHNcNDcK4U1e36mAaSFjGNyEE67oD0E0cUXwJ/DdV99L8dCX7D2yDaUlqXSSRZ8Qeo8VAdjej+Ou6TSqmW1hjms=";
+    let script = format!(
+        r#"//@name rsa-test
+//@api 3.0
+(async () => {{
+  risuai.addRisuScriptHandler('input', async (txt) => {{
+    const derBin = atob("{pkcs8_b64}");
+    const der = new Uint8Array(derBin.length);
+    for (let i = 0; i < derBin.length; i++) der[i] = derBin.charCodeAt(i);
+    const key = await crypto.subtle.importKey(
+      "pkcs8",
+      der,
+      {{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }},
+      false,
+      ["sign"]
+    );
+    const sig = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      key,
+      new TextEncoder().encode("header.claim")
+    );
+    return JSON.stringify({{ sigLen: new Uint8Array(sig).length, keyType: key.type }});
+  }});
+}})();"#,
+    );
+
+    let host = MockHost::new(false);
+    let adapter = PluginAdapter::new(
+        host,
+        PluginAdapterOptions {
+            persist_disabled: true,
+            ..Default::default()
+        },
+    );
+    adapter
+        .add_custom_plugin("rsa.js", &script, true)
+        .await
+        .unwrap();
+
+    let out_str = adapter.run_edit_input("").await;
+    let out: Value = serde_json::from_str(&out_str).expect("rsa sign JSON");
+    assert_eq!(out["keyType"], json!("private"));
+    assert_eq!(out["sigLen"], json!(256));
+
+    adapter.dispose().await;
+}
+
+#[tokio::test]
+async fn bundled_maru_boots_and_registers_providers() {
+    let host = MockHost::new(false);
+    let adapter = PluginAdapter::new(
+        host,
+        PluginAdapterOptions {
+            persist_disabled: true,
+            bundle_maru_provider: true,
+            ..Default::default()
+        },
+    );
+
+    assert!(adapter.ensure_maru_loaded().await);
+    let status = adapter.get_maru_status().await;
+    assert_eq!(status.plugin_name, MARU_PLUGIN_NAME);
+    assert!(status.loaded, "MARU must be loaded");
+    assert!(
+        status.last_error.is_empty(),
+        "unexpected MARU boot error: {}",
+        status.last_error
+    );
+    assert!(
+        !status.entries.is_empty(),
+        "MARU should expose default entry when loaded"
+    );
+    assert!(adapter.has_providers().await);
+    assert!(
+        !adapter.has_enabled_plugins().await,
+        "built-in MARU must not trigger non-provider plugin flags"
+    );
+    assert!(
+        !adapter
+            .list_plugins()
+            .await
+            .iter()
+            .any(|p| p.name == MARU_PLUGIN_NAME),
+        "built-in MARU should be hidden from general auxiliary plugin list"
+    );
+
+    adapter.dispose().await;
+}

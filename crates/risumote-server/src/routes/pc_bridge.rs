@@ -644,6 +644,8 @@ pub(crate) async fn post_pc_rpc_wait(
                 if st.plugins.sync_pc_plugins().await.is_ok() {
                     crate::module_routes::refresh_display_snapshot(&st).await;
                 }
+                let _ = st.plugins.flush_dirty_store_ops().await;
+                let _ = st.plugins.reload_maru().await;
             } else {
                 let _ = st.plugins.flush_dirty_store_ops().await;
             }

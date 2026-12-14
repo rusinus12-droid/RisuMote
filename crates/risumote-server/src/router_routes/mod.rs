@@ -35,8 +35,8 @@ use risumote_router::providers::{
     list_embedding_provider_presets, list_provider_presets,
 };
 use risumote_router::translator::{
-    is_valid_translation_key, translate_segments, translate_text, TRANSLATION_MAX_SEGMENTS,
-    TRANSLATION_MAX_TOTAL_CHARS,
+    is_valid_translation_key, translate_segments_with_profile, translate_text_with_profile,
+    TRANSLATION_MAX_SEGMENTS, TRANSLATION_MAX_TOTAL_CHARS,
 };
 use serde_json::{json, Map, Value};
 

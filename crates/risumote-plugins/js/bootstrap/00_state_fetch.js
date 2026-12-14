@@ -17,6 +17,7 @@
     uiItems: [],
     uiCallbacks: new Map(),
     providers: new Map(), // providerName -> { fn, options }
+    activeProviderCalls: new Map(), // callId -> AbortController
     hooks: {
       beforeRequest: [],
       afterRequest: [],
@@ -158,6 +159,10 @@
       uiItems: state.uiItems,
       hooks: buildHooksSummary(),
       providers: Array.from(state.providers.keys()),
+      providerDetails: Array.from(state.providers.entries()).map(([name, rec]) => ({
+        name,
+        options: (rec && rec.options) || {},
+      })),
     }));
   }
 

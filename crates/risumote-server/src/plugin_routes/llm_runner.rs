@@ -148,6 +148,7 @@ pub(crate) async fn run_unified_backend_llm(
         max_tokens,
         timeout_ms: req_timeout_ms,
         local_port: state.port,
+        call_mode: mode.clone(),
         intercept_body,
         ..Default::default()
     };

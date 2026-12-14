@@ -357,71 +357,35 @@
       <div class="mono">http://127.0.0.1:__RS_PORT__/v1/chat/completions</div>
       <div class="mono" style="margin-top:6px;">http://127.0.0.1:__RS_PORT__/v1/embeddings</div>
       <div class="hint">
-        PC RisuAI의 모델(Reverse Proxy / OpenAI 호환) URL을 위 주소로, API 키에 <b>Security Token</b>(로컬 PC 외 원격 프록시 호출 시 필수), 모델 이름에 <code>risumote-router</code>를 지정하면 아래에서 고른 모델·프롬프트가 실시간 반영됩니다.<br>
+        PC RisuAI의 모델(Reverse Proxy / OpenAI 호환) URL을 위 주소로, API 키에 <b>Security Token</b>(로컬 PC 외 원격 프록시 호출 시 필수), 모델 이름에 <code>risumote-router</code>를 지정하면 아래 <b>마루 프로바이더 허브</b>에서 고른 모델과 프롬프트가 실시간 반영됩니다.<br>
         임베딩 프록시(<code>/v1/embeddings</code>, 모델명 <code>risumote-embedding</code>)도 동일한 보안 토큰으로 아래 <b>임베딩 연결</b> 설정을 그대로 공유합니다.<br>
-        프로필의 Temperature · Max Tokens를 입력하면 모든 프로바이더(OpenAI 호환 · Anthropic · Gemini)에서 RisuAI 값보다 우선 적용되며, 비우면 RisuAI 설정을 유지합니다.
+        모든 원격 모델·보조 모델(<code>otherAx</code>)·Vertex AI·Bedrock·Copilot·캐시 탐정·라우터·릴레이 전환은 마루 프로바이더 허브가 처리합니다.
       </div>
     </div>
 
-    <div class="card">
-      <h3>⚡ AI 프리셋 · 모델 프로필 (릴레이 라우터)</h3>
+    <div class="card" id="maruProviderCard">
+      <h3>
+        <span>🏛️ 마루 프로바이더 허브 (원격 프로바이더)</span>
+        <span class="badge" id="maruStatusBadge">대기 중</span>
+      </h3>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px;">
+        <button type="button" class="btn" id="maruOpenHubBtn" style="flex:1; min-width:200px;">⚙️ 마루 허브 열기 (모델 추가 · 편집 · 키 · 라우터)</button>
+        <button type="button" class="btn sec" id="maruOpenLiveBtn">📡 라이브 GUI / 금고</button>
+        <button type="button" class="btn sec" id="maruSyncBtn">🔄 PC 동기화</button>
+      </div>
+      <div id="maruVaultBanner" style="display:none; margin-bottom:10px; padding:10px 12px; border-radius:10px; border:1px solid var(--danger); background:color-mix(in srgb, var(--danger) 10%, var(--surface));">
+        <div style="font-size:12.5px; font-weight:700; color:var(--danger); margin-bottom:4px;">🔒 마루 보안 금고가 잠겨 있습니다</div>
+        <div style="font-size:12px; color:var(--sub); margin-bottom:8px;">API 키·Vertex 키가 암호화되어 있습니다. 라이브 GUI에서 금고 암호를 입력해 잠금을 해제해야 원격 요청이 동작합니다.</div>
+        <button type="button" class="btn sec" id="maruVaultUnlockBtn">🔓 라이브 GUI에서 금고 잠금 해제</button>
+      </div>
       <div style="margin-bottom:10px; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:var(--surface);">
         <div class="f-label" style="margin:0 0 5px;">🧩 보조 모델 파이프라인 (<code>otherAx</code> · 모듈/플러그인 보조 LLM)</div>
         <select class="f-inp" id="auxProfileSel" style="min-height:38px;"></select>
-        <div class="hint" style="margin-top:4px;">메인 채팅(<code>model</code>)은 아래 활성 프로필을, 모듈(<code>axLLM</code>)·플러그인 보조 호출(<code>otherAx</code>)은 위 보조 모델을 사용합니다.</div>
+        <div class="hint" style="margin-top:4px;">메인 채팅(<code>model</code>)은 아래 활성 마루 모델을, 모듈(<code>axLLM</code>)·플러그인 보조 호출(<code>otherAx</code>)은 위 보조 모델을 사용합니다.</div>
       </div>
-      <div id="profileList" style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;"></div>
-      <div class="btn-row">
-        <button class="btn sec" onclick="openNewProfile('ollama_cloud')">+ Ollama Cloud</button>
-        <button class="btn sec" onclick="openNewProfile('openrouter')">+ OpenRouter</button>
-        <button class="btn sec" onclick="openNewProfile('gemini')">+ Gemini</button>
-        <button class="btn sec" onclick="openNewProfile('claude')">+ Claude</button>
-        <button class="btn sec" onclick="openNewProfile('deepseek')">+ DeepSeek</button>
-        <button class="btn sec" onclick="openNewProfile('openai')">+ OpenAI/기타</button>
-      </div>
-    </div>
-
-    <div class="card" id="profileEditor" style="display:none;">
-      <h3 id="edTitle">프로필 편집</h3>
-      <input type="hidden" id="edId" />
-      <label class="f-label">프로바이더 제공사 (선택 시 엔드포인트 자동 입력)</label>
-      <select class="f-inp" id="edProvider"></select>
-      <label class="f-label">프로필 이름</label>
-      <input class="f-inp" id="edName" />
-      <label class="f-label">프로바이더 포맷</label>
-      <select class="f-inp" id="edType">
-        <option value="openai_compat">OpenAI 호환 (OpenRouter / Ollama Cloud / DeepSeek / OpenAI)</option>
-        <option value="gemini">Google Gemini API</option>
-        <option value="anthropic">Anthropic Claude API</option>
-      </select>
-      <label class="f-label">API 엔드포인트 URL</label>
-      <input class="f-inp" id="edUrl" />
-      <label class="f-label">API 키 (PC 로컬 파일에만 저장, 비우면 기존 유지)</label>
-      <input class="f-inp" id="edKey" type="password" placeholder="새 키 입력 또는 비워두기" />
-      <label class="f-label">모델 ID</label>
-      <div style="display:flex; gap:6px; align-items:center;">
-        <input class="f-inp" id="edModel" placeholder="예: deepseek-v4.1-flash:1017-cloud, anthropic/claude-3.7-sonnet" style="flex:1; min-width:0;" />
-        <button type="button" class="btn sec" id="edLoadModelsBtn" style="flex-shrink:0;">🔄 모델 불러오기</button>
-      </div>
-      <select class="f-inp" id="edModelPick" style="display:none; margin-top:6px;"></select>
-      <div class="hint" id="edModelStatus" style="margin-top:4px;"></div>
-      <div class="grid-2">
-        <div><label class="f-label">Temperature 덮어쓰기</label><input class="f-inp" id="edTemp" placeholder="비우면 유지" /></div>
-        <div><label class="f-label">Max Tokens 덮어쓰기</label><input class="f-inp" id="edMaxTok" placeholder="비우면 유지" /></div>
-      </div>
-      <label class="f-label">이 모델 전용 추가 지침 (선택)</label>
-      <select class="f-inp" id="edOvMode">
-        <option value="off">추가 안 함 (기본 · 프리셋 그대로 사용)</option>
-        <option value="append">프리셋 지침 뒤에 덧붙이기 (모델별 보정)</option>
-        <option value="prepend">프롬프트 맨 앞에 덧붙이기 (강한 우선 적용)</option>
-        <option value="replace">⚠️ 기존 프리셋·캐릭터 설정 무시하고 아래 문구만 사용</option>
-      </select>
-      <div class="hint" id="edOvHint" style="margin-top:4px;"></div>
-      <textarea class="f-inp" id="edOvText" rows="3" placeholder="예: 이 모델에서는 불필요한 사고 태그 없이 자연스러운 한국어 소설체로만 답변하세요." style="margin-top:6px; display:none;"></textarea>
-      <div class="btn-row">
-        <button class="btn" id="saveProfBtn">저장</button>
-        <button class="btn sec" onclick="document.getElementById('profileEditor').style.display='none'">취소</button>
-        <button class="btn danger" id="delProfBtn" style="margin-left:auto;">삭제</button>
+      <div id="maruModelList" style="display:flex; flex-direction:column; gap:6px; margin-bottom:8px;"></div>
+      <div class="hint" id="maruSyncHint">
+        PC RisuAI의 마루 플러그인 저장소(<code>pluginStorage</code>)와 자동 양방향 동기화됩니다. 모델 추가·수정·API 키·Vertex JSON·라우터·릴레이 설정은 <b>마루 허브 열기</b>에서 바로 편집할 수 있습니다.
       </div>
     </div>
 
