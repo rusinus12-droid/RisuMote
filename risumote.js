@@ -1,7 +1,7 @@
 //@name risumote
 //@display-name RisuMote
 //@api 3.0
-//@version 2.0.0
+//@version 2.1.0
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/RisuMote/refs/heads/main/risumote.js
 
 // Copyright (c) 2026 rusinus12-droid · LIBRA 라이선스 1.0
@@ -10,7 +10,7 @@
 
 (async function risumotePluginMain() {
     // Kept in sync with //@version by tools/release_version.cjs
-    const RISUMOTE_VERSION = '2.0.0';
+    const RISUMOTE_VERSION = '2.1.0';
     // RisuAI menu icon (source: docs/brand/risumote-icon-remote.svg).
     // RisuAI shows plugin icons in a 20px box and runs them through DOMPurify, which drops
     // style/class attributes, so this is a plain presentation-attribute SVG tinted via currentColor.
