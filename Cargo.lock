@@ -1407,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "risumote-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes-gcm",
  "flate2",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "risumote-media"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "risumote-modules"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "risumote-plugins"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "risumote-prompt"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "rand 0.8.8",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "risumote-router"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "risumote-server"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "risumote-updater"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "flate2",
  "hex",
