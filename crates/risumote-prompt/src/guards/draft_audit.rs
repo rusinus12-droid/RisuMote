@@ -80,6 +80,47 @@ pub(crate) fn detect_counting_habit_cliches(text: &str) -> Vec<String> {
     matches
 }
 
+/// Extracts the asset names a draft references through `<img="…">` / `<img=…>` shorthand,
+/// `<img src|cmd="…">` attributes, and `{{img|asset|image|emotion::…}}` macros.
+///
+/// Unquoted `<img=…>` shorthand runs to the closing `>`, so multi-word names such as
+/// `<img=Yebin.happy tears>` stay whole (unquoted `src=` values still stop at whitespace).
+/// A `src` wrapping `{{raw|path|img|asset|image|emotion::name}}` yields `name`; URLs, paths,
+/// and dynamic macro payloads are skipped because they are not registered asset names.
+pub(crate) fn extract_draft_image_asset_names(text: &str) -> Vec<String> {
+    let cmd_re = Regex::with_flags(
+        r#"<img\s*=\s*(?:"([^"]+)"|'([^']+)'|([^"'>]+?))\s*/?>|<img\b[^>]*?\s(?:cmd|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))|\{\{(?:img|asset|image|emotion)::([^}]+)\}\}"#,
+        "i",
+    )
+    .expect("re");
+    let src_macro_re = Regex::with_flags(
+        r"^\{\{(?:raw|path|img|asset|image|emotion)::([\s\S]+)\}\}$",
+        "i",
+    )
+    .expect("re");
+    let ext_url_re = Regex::with_flags(r"^(?:https?:|data:|blob:)", "i").expect("re");
+    let mut names = Vec::new();
+    for m in cmd_re.find_iter(text) {
+        let raw = (1..=7)
+            .find_map(|g| m.group(g).map(|r| text[r].trim()))
+            .unwrap_or("");
+        let val = src_macro_re
+            .find(raw)
+            .and_then(|mm| mm.group(1).map(|r| raw[r].trim()))
+            .unwrap_or(raw);
+        if val.is_empty()
+            || ext_url_re.find(val).is_some()
+            || val.contains(['/', '\\'])
+            || val.contains("{{")
+            || val.contains("[[")
+        {
+            continue;
+        }
+        names.push(val.to_string());
+    }
+    names
+}
+
 /// Runs all 10 deterministic guards on a Pass 1 draft before Pass 2 polish.
 pub fn audit_draft_with_deterministic_guards(
     draft_text: &str,
@@ -671,88 +712,73 @@ pub fn audit_draft_with_deterministic_guards(
         });
     }
 
-    // 7) Intimate asset SFW fallback & name validation guard
-    if opts.intimate_asset_mode {
-        let cmd_re = Regex::with_flags(
-            r#"<img\b(?:[^>]*?\s(?:cmd|src)\s*=|\s*=)\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))|\{\{(?:img|asset|image|emotion)::([^}]+)\}\}"#,
-            "i",
-        )
-        .expect("re");
-        let ext_url_re = Regex::with_flags(r"^(?:https?:|data:|blob:|/api/)", "i").expect("re");
-        let mut img_cmds = Vec::new();
-        for m in cmd_re.find_iter(&visible_draft) {
-            let val = [1, 2, 3, 4]
-                .into_iter()
-                .find_map(|g| m.group(g).map(|r| visible_draft[r].trim()))
-                .unwrap_or("");
-            if !val.is_empty() && ext_url_re.find(val).is_none() {
-                img_cmds.push(val.to_string());
+    // 7) Registered asset name validation (every mode) + intimate SFW fallback & group guards
+    let img_cmds = extract_draft_image_asset_names(&visible_draft);
+    if !img_cmds.is_empty() {
+        let mut invalid_details = Vec::new();
+        let ext_re = Regex::with_flags(MEDIA_EXT_PATTERN, "i").expect("re");
+        let ws2_re = Regex::new(r"\s{2,}").expect("re");
+        let ws_re = Regex::new(r"\s+").expect("re");
+
+        if let Some(reg_list) = opts.registered_assets.filter(|a| !a.is_empty()) {
+            let mut registered_canonical: BTreeMap<String, String> = BTreeMap::new();
+            for raw_name in reg_list {
+                let name = raw_name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let lower = name.to_lowercase();
+                let no_ext = regex_replace_all(&ext_re, &lower, "");
+                registered_canonical
+                    .entry(name.to_string())
+                    .or_insert_with(|| name.to_string());
+                registered_canonical
+                    .entry(lower)
+                    .or_insert_with(|| name.to_string());
+                if !no_ext.is_empty() {
+                    registered_canonical
+                        .entry(no_ext)
+                        .or_insert_with(|| name.to_string());
+                }
+            }
+            for cmd in &img_cmds {
+                let lower = cmd.to_lowercase();
+                let no_ext = regex_replace_all(&ext_re, &lower, "");
+                let exact_hit = registered_canonical
+                    .get(cmd)
+                    .or_else(|| registered_canonical.get(&lower))
+                    .or_else(|| registered_canonical.get(&no_ext));
+                if exact_hit.is_none() {
+                    let suggested = lookup_asset_token_with_fallback(cmd, |k| {
+                        registered_canonical.get(k).cloned()
+                    });
+                    if !suggested.is_empty() {
+                        invalid_details.push(format!("\"{cmd}\" -> \"{suggested}\""));
+                    } else {
+                        invalid_details.push(format!("\"{cmd}\""));
+                    }
+                }
+            }
+        } else {
+            for cmd in &img_cmds {
+                if ws2_re.find(cmd).is_some() {
+                    let clean = regex_replace_all(&ws_re, cmd, " ").trim().to_string();
+                    invalid_details.push(format!("\"{cmd}\" -> \"{clean}\""));
+                }
             }
         }
-        if !img_cmds.is_empty() {
-            let mut invalid_details = Vec::new();
-            let ext_re = Regex::with_flags(MEDIA_EXT_PATTERN, "i").expect("re");
-            let ws2_re = Regex::new(r"\s{2,}").expect("re");
-            let ws_re = Regex::new(r"\s+").expect("re");
 
-            if let Some(reg_list) = opts.registered_assets.filter(|a| !a.is_empty()) {
-                let mut registered_canonical: BTreeMap<String, String> = BTreeMap::new();
-                for raw_name in reg_list {
-                    let name = raw_name.trim();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let lower = name.to_lowercase();
-                    let no_ext = regex_replace_all(&ext_re, &lower, "");
-                    registered_canonical
-                        .entry(name.to_string())
-                        .or_insert_with(|| name.to_string());
-                    registered_canonical
-                        .entry(lower)
-                        .or_insert_with(|| name.to_string());
-                    if !no_ext.is_empty() {
-                        registered_canonical
-                            .entry(no_ext)
-                            .or_insert_with(|| name.to_string());
-                    }
-                }
-                for cmd in &img_cmds {
-                    let lower = cmd.to_lowercase();
-                    let no_ext = regex_replace_all(&ext_re, &lower, "");
-                    let exact_hit = registered_canonical
-                        .get(cmd)
-                        .or_else(|| registered_canonical.get(&lower))
-                        .or_else(|| registered_canonical.get(&no_ext));
-                    if exact_hit.is_none() {
-                        let suggested = lookup_asset_token_with_fallback(cmd, |k| {
-                            registered_canonical.get(k).cloned()
-                        });
-                        if !suggested.is_empty() {
-                            invalid_details.push(format!("\"{cmd}\" -> \"{suggested}\""));
-                        } else {
-                            invalid_details.push(format!("\"{cmd}\""));
-                        }
-                    }
-                }
-            } else {
-                for cmd in &img_cmds {
-                    if ws2_re.find(cmd).is_some() {
-                        let clean = regex_replace_all(&ws_re, cmd, " ").trim().to_string();
-                        invalid_details.push(format!("\"{cmd}\" -> \"{clean}\""));
-                    }
-                }
-            }
+        if !invalid_details.is_empty() {
+            issues.push(DraftAuditIssue {
+                code: "asset_invalid_tag".into(),
+                message: format!(
+                    "Image tag(s) did not match exact registered asset names or contained malformed double spaces ({}). Copy exact registered asset filenames verbatim without adding stage numbers to single-entry keywords or inserting double spaces.",
+                    invalid_details.into_iter().take(4).collect::<Vec<_>>().join("; ")
+                ),
+            });
+        }
 
-            if !invalid_details.is_empty() {
-                issues.push(DraftAuditIssue {
-                    code: "intimate_asset_invalid_tag".into(),
-                    message: format!(
-                        "Image tag(s) did not match exact registered asset names or contained malformed double spaces ({}). Copy exact registered asset filenames verbatim without adding stage numbers to single-entry keywords or inserting double spaces.",
-                        invalid_details.into_iter().take(4).collect::<Vec<_>>().join("; ")
-                    ),
-                });
-            }
-
+        if opts.intimate_asset_mode {
             let active_sex_re = Regex::with_flags(
                 r"(?:삽입|질내|질\s*안|질구|애널|후배위|기승위|정상위|대면좌위|입위|수면간|윤간|난교|쓰리썸|쓰리섬|포썸|그룹\s*(?:성교|섹스|플레이)|다인\s*(?:성교|섹스|플레이)|단체\s*(?:성교|섹스|플레이)|하렘\s*(?:성교|섹스|플레이)|양구멍|동시\s*삽입|앞뒤로\s*(?:찔|박|삽입|물고|채우)|이라마치오|아라마치오|딥쓰롯|구강성교|펠라|커닐링구스|파이즈리|수음|핸드잡|풋잡|자위|딜도|바이브|진동기|애널비즈|스팽킹|유두|가슴.{0,8}(?:주무|만지|움켜|빨|쓰다듬|애무)|손가락.{0,8}(?:넣|찔|문질|자극)|허리를\s*(?:밀|움직|흔들|쳐올)|사정|절정|정액|자지|보지|성기|애무|blowjob|fellatio|handjob|footjob|paizuri|cunnilingus|penetration|cowgirl|doggy|missionary|analsex|fingering|dildo|vibrator|analbeads|spanking|masturbat|tribadism|gangbang|threesome|foursome|group\s*sex|orgy|spitroast|double\s*penetration|mfm|ffm|mmf|fmm|fmf|fff|mmff|harem\s*sex|deepthroat|irrumatio|(?:3|4|5)\s*[pP]\b|sleepsex|breast[\s_-]?caress|ejaculat|orgasm|thrusting|乱交|輪姦|グループセックス|二穴同時)",
                 "i",

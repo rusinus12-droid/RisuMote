@@ -14,7 +14,8 @@ pub fn detect_foreign_language_leaks_in_korean_prose(
     persona_name: &str,
     allowed_terms: &[String],
 ) -> ForeignLanguageLeaks {
-    let visible = strip_aux_blocks_from_prose(text);
+    // A `<bianca-aside>` monologue is still visible Korean prose, so it stays in the leak scan.
+    let visible = strip_aux_blocks_from_prose(&crate::ooc::unwrap_bianca_aside_tags(text));
     let re_fenced = Regex::new(r"```[\s\S]*?```").expect("re");
     let re_inline_code = Regex::new(r"`[^`\n]+`").expect("re");
     let re_lbdata = Regex::with_flags(r"\[LBDATA START\][\s\S]*?\[LBDATA END\]", "i").expect("re");
@@ -153,6 +154,7 @@ pub fn build_two_pass_foreign_leak_repair_messages(
                 "STRICT PRESERVATION RULES:".to_string(),
                 "- Preserve EVERY non-prose markup tag, inline asset/visual directive, `<statusdata>...</statusdata>` block, trailing status block/line, and HTML comment packet verbatim in its exact position.".to_string(),
                 "- Preserve plot events, paragraph breaks, character voices, and valid parenthetical Hanja glosses like `대인(大人)`.".to_string(),
+                "- Keep any `<bianca-aside>` desk-monologue block in place with both tags on their own lines; repair leaks inside it without straightening its deliberately twisted logic.".to_string(),
                 "- Output ONLY the repaired full response with zero commentary.".to_string(),
             ]
             .join("\n"),

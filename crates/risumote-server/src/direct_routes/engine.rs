@@ -124,6 +124,7 @@ pub(crate) async fn execute_direct_model_turn(
             &draft_json,
             &LlmCallOptions {
                 source: "direct_draft".into(),
+                call_mode: "otherAx".to_string(),
                 stream_progress: false,
                 remote_prompt: false,
                 preset_id: args
@@ -216,6 +217,7 @@ pub(crate) async fn execute_direct_model_turn(
         &outgoing_json,
         &LlmCallOptions {
             source: args.source.to_string(),
+            call_mode: "model".to_string(),
             stream_progress: true,
             remote_prompt: args.preset.is_some(),
             preset_id: args
@@ -312,10 +314,13 @@ pub(crate) async fn execute_direct_model_turn(
                     !orig_lower.contains("<statusdata>") || rep_lower.contains("<statusdata>");
                 let preserves_araya = !contains_araya(&orig_lower) || contains_araya(&rep_lower);
                 let preserves_img = !contains_img(&orig_lower) || contains_img(&rep_lower);
+                let preserves_aside =
+                    !orig_lower.contains("<bianca-aside") || rep_lower.contains("<bianca-aside");
                 if repaired.chars().count() >= (orig.chars().count() * 7) / 10
                     && preserves_hud
                     && preserves_araya
                     && preserves_img
+                    && preserves_aside
                 {
                     let post_leaks = detect_foreign_language_leaks_in_korean_prose(
                         &repair_res.text,

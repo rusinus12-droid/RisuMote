@@ -235,10 +235,16 @@ pub async fn rebuild_displayed_snapshot(state: &Arc<AppState>, expected_seq: u64
             m.get(*field).and_then(Value::as_str).is_some_and(|s| {
                 let low = s.to_ascii_lowercase();
                 low.contains("<thinking")
+                    || low.contains("</thinking")
                     || low.contains("<thought")
+                    || low.contains("</thought")
                     || low.contains("<think")
+                    || low.contains("</think")
+                    || low.contains("<reasoning")
+                    || low.contains("</reasoning")
                     || low.contains("<statusdata")
                     || low.contains("<ooc")
+                    || low.contains("<bianca-aside")
             })
         })
     });
@@ -246,7 +252,12 @@ pub async fn rebuild_displayed_snapshot(state: &Arc<AppState>, expected_seq: u64
     let persona_name = resolve_active_persona_name(Some(&base_snap), &catalog);
     let lua_res = state
         .modules
-        .run_display_lua_for_snapshot(&base_snap, Some(&prepared), Some(&persona_name))
+        .run_display_lua_for_snapshot(
+            &base_snap,
+            Some(&prepared),
+            Some(&persona_name),
+            Some(&leave_display_vars),
+        )
         .await;
     let has_edit_display = state.plugins.has_edit_display_handlers().await;
     let has_surface = state.plugins.has_active_surface_plugins().await
@@ -498,7 +509,7 @@ pub async fn rebuild_displayed_snapshot(state: &Arc<AppState>, expected_seq: u64
                 )
                 .await;
             }
-            if !next_html.is_empty() {
+            if !next_html.is_empty() || next_html != orig_html {
                 obj.insert("html".into(), Value::String(next_html.clone()));
                 let stripped = crate::plugin_routes::strip_html_tags_for_text(&next_html);
                 if !stripped.is_empty() {
@@ -508,6 +519,8 @@ pub async fn rebuild_displayed_snapshot(state: &Arc<AppState>, expected_seq: u64
                         .map(|i| format!("[[RSIMG:{i}]]"))
                         .collect();
                     obj.insert("text".into(), Value::String(placeholders.join("\n")));
+                } else {
+                    obj.insert("text".into(), Value::String(String::new()));
                 }
             }
             if !next_images.is_empty() {

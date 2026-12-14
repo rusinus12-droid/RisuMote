@@ -136,13 +136,11 @@ pub(crate) fn strip_html_comments(input: &str) -> String {
 pub(crate) fn strip_html_tags_for_text(input: &str) -> String {
     let mut cur = strip_html_comments(input);
     cur = strip_leave_details_ci(&cur);
+    cur = risumote_modules::strip_thought_blocks_for_display(&cur);
     for (open_p, close_t) in [
         ("<style", "</style>"),
         ("<script", "</script>"),
         ("<statusdata", "</statusdata>"),
-        ("<thinking", "</thinking>"),
-        ("<thoughts", "</thoughts>"),
-        ("<think", "</think>"),
     ] {
         cur = strip_paired_block_ci(&cur, open_p, close_t);
     }
@@ -1049,5 +1047,22 @@ pub(crate) fn is_safe_blob_mime(mime: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_html_tags_for_text;
+
+    #[test]
+    fn strip_html_tags_for_text_removes_nested_orphan_and_variant_thought_blocks() {
+        let with_inner = "<Thoughts>Step 1.\nClose </Thoughts> before prose.\nStep 2.</Thoughts>\n\nVisible prose.";
+        assert_eq!(strip_html_tags_for_text(with_inner), "Visible prose.");
+
+        let with_orphan = "Leaked reasoning.\n</Thoughts>\n\nVisible prose.";
+        assert_eq!(strip_html_tags_for_text(with_orphan), "Visible prose.");
+
+        let variants = "<thought>T1</thought>\n<reasoning>R1</reasoning>\nActual text.";
+        assert_eq!(strip_html_tags_for_text(variants), "Actual text.");
     }
 }

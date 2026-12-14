@@ -56,8 +56,12 @@ fn builds_direct_prompt_from_bundled_leave_risup_preset() {
         .join("\n");
     assert!(all_text.contains("서연 lives in Seoul with 민수."));
     assert!(all_text.contains("우산 챙겼어?"));
-    assert!(all_text.contains("Entity-Bound Memory & New-Character Isolation"));
+    assert!(all_text.contains("[LONG-TERM MEMORY USAGE — DEFAULT / NATIVE & EXTERNAL MEMORY]"));
     assert!(all_text.contains("NEW-CHARACTER & OFF-SCENE ISOLATION LOCK"));
+    assert!(
+        all_text.contains("REGISTERED ASSET NAME FIDELITY"),
+        "exact asset-name rule must apply without the intimate asset toggles"
+    );
     assert!(!all_text.contains("{{char}}"));
     assert!(!all_text.contains("{{user}}"));
     assert!(msgs.iter().any(|m| m.cache_point == Some(true)));
@@ -628,7 +632,9 @@ fn leave_preset_group_intimate_asset_alignment_and_i18n() {
             "missing direct spoken outcries rule for lang={lang}"
         );
         assert!(
-            sys.contains("Render pivotal shouts, screams, protests, and urgent calls by an unobstructed speaker directly inside quotation marks"),
+            sys.contains(
+                "render pivotal shouts/protests by unobstructed speakers directly in quotes"
+            ),
             "missing recency direct outcry clause for lang={lang}"
         );
         assert!(
@@ -660,7 +666,9 @@ fn leave_preset_group_intimate_asset_alignment_and_i18n() {
             "missing recency intimate vocal & sensation lock for lang={lang}"
         );
         assert!(
-            sys.contains("one separate standalone moan line elsewhere does NOT excuse clean mid-thrust dialogue"),
+            sys.contains(
+                "never leave calm uninterrupted mid-thrust lines; override dry prior-turn inertia"
+            ),
             "missing intra-sentence recency clause for lang={lang}"
         );
         assert!(
@@ -672,7 +680,7 @@ fn leave_preset_group_intimate_asset_alignment_and_i18n() {
             "missing resistance effort/strain FIX example for lang={lang}"
         );
         assert!(
-            sys.contains("Match vocalization register strictly to physical cause"),
+            sys.contains("Match vocal register to cause"),
             "missing vocal register separation recency clause for lang={lang}"
         );
         if lang == "0" {
@@ -772,6 +780,7 @@ fn leave_preset_temporal_continuity_clock_and_i18n_hud() {
         remote.insert("toggle_output_lang".to_string(), lang.to_string());
         remote.insert("toggle_pipeline_mode".to_string(), "1".to_string());
         remote.insert("toggle_sub_forced_bond".to_string(), "1".to_string());
+        remote.insert("toggle_memory_backend".to_string(), "3".to_string());
         let msgs = build_direct_prompt_messages(&DirectPromptInput {
             preset: Some(&preset),
             snap: Some(&snap),
@@ -796,8 +805,8 @@ fn leave_preset_temporal_continuity_clock_and_i18n_hud() {
     assert!(ko_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
     assert!(ko_sys.contains("Calendar System, Weekday & Story-Day Format (Always Anchored)"));
     assert!(ko_sys.contains("Recalled Past-Event Distance Cap"));
-    assert!(ko_sys.contains("Off-Screen Overnight Rest Default"));
-    assert!(ko_sys.contains("Prior-Turn HUD & Card-Status Carryover Override"));
+    assert!(ko_sys.contains("assume normal rest across unshown nights"));
+    assert!(ko_sys.contains("drop stale sleeplessness"));
     assert!(ko_sys.contains("TIME, CALENDAR & REST LOCK:"));
     assert!(ko_sys.contains("[YYYY.MM.DD (요일 · N일차) 또는 작중 역법 날짜 (요일/주기 · N일차) · 시각 (직전 대비 +경과)]"));
     assert!(ko_sys.contains("라벨 '억결' 고정"));
@@ -811,8 +820,8 @@ fn leave_preset_temporal_continuity_clock_and_i18n_hud() {
     assert!(en_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
     assert!(en_sys.contains("Calendar System, Weekday & Story-Day Format (Always Anchored)"));
     assert!(en_sys.contains("Recalled Past-Event Distance Cap"));
-    assert!(en_sys.contains("Off-Screen Overnight Rest Default"));
-    assert!(en_sys.contains("Prior-Turn HUD & Card-Status Carryover Override"));
+    assert!(en_sys.contains("assume normal rest across unshown nights"));
+    assert!(en_sys.contains("drop stale sleeplessness"));
     assert!(en_sys.contains("TIME, CALENDAR & REST LOCK:"));
     assert!(en_sys.contains(
         "[YYYY.MM.DD (Weekday · Day N) or In-World Date (Cycle · Day N) · Time (+elapsed)]"
@@ -831,8 +840,8 @@ fn leave_preset_temporal_continuity_clock_and_i18n_hud() {
     assert!(jp_sys.contains("9. Temporal Continuity & Clock Arithmetic (Anti-Time-Drift)"));
     assert!(jp_sys.contains("Calendar System, Weekday & Story-Day Format (Always Anchored)"));
     assert!(jp_sys.contains("Recalled Past-Event Distance Cap"));
-    assert!(jp_sys.contains("Off-Screen Overnight Rest Default"));
-    assert!(jp_sys.contains("Prior-Turn HUD & Card-Status Carryover Override"));
+    assert!(jp_sys.contains("assume normal rest across unshown nights"));
+    assert!(jp_sys.contains("drop stale sleeplessness"));
     assert!(jp_sys.contains("TIME, CALENDAR & REST LOCK:"));
     assert!(jp_sys.contains(
         "[YYYY.MM.DD (曜日 · N日目) または作中暦日付 (曜日/周期 · N日目) · 時刻 (前回比 +経過)]"
@@ -862,9 +871,9 @@ fn leave_preset_memory_backend_order_and_no_gradia() {
     );
     assert!(
         preset.effective_toggle_syntax().contains(
-            "memory_backend=장기기억 연동 (기본: ARAYA)=select=ARAYA (기본 · 단독 장기기억),RisuAI 기본 장기기억 (Hypa · SupaMemory),끔 / 기타 장기기억 (외부 플러그인 · 미사용),LIB 레거시 (LIBRA · HAYAKU · Flashback)"
+            "memory_backend=장기기억 연동 (기본: 끔)=select=끔 (기본 · 미사용 / 기본·기타 장기기억),WM 슬림 (LIBRA World Manager · Leave HUD 생략 · 권장),WM 표준 (LIBRA World Manager · Leave HUD 유지),ARAYA (단독 장기기억),LIB 레거시 (LIBRA · HAYAKU · Flashback)"
         ),
-        "memory_backend select options must match 1. ARAYA 2. Hypa 3. Off/Generic 4. LIB Legacy"
+        "memory_backend select options must match r4 order: 0. Off 1. WM Slim 2. WM Standard 3. ARAYA 4. LIB Legacy"
     );
     assert!(
         !preset
@@ -876,7 +885,7 @@ fn leave_preset_memory_backend_order_and_no_gradia() {
         preset
             .effective_default_variables()
             .contains("toggle_memory_backend=0"),
-        "toggle_memory_backend default must be 0 (ARAYA)"
+        "toggle_memory_backend default must be 0"
     );
 
     let snap = PromptSnapshot {
@@ -926,28 +935,32 @@ fn leave_preset_memory_backend_order_and_no_gradia() {
 
     for m in [None, Some("0")] {
         let sys = run_case(m, "0");
-        assert!(sys.contains("[EXTERNAL MEMORY BLOCK — ARAYA STANDALONE MEMORY GUIDE]"));
-        assert!(sys.contains("[ARAYA.memory]"));
+        assert!(sys.contains("[LONG-TERM MEMORY USAGE — DEFAULT / NATIVE & EXTERNAL MEMORY]"));
         assert!(!sys.contains("LIB LEGACY"));
         assert!(!sys.to_ascii_lowercase().contains("gradia"));
     }
 
-    let hypa = run_case(Some("1"), "0");
-    assert!(hypa.contains("RISUAI NATIVE MEMORY (HYPAMEMORY / SUPAMEMORY)"));
-    assert!(!hypa.contains("[ARAYA.memory]"));
-    assert!(!hypa.to_ascii_lowercase().contains("gradia"));
+    let wm_slim = run_case(Some("1"), "0");
+    assert!(wm_slim.contains("[LEAVE_COMPAT_MODE:WM_SLIM]"));
+    assert!(wm_slim.contains("[EXTERNAL MEMORY & WORLD MANAGER GUIDE — WM (LIBRA WORLD MANAGER)]"));
+    assert!(!wm_slim.to_ascii_lowercase().contains("gradia"));
 
-    let generic = run_case(Some("2"), "0");
-    assert!(generic.contains("GENERIC / EXTERNAL MEMORY"));
-    assert!(!generic.contains("[ARAYA.memory]"));
-    assert!(!generic.to_ascii_lowercase().contains("gradia"));
+    let wm_std = run_case(Some("2"), "0");
+    assert!(wm_std.contains("[LEAVE_COMPAT_MODE:WM]"));
+    assert!(wm_std.contains("[EXTERNAL MEMORY & WORLD MANAGER GUIDE — WM (LIBRA WORLD MANAGER)]"));
+    assert!(!wm_std.to_ascii_lowercase().contains("gradia"));
 
-    let lib = run_case(Some("3"), "0");
+    let araya = run_case(Some("3"), "0");
+    assert!(araya.contains("[EXTERNAL MEMORY BLOCK — ARAYA STANDALONE MEMORY GUIDE]"));
+    assert!(!araya.contains("LIB LEGACY"));
+    assert!(!araya.to_ascii_lowercase().contains("gradia"));
+
+    let lib = run_case(Some("4"), "0");
     assert!(lib.contains("LIB LEGACY (LIBRA · HAYAKU · FLASHBACK)"));
-    assert!(!lib.contains("[ARAYA.memory]"));
+    assert!(!lib.contains("[EXTERNAL MEMORY BLOCK — ARAYA STANDALONE MEMORY GUIDE]"));
     assert!(!lib.to_ascii_lowercase().contains("gradia"));
 
-    for m in ["0", "1", "2", "3"] {
+    for m in ["0", "1", "2", "3", "4"] {
         for lang in ["1", "2"] {
             let sys = run_case(Some(m), lang);
             assert!(!sys.to_ascii_lowercase().contains("gradia"));
@@ -1226,10 +1239,10 @@ fn leave_preset_patched_lite_defaults_ooc_null_safe_and_lib_hud_suppression() {
     assert!(null_sys.contains("[LEAVE ENGINE — OUTPUT CONTRACT & BASE QUALITY FLOOR]"));
     assert!(!null_sys.contains("[LIBRARIAN_OOC_MODE:ACTIVE]"));
 
-    // 2) LIB Legacy (toggle_memory_backend=3) suppresses Leave HUD across KO/EN/JP
+    // 2) LIB Legacy (toggle_memory_backend=4) suppresses Leave HUD across KO/EN/JP
     for lang in ["0", "1", "2"] {
         let mut lib_remote = BTreeMap::new();
-        lib_remote.insert("toggle_memory_backend".to_string(), "3".to_string());
+        lib_remote.insert("toggle_memory_backend".to_string(), "4".to_string());
         lib_remote.insert("toggle_output_lang".to_string(), lang.to_string());
         let lib_msgs = build_direct_prompt_messages(&DirectPromptInput {
             preset: Some(&preset),
@@ -1412,25 +1425,75 @@ fn leave_preset_prose_tone_bianca_and_polish_isolation_i18n() {
     let with_polish = run_case(&[("toggle_aide_prose_polish", "1")]);
     assert!(with_polish.contains("4. Tone Authority Over Polish Cadence"));
 
-    // 1b) Null/empty toggles fall back to the preset defaults instead of half-enabling features
+    // 1b) Null/empty toggles fall back to Leave r4 defaults: global off-page Bianca active, card voice + Bianca craft, lightweight 4-step desk pipeline
     let null_vars = run_case(&[
-        ("toggle_bianca_inject", "null"),
+        ("toggle_bianca_monologue", "null"),
         ("toggle_pipeline_mode", "null"),
         ("toggle_sub_dialogue", "null"),
     ]);
-    assert!(!null_vars.contains("[PROSE VOICE PRIORITY"));
+    assert!(null_vars.contains("BIANCA WORKSPACE PERSONA"));
+    assert!(null_vars.contains("## 1. AUTHOR IDENTITY (OFF-PAGE NOVELIST)"));
+    assert!(null_vars.contains("## 2. AUTHOR'S DESK MONOLOGUE & NARRATION REGISTER"));
+    assert!(null_vars.contains("Monologue Depth (Natural Default)"));
+    assert!(null_vars.contains("[PROSE VOICE PRIORITY — BIANCA NARRATION REGISTER]"));
     assert!(null_vars.contains("[LEAVE PROSE TONE — CHARACTER CARD / ORIGINAL VOICE (DEFAULT)]"));
-    assert!(null_vars.contains("[PROCEDURAL PIPELINE — LIGHTWEIGHT 4-STEP CHECK]"));
+    assert!(null_vars.contains("[PROCEDURAL PIPELINE — LIGHTWEIGHT 4-STEP CHECK · BIANCA'S DESK]"));
     assert!(null_vars.contains("[SUB-AIDE: Dialogue & Speechcraft]"));
 
-    // 2) prose_tone=0 emits CHARACTER CARD / ORIGINAL VOICE authority + Rhythm & Paragraphing, drops PROSE TONE LOCK & "그녀는"
+    // 1c) bianca_monologue=0/1/2 and pipeline_mode=1/2 emit Bianca desk monologue & red-pen workflow across KO/EN/JP with zero Hangul in EN/JP
+    for (mono_code, expected_marker) in [
+        ("0", "Monologue Depth (Natural Default)"),
+        ("1", "Monologue Depth (Deep)"),
+        ("2", "Monologue Depth (Minimal)"),
+    ] {
+        for pipe in ["1", "2"] {
+            for lang in ["0", "1", "2"] {
+                let sys = run_case(&[
+                    ("toggle_output_lang", lang),
+                    ("toggle_bianca_monologue", mono_code),
+                    ("toggle_pipeline_mode", pipe),
+                ]);
+                assert!(
+                    sys.contains(expected_marker),
+                    "missing {expected_marker} for mono={mono_code} pipe={pipe} lang={lang}"
+                );
+                if pipe == "1" {
+                    assert!(sys.contains("1. OPENING THE PAGE (SHADOW PLAN):"));
+                    assert!(sys.contains("4. CUTTING COMFORT DRIFT & MARGIN PREP"));
+                } else {
+                    assert!(sys.contains("1. ROUGH DESK DRAFT (SHADOW DRAFT):"));
+                    assert!(sys.contains("4. §8 CUT, PROSE & MARGIN RED-PEN"));
+                }
+                assert!(sys.contains(
+                    "OFF-PAGE BOUNDARY: Keep Bianca's desk monologue strictly inside reasoning"
+                ));
+                if lang == "1" || lang == "2" {
+                    assert!(
+                        !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                        "bianca_monologue={mono_code} pipe={pipe} lang={lang} leaked Hangul"
+                    );
+                }
+            }
+        }
+    }
+
+    // 1d) OOC Mode: 1 = Author Bianca, 2 = Objective OOC Assistant (both Hangul-free in EN/JP once @기억 triggers are ignored)
+    let ooc_bianca_ko = run_case(&[("toggle_output_lang", "0"), ("toggle_ooc_mode", "1")]);
+    assert!(ooc_bianca_ko.contains("[LIBRARIAN_OOC_MODE:ACTIVE]"));
+    assert!(ooc_bianca_ko.contains("Author Bianca (비앙카):"));
+    assert!(!ooc_bianca_ko.contains("Wandering Librarian Leave"));
+    let ooc_obj_en = run_case(&[("toggle_output_lang", "1"), ("toggle_ooc_mode", "2")]);
+    assert!(ooc_obj_en.contains("Objective OOC Assistant:"));
+
+    // 2) prose_tone=0 emits CHARACTER CARD / ORIGINAL VOICE authority + Bianca Narration Register + Rhythm & Paragraphing, drops PROSE TONE LOCK & "그녀는"
     let tone0_ko = run_case(&[("toggle_output_lang", "0"), ("toggle_prose_tone", "0")]);
     assert!(tone0_ko.contains("[LEAVE PROSE TONE — CHARACTER CARD / ORIGINAL VOICE (DEFAULT)]"));
+    assert!(tone0_ko.contains("[PROSE VOICE PRIORITY — BIANCA NARRATION REGISTER]"));
     assert!(tone0_ko.contains("Rhythm & Paragraphing:"));
     assert!(!tone0_ko.contains("PROSE TONE LOCK ("));
     assert!(!tone0_ko.contains("그녀는 대답 대신"));
 
-    // 3) prose_tone=1..4 across KO/EN/JP emit exact headers, recency PROSE TONE LOCK, and pipeline check with ZERO Hangul in EN/JP
+    // 3) prose_tone=1..4 across KO/EN/JP emit exact headers, Author Adaptation, recency PROSE TONE LOCK, and pipeline check while keeping Bianca §8 checks & ZERO Hangul in EN/JP
     let expected_headers = [
         (
             "1",
@@ -1461,6 +1524,10 @@ fn leave_preset_prose_tone_bianca_and_polish_isolation_i18n() {
             ]);
             assert!(sys.contains(header), "missing {header} for lang={lang}");
             assert!(
+                sys.contains("Author Adaptation: Bianca"),
+                "missing Bianca tone adaptation for tone={tone_code} lang={lang}"
+            );
+            assert!(
                 sys.contains(lock_prefix),
                 "missing {lock_prefix} for lang={lang}"
             );
@@ -1468,96 +1535,19 @@ fn leave_preset_prose_tone_bianca_and_polish_isolation_i18n() {
                 sys.contains("match active prose tone"),
                 "missing pipeline prose tone check for tone={tone_code} lang={lang}"
             );
+            assert!(
+                sys.contains("## 8. CHECKS BEFORE COMMITTING A SCENE"),
+                "prose_tone={tone_code} lost Bianca §8 checks"
+            );
+            assert!(
+                !sys.contains("[PROSE VOICE PRIORITY"),
+                "prose_tone={tone_code} kept default Bianca priority"
+            );
             if lang == "1" || lang == "2" {
                 assert!(
                     !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
                     "prose_tone={tone_code} lang={lang} leaked Hangul"
                 );
-            }
-        }
-    }
-
-    // 3b) Bianca x Prose Tone separation:
-    // - Default prose_tone=0: Bianca narration register leads (while preserving card POV/pronoun structural rules)
-    // - Explicit prose_tone=1..4: User's chosen prose tone + PROSE TONE LOCK apply while Bianca §1/§2 narration drops out (keeping §8/§9/§10/§11)
-    for bianca in ["1", "2"] {
-        let bianca_default =
-            run_case(&[("toggle_bianca_inject", bianca), ("toggle_prose_tone", "0")]);
-        assert!(bianca_default.contains("[PROSE VOICE PRIORITY — BIANCA NARRATION REGISTER]"));
-        assert!(bianca_default.contains("card-defined structural rules (POV, pronoun rules"));
-        assert!(!bianca_default.contains("PROSE TONE LOCK ("));
-        assert!(!bianca_default.contains("match active prose tone"));
-        if bianca == "1" {
-            assert!(bianca_default.contains("### Voice & Rhythm (§2 Core)"));
-        } else {
-            assert!(bianca_default.contains("## 1. IDENTITY (OFF-PAGE WRITER)"));
-            assert!(bianca_default.contains("## 2. NARRATION REGISTER"));
-        }
-
-        for (tone_code, header, lock_prefix) in [
-            (
-                "1",
-                "[LEAVE PROSE TONE — BRISK WEB-NOVEL]",
-                "PROSE TONE LOCK (Brisk Web-Novel):",
-            ),
-            (
-                "2",
-                "[LEAVE PROSE TONE — SENSORY & LYRICAL LITERARY]",
-                "PROSE TONE LOCK (Sensory & Lyrical Literary):",
-            ),
-            (
-                "4",
-                "[LEAVE PROSE TONE — LIVELY LIGHT-NOVEL]",
-                "PROSE TONE LOCK (Lively Light-Novel):",
-            ),
-        ] {
-            for lang in ["0", "1", "2"] {
-                let combo = run_case(&[
-                    ("toggle_output_lang", lang),
-                    ("toggle_bianca_inject", bianca),
-                    ("toggle_prose_tone", tone_code),
-                ]);
-                assert!(
-                    combo.contains(header),
-                    "bianca={bianca} tone={tone_code} missing {header}"
-                );
-                assert!(
-                    combo.contains(lock_prefix),
-                    "bianca={bianca} tone={tone_code} missing {lock_prefix}"
-                );
-                assert!(
-                    combo.contains("match active prose tone"),
-                    "bianca={bianca} tone={tone_code} missing pipeline tone check"
-                );
-                assert!(
-                    combo.contains("Checks Before Committing a Scene")
-                        || combo.contains("CHECKS BEFORE COMMITTING A SCENE"),
-                    "bianca={bianca} tone={tone_code} lost §8 checks"
-                );
-                assert!(
-                    !combo.contains("[PROSE VOICE PRIORITY"),
-                    "bianca={bianca} tone={tone_code} kept Bianca priority"
-                );
-                assert!(
-                    !combo.contains("### Voice & Rhythm (§2 Core)"),
-                    "bianca={bianca} tone={tone_code} kept Mode 1 §2"
-                );
-                assert!(
-                    !combo.contains("## 1. IDENTITY (OFF-PAGE WRITER)"),
-                    "bianca={bianca} tone={tone_code} kept Mode 2 §1"
-                );
-                assert!(
-                    !combo.contains("## 2. NARRATION REGISTER"),
-                    "bianca={bianca} tone={tone_code} kept Mode 2 §2"
-                );
-                if lang == "1" || lang == "2" {
-                    assert!(
-                        !combo
-                            .chars()
-                            .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
-                        "bianca={bianca} tone={tone_code} lang={lang} leaked Hangul"
-                    );
-                }
             }
         }
     }
@@ -1598,96 +1588,73 @@ fn leave_preset_prose_tone_bianca_and_polish_isolation_i18n() {
         }
     }
 
-    // 4) bianca_inject=1 & 2 with nsfw_mode=0 must NOT emit adult/mature sections or explicit terms
-    for bianca in ["1", "2"] {
-        let safe_bianca = run_case(&[
-            ("toggle_output_lang", "0"),
-            ("toggle_bianca_inject", bianca),
-            ("toggle_nsfw_mode", "0"),
-        ]);
-        assert!(safe_bianca.contains("[PROSE VOICE PRIORITY — BIANCA NARRATION REGISTER]"));
-        assert!(safe_bianca.contains("Narrator Self-Explanation"));
-        assert!(!safe_bianca.contains("### Mature Material"));
-        assert!(!safe_bianca.contains("## 9. MATURE MATERIAL"));
-        assert!(!safe_bianca.contains("power exchange"));
-        assert!(!safe_bianca.contains("보지"));
-        assert!(!safe_bianca.contains("가버렷"));
-        assert!(!safe_bianca.contains("dark triumph of conquest"));
-        for sexual in [
-            "Threshold Fade",
-            "Boundary Erosion",
-            "Is the intimacy sanitized",
-            "See §9",
-        ] {
-            assert!(
-                !safe_bianca.contains(sexual),
-                "bianca={bianca} nsfw=0 leaked `{sexual}`"
-            );
-        }
-        for persona_only in [
-            "## 0. THE NOTE",
-            "Novelpia",
-            "Scrivener",
-            "Pitch Calibration",
-        ] {
-            assert!(
-                !safe_bianca.contains(persona_only),
-                "bianca={bianca} kept persona-only `{persona_only}`"
-            );
-        }
+    // 4) Global off-page Bianca with nsfw_mode=0 must NOT emit adult/mature sections, explicit terms, or backstory lore
+    let safe_bianca = run_case(&[("toggle_output_lang", "0"), ("toggle_nsfw_mode", "0")]);
+    assert!(safe_bianca.contains("[PROSE VOICE PRIORITY — BIANCA NARRATION REGISTER]"));
+    assert!(safe_bianca.contains("Narrator Self-Explanation"));
+    assert!(!safe_bianca.contains("### Mature Material"));
+    assert!(!safe_bianca.contains("## 9. MATURE MATERIAL"));
+    assert!(!safe_bianca.contains("power exchange"));
+    assert!(!safe_bianca.contains("보지"));
+    assert!(!safe_bianca.contains("가버렷"));
+    assert!(!safe_bianca.contains("dark triumph of conquest"));
+    for sexual in [
+        "Threshold Fade",
+        "Boundary Erosion",
+        "Is the intimacy sanitized",
+        "See §9",
+        "un-sanitized intimacy",
+    ] {
+        assert!(!safe_bianca.contains(sexual), "nsfw=0 leaked `{sexual}`");
+    }
+    for persona_only in [
+        "## 0. THE NOTE",
+        "Novelpia",
+        "Scrivener",
+        "Pitch Calibration",
+        "대표님",
+        "의뢰인",
+        "eleven days",
+    ] {
+        assert!(
+            !safe_bianca.contains(persona_only),
+            "kept persona-only backstory `{persona_only}`"
+        );
+    }
 
-        // 4b) bianca_inject=1 & 2 with nsfw_mode=1 keeps Level 1 register and hides Level 2/3 & anal/irrumatio specifics
-        let l1_bianca = run_case(&[
-            ("toggle_output_lang", "0"),
-            ("toggle_bianca_inject", bianca),
-            ("toggle_nsfw_mode", "1"),
-        ]);
-        assert!(l1_bianca.contains("Level 1"));
-        for l2_plus in [
-            "Level 2",
-            "Level 3",
-            "보지",
-            "가버렷",
-            "irrumatio",
-            "Anal Depiction",
-            "~20 min",
-        ] {
-            assert!(
-                !l1_bianca.contains(l2_plus),
-                "bianca={bianca} nsfw=1 leaked `{l2_plus}`"
-            );
-        }
-        if bianca == "2" {
-            let l3_bianca = run_case(&[
-                ("toggle_output_lang", "0"),
-                ("toggle_bianca_inject", "2"),
-                ("toggle_nsfw_mode", "3"),
-            ]);
-            assert!(l3_bianca.contains("Zero Unsolicited Hedging"));
-            assert!(l3_bianca.contains("power exchange"));
-        }
+    // 4b) nsfw_mode=1 keeps Level 1 register and hides Level 2/3 & anal/irrumatio specifics
+    let l1_bianca = run_case(&[("toggle_output_lang", "0"), ("toggle_nsfw_mode", "1")]);
+    assert!(l1_bianca.contains("Level 1"));
+    for l2_plus in [
+        "Level 2",
+        "Level 3",
+        "보지",
+        "가버렷",
+        "irrumatio",
+        "Anal Depiction",
+        "~20 min",
+    ] {
+        assert!(!l1_bianca.contains(l2_plus), "nsfw=1 leaked `{l2_plus}`");
+    }
+    let l3_bianca = run_case(&[("toggle_output_lang", "0"), ("toggle_nsfw_mode", "3")]);
+    assert!(l3_bianca.contains("Zero Unsolicited Hedging"));
+    assert!(l3_bianca.contains("power exchange"));
 
-        // 5) bianca_inject=1 & 2 with nsfw_mode=3 in EN & JP must emit Mature Material with ZERO Hangul/Chinese
-        for lang in ["1", "2"] {
-            let nsfw_bianca = run_case(&[
-                ("toggle_output_lang", lang),
-                ("toggle_bianca_inject", bianca),
-                ("toggle_nsfw_mode", "3"),
-            ]);
-            assert!(
-                nsfw_bianca.contains("Mature Material")
-                    || nsfw_bianca.contains("## 9. MATURE MATERIAL"),
-                "missing mature section for bianca={bianca} lang={lang}"
-            );
-            assert!(
-                !nsfw_bianca
-                    .chars()
-                    .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
-                "bianca={bianca} lang={lang} nsfw=3 leaked Hangul"
-            );
-            if lang == "1" {
-                assert!(!nsfw_bianca.contains("阴道"), "EN leaked Chinese");
-            }
+    // 5) nsfw_mode=3 in EN & JP must emit Mature Material with ZERO Hangul/Chinese
+    for lang in ["1", "2"] {
+        let nsfw_bianca = run_case(&[("toggle_output_lang", lang), ("toggle_nsfw_mode", "3")]);
+        assert!(
+            nsfw_bianca.contains("## 9. MATURE MATERIAL"),
+            "missing mature section for lang={lang}"
+        );
+        assert!(
+            !nsfw_bianca
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "lang={lang} nsfw=3 leaked Hangul"
+        );
+        if lang == "1" {
+            assert!(!nsfw_bianca.contains("阴道"), "EN leaked Chinese");
         }
     }
 }
@@ -1904,13 +1871,13 @@ fn leave_preset_r2_collocation_and_anti_motif_blending_i18n() {
     let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
     assert_eq!(
         decoded.get("name").and_then(Value::as_str),
-        Some("Leave — Wandering Librarian Engine r2")
+        Some("Leave — Bianca Author Engine r5")
     );
     let toggle_syntax = decoded
         .get("customPromptTemplateToggle")
         .and_then(Value::as_str)
         .unwrap_or("");
-    assert!(toggle_syntax.contains("r2"));
+    assert!(toggle_syntax.contains("r5"));
     assert!(!toggle_syntax.contains("r1.2"));
 
     let mut preset: PresetData = serde_json::from_value(decoded).expect("deserialize leave preset");
@@ -1961,14 +1928,12 @@ fn leave_preset_r2_collocation_and_anti_motif_blending_i18n() {
 
     for mode in ["1", "2"] {
         let ko_sys = run_case(&[("toggle_output_lang", "0"), ("toggle_pipeline_mode", mode)]);
-        assert!(ko_sys.contains("Idiomatic Collocation & Anti-Motif-Blending Sanity"));
+        assert!(ko_sys.contains("no broken coinages"));
         assert!(ko_sys.contains("incompatible sensory or abstract noun"));
         assert!(ko_sys.contains("IDIOMATIC KOREAN COLLOCATION & SEMANTIC SANITY"));
         assert!(ko_sys.contains("idiomatic collocation sanity"));
         assert!(ko_sys.contains("A가 아니라 B였다"));
-        assert!(
-            ko_sys.contains("never fuse unrelated earlier motifs into nonsensical verb pairings")
-        );
+        assert!(ko_sys.contains("hybrid metaphors splicing unrelated earlier motifs"));
         for legacy in [
             "접어서 고르",
             "살이 아니라 고무줄",
@@ -1987,7 +1952,7 @@ fn leave_preset_r2_collocation_and_anti_motif_blending_i18n() {
     }
 
     let en_sys = run_case(&[("toggle_output_lang", "1"), ("toggle_pipeline_mode", "1")]);
-    assert!(en_sys.contains("Idiomatic Collocation & Anti-Motif-Blending Sanity"));
+    assert!(en_sys.contains("no broken coinages"));
     assert!(en_sys.contains("incompatible sensory or abstract noun"));
     assert!(en_sys.contains("IDIOMATIC COLLOCATION & SEMANTIC SANITY"));
     assert!(en_sys.contains("not A, it was B"));
@@ -1999,7 +1964,7 @@ fn leave_preset_r2_collocation_and_anti_motif_blending_i18n() {
     );
 
     let jp_sys = run_case(&[("toggle_output_lang", "2"), ("toggle_pipeline_mode", "2")]);
-    assert!(jp_sys.contains("Idiomatic Collocation & Anti-Motif-Blending Sanity"));
+    assert!(jp_sys.contains("no broken coinages"));
     assert!(jp_sys.contains("incompatible sensory or abstract noun"));
     assert!(jp_sys.contains("IDIOMATIC COLLOCATION & SEMANTIC SANITY"));
     assert!(jp_sys.contains("「AではなくBだった」"));
@@ -2010,11 +1975,9 @@ fn leave_preset_r2_collocation_and_anti_motif_blending_i18n() {
         "JP Leave system messages leaked Hangul"
     );
 
-    let no_dialogue = run_case(&[("toggle_sub_dialogue", "0")]);
-    assert!(!no_dialogue.contains("Idiomatic Collocation & Anti-Motif-Blending Sanity"));
-
     let no_polish = run_case(&[("toggle_aide_prose_polish", "0")]);
     assert!(!no_polish.contains("IDIOMATIC KOREAN COLLOCATION & SEMANTIC SANITY"));
+    assert!(!no_polish.contains("idiomatic collocation sanity"));
 }
 
 #[test]
@@ -2134,7 +2097,6 @@ fn leave_preset_r2_mounted_continuity_and_rp_no_forced_exit_i18n() {
         remote.insert("toggle_output_lang".to_string(), lang.to_string());
         remote.insert("toggle_writing_mode".to_string(), "0".to_string());
         remote.insert("toggle_nsfw_mode".to_string(), "3".to_string());
-        remote.insert("toggle_bianca_inject".to_string(), "2".to_string());
 
         let msgs = build_direct_prompt_messages(&DirectPromptInput {
             preset: Some(&preset),
@@ -2157,7 +2119,7 @@ fn leave_preset_r2_mounted_continuity_and_rp_no_forced_exit_i18n() {
         assert!(sys.contains("Zero Possessive/Body-Part Disengagement & No Forced Scene Exit"));
         assert!(sys.contains("Mounted / Pinned Weight Continuity"));
         assert!(sys.contains("NEVER enforce a refusal by unilaterally lifting"));
-        assert!(sys.contains("never use possessive body-part phrasing"));
+        assert!(sys.contains("possessive body-part disengagement"));
         if lang == "1" || lang == "2" {
             assert!(
                 !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
@@ -2398,4 +2360,325 @@ fn leave_preset_r2_love_frame_interleaved_inline_visuals_i18n() {
             }
         }
     }
+}
+
+#[test]
+fn leave_preset_strong_en_and_jp_output_language_override_locks() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../prompt/Leave_RisuAI_Preset.risup");
+    let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+    let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+    let mut preset: PresetData = serde_json::from_value(decoded).expect("deserialize leave preset");
+    preset.id = LEAVE_PRESET_ID.to_string();
+
+    let snap = PromptSnapshot {
+        char_index: Some(0),
+        char_name: "Alice".to_string(),
+        char_context: Some(CharContext {
+            name: "Alice".into(),
+            desc: "Quiet pianist.".into(),
+            persona_name: "Minho".into(),
+            persona_prompt: "Friendly neighbor.".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let history = vec![ChatHistoryMessage {
+        index: Some(0),
+        role: "char".into(),
+        raw: Some("Alice paused by the piano.".into()),
+        chat_id: Some("c0".into()),
+        ..Default::default()
+    }];
+
+    for (lang, top_marker, exit_marker, final_marker, anchor_marker) in [
+        (
+            "1",
+            "MANDATORY OUTPUT LANGUAGE — ENGLISH ONLY (ABSOLUTE OVERRIDE):",
+            "OUTPUT_LANGUAGE_LOCK: Write every visible narrative sentence, spoken quote, and Leave HUD entry strictly in English ONLY",
+            "FINAL OUTPUT LANGUAGE LOCK (ENGLISH ONLY — DO NOT DRIFT TO KOREAN):",
+            "strictly in natural, idiomatic English (overriding any Korean/foreign card",
+        ),
+        (
+            "2",
+            "MANDATORY OUTPUT LANGUAGE — JAPANESE (日本語) ONLY (ABSOLUTE OVERRIDE):",
+            "OUTPUT_LANGUAGE_LOCK: Write every visible narrative sentence, spoken quote, and Leave HUD entry strictly in Japanese (日本語) ONLY",
+            "FINAL OUTPUT LANGUAGE LOCK (JAPANESE / 日本語 ONLY — DO NOT DRIFT TO KOREAN):",
+            "strictly in natural, idiomatic Japanese (日本語) (overriding any Korean/English card",
+        ),
+    ] {
+        // Standard pipeline + Love Anchor (2)
+        let mut std_remote = BTreeMap::new();
+        std_remote.insert("toggle_output_lang".to_string(), lang.to_string());
+        std_remote.insert("toggle_pipeline_mode".to_string(), "1".to_string());
+        std_remote.insert("toggle_bianca_love_frame".to_string(), "2".to_string());
+        let std_msgs = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &history,
+            user_text: "Play a chord.",
+            staged_user_chat_id: "u1",
+            remote_toggle_values: Some(&std_remote),
+            config_direct_preset_id: LEAVE_PRESET_ID,
+            disable_guards: true,
+            ..Default::default()
+        });
+        let std_sys = std_msgs
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let std_asst = std_msgs
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(std_sys.contains(top_marker), "missing top override for lang={lang}");
+        assert!(std_sys.contains(exit_marker), "missing exit gate lock for lang={lang}");
+        assert!(std_sys.contains(final_marker), "missing recency final lock for lang={lang}");
+        assert!(std_asst.contains(anchor_marker), "missing Slot 20 anchor lock for lang={lang}");
+        assert!(
+            !format!("{std_sys}\n{std_asst}")
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "Standard EN/JP override leaked Hangul for lang={lang}"
+        );
+
+        // WM Slim pipeline (toggle_memory_backend=1)
+        let mut wm_remote = BTreeMap::new();
+        wm_remote.insert("toggle_output_lang".to_string(), lang.to_string());
+        wm_remote.insert("toggle_memory_backend".to_string(), "1".to_string());
+        wm_remote.insert("toggle_pipeline_mode".to_string(), "2".to_string());
+        let wm_msgs = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &history,
+            user_text: "Play a chord.",
+            staged_user_chat_id: "u1",
+            remote_toggle_values: Some(&wm_remote),
+            config_direct_preset_id: LEAVE_PRESET_ID,
+            disable_guards: true,
+            ..Default::default()
+        });
+        let wm_sys = wm_msgs
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(wm_sys.contains(top_marker), "WM Slim missing top override for lang={lang}");
+        assert!(wm_sys.contains(final_marker), "WM Slim missing recency final lock for lang={lang}");
+        assert!(
+            !wm_sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "WM Slim EN/JP override leaked Hangul for lang={lang}"
+        );
+
+        // OOC mode (1 = Author Bianca)
+        let mut ooc_remote = BTreeMap::new();
+        ooc_remote.insert("toggle_output_lang".to_string(), lang.to_string());
+        ooc_remote.insert("toggle_ooc_mode".to_string(), "1".to_string());
+        let ooc_msgs = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &history,
+            user_text: "Check pacing.",
+            staged_user_chat_id: "u1",
+            remote_toggle_values: Some(&ooc_remote),
+            config_direct_preset_id: LEAVE_PRESET_ID,
+            disable_guards: true,
+            ..Default::default()
+        });
+        let ooc_sys = ooc_msgs
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            ooc_sys.contains("OUTPUT LANGUAGE LOCK: Reply strictly in natural"),
+            "OOC missing OUTPUT LANGUAGE LOCK for lang={lang}"
+        );
+    }
+}
+
+#[test]
+fn leave_preset_r5_warmth_dialogue_separation_and_forward_reasoning() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../prompt/Leave_RisuAI_Preset.risup");
+    let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+    let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+    let mut preset: PresetData = serde_json::from_value(decoded).expect("deserialize leave preset");
+    preset.id = LEAVE_PRESET_ID.to_string();
+    assert_eq!(preset.name, "Leave — Bianca Author Engine r5");
+
+    let snap = PromptSnapshot {
+        char_index: Some(0),
+        char_name: "Yujin".to_string(),
+        char_context: Some(CharContext {
+            name: "Yujin".into(),
+            desc: "Polite, careful manager.".into(),
+            persona_name: "Puding".into(),
+            persona_prompt: "New trainee.".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    for lang in ["0", "1", "2"] {
+        for mem in ["0", "1"] {
+            for pipe in ["1", "2"] {
+                let mut remote = BTreeMap::new();
+                remote.insert("toggle_output_lang".to_string(), lang.to_string());
+                remote.insert("toggle_memory_backend".to_string(), mem.to_string());
+                remote.insert("toggle_pipeline_mode".to_string(), pipe.to_string());
+                remote.insert("toggle_prose_tone".to_string(), "0".to_string());
+
+                let msgs = build_direct_prompt_messages(&DirectPromptInput {
+                    preset: Some(&preset),
+                    snap: Some(&snap),
+                    history_messages: &[],
+                    user_text: if lang == "0" {
+                        "자리 마련해줄 수 있으실까요?"
+                    } else {
+                        "Could you set up a meeting?"
+                    },
+                    staged_user_chat_id: "u1",
+                    remote_toggle_values: Some(&remote),
+                    config_direct_preset_id: LEAVE_PRESET_ID,
+                    disable_guards: true,
+                    ..Default::default()
+                });
+                let sys = msgs
+                    .iter()
+                    .filter(|m| m.role == "system")
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                assert!(
+                    sys.contains("DIALOGUE–NARRATION LINE-BREAK & WARMTH FIREWALL LOCK:"),
+                    "missing dialogue line-break lock for lang={lang} mem={mem} pipe={pipe}"
+                );
+                assert!(
+                    sys.contains("Reason forward in one clean pass")
+                        || sys.contains("reason forward in one clean pass"),
+                    "missing forward reasoning rule for lang={lang} mem={mem} pipe={pipe}"
+                );
+                assert!(
+                    sys.contains("Guardedness Without Blanket Chill"),
+                    "missing guardedness/warmth rule for lang={lang} mem={mem} pipe={pipe}"
+                );
+                assert!(
+                    !sys.contains("dry economy"),
+                    "default prose_tone=0 must not instruct stiff dry economy for lang={lang} mem={mem}"
+                );
+                if lang != "0" {
+                    assert!(
+                        !sys.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                        "Hangul leaked in r5 system prompt for lang={lang} mem={mem} pipe={pipe}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn leave_preset_bianca_aside_toggle_gates_block_locks_and_strips_history() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../prompt/Leave_RisuAI_Preset.risup");
+    let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+    let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+    let mut preset: PresetData = serde_json::from_value(decoded).expect("deserialize leave preset");
+    preset.id = LEAVE_PRESET_ID.to_string();
+
+    let snap = PromptSnapshot {
+        char_index: Some(0),
+        char_name: "Alice".to_string(),
+        char_context: Some(CharContext {
+            name: "Alice".into(),
+            desc: "Quiet pianist.".into(),
+            persona_name: "Minho".into(),
+            persona_prompt: "Friendly neighbor.".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let history = vec![ChatHistoryMessage {
+        index: Some(0),
+        role: "char".into(),
+        raw: Some(
+            "Alice set down her cup.\n\n<bianca-aside>\nAn empty cup is merely a full cup that has stopped pretending.\n</bianca-aside>\n\nThe rain stopped."
+                .into(),
+        ),
+        chat_id: Some("c0".into()),
+        ..Default::default()
+    }];
+    let build = |aside: &str, lang: &str, ooc: &str| -> String {
+        let mut remote = BTreeMap::new();
+        remote.insert("toggle_bianca_aside".to_string(), aside.to_string());
+        remote.insert("toggle_output_lang".to_string(), lang.to_string());
+        remote.insert("toggle_ooc_mode".to_string(), ooc.to_string());
+        build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &history,
+            user_text: "Look at her.",
+            staged_user_chat_id: "u1",
+            remote_toggle_values: Some(&remote),
+            config_direct_preset_id: LEAVE_PRESET_ID,
+            disable_guards: true,
+            ..Default::default()
+        })
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+    };
+
+    let off = build("0", "0", "0");
+    assert!(
+        !off.contains("BIANCA ASIDE"),
+        "aside rules must stay out when the toggle is off"
+    );
+    assert!(!off.contains("bianca-aside"));
+    assert!(
+        !off.contains("stopped pretending"),
+        "past asides must not reach the model"
+    );
+    assert!(off.contains("The rain stopped."));
+
+    let every_turn = build("1", "0", "0");
+    assert!(every_turn.contains("[LEAVE BIANCA ASIDE — SANCTIONED MID-PROSE DESK MONOLOGUE]"));
+    assert!(every_turn.contains("Exactly one aside in every narrative turn."));
+    assert!(!every_turn.contains("At most one aside"));
+    assert!(every_turn.contains("- BIANCA ASIDE LOCK (08-D): Exactly one `<bianca-aside>` block"));
+    assert!(every_turn.contains("(Sole exception: the single marked `<bianca-aside>` block"));
+    assert!(every_turn.contains("Sole exception: the single 08-D `<bianca-aside>` block"));
+    assert!(!every_turn.contains("stopped pretending"));
+
+    let occasional = build("2", "0", "0");
+    assert!(occasional.contains("At most one aside, and only on turns"));
+    assert!(occasional.contains("- BIANCA ASIDE LOCK (08-D): At most one (only on a real shift"));
+    assert!(!occasional.contains("Exactly one aside in every narrative turn."));
+
+    for lang in ["1", "2"] {
+        let foreign = build("1", lang, "0");
+        assert!(foreign.contains("[LEAVE BIANCA ASIDE"));
+        assert!(
+            !foreign
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "EN/JP aside prompt leaked Hangul for lang={lang}"
+        );
+    }
+
+    let ooc = build("1", "0", "1");
+    assert!(
+        !ooc.contains("BIANCA ASIDE"),
+        "OOC mode must not ask for an aside"
+    );
 }

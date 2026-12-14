@@ -12,6 +12,7 @@ impl ModuleAdapter {
         base_snap: &Value,
         messages: Option<&[Value]>,
         persona_name_opt: Option<&str>,
+        toggle_overrides: Option<&HashMap<String, String>>,
     ) -> Option<DisplayLuaResult> {
         let _pass_guard = self.display_pass_lock.lock().await;
         if !self.host.is_rpc_connected().await
@@ -475,10 +476,11 @@ impl ModuleAdapter {
             let msg_index = m.get("index").and_then(Value::as_i64).unwrap_or(0);
             let role = m.get("role").and_then(Value::as_str).unwrap_or("char");
             let chat_id = m.get("chatId").and_then(Value::as_str).unwrap_or("");
+            let (shielded_source, shielded_blocks) = shield_thought_blocks(&source);
             let transformed_val = self
                 .run_edit_phase(
                     "editDisplay",
-                    Value::String(source.clone()),
+                    Value::String(shielded_source.clone()),
                     json!({ "index": msg_index, "role": role, "chatId": chat_id }),
                     true,
                 )
@@ -486,7 +488,7 @@ impl ModuleAdapter {
             let Some(transformed) = transformed_val.as_str() else {
                 continue;
             };
-            if transformed == source {
+            if transformed == shielded_source {
                 continue;
             }
             let mut final_html = if raw_opt.is_some_and(|s| !s.is_empty()) {
@@ -509,9 +511,20 @@ impl ModuleAdapter {
             } else {
                 transformed.to_string()
             };
+            for (token, raw_block) in &shielded_blocks {
+                final_html = final_html.replace(token, raw_block);
+            }
             {
-                let ctx = self.active_ctx.lock().expect("active_ctx lock");
-                final_html = apply_leave_preset_display_compat(&final_html, &ctx.global_vars);
+                let mut merged_vars = {
+                    let ctx = self.active_ctx.lock().expect("active_ctx lock");
+                    ctx.global_vars.clone()
+                };
+                if let Some(overrides) = toggle_overrides {
+                    for (k, v) in overrides {
+                        merged_vars.insert(k.clone(), v.clone());
+                    }
+                }
+                final_html = apply_leave_preset_display_compat(&final_html, &merged_vars);
             }
             let existing_html = m.get("html").and_then(Value::as_str).unwrap_or("");
             if final_html != existing_html {

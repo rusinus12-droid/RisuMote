@@ -93,7 +93,7 @@ impl PresetStore {
             .get("name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Leave — Wandering Librarian Engine r2")
+            .unwrap_or("Leave — Bianca Author Engine r5")
             .to_string();
         let toggle_syntax = parsed
             .get("customPromptTemplateToggle")
@@ -162,6 +162,7 @@ impl PresetStore {
             out.push(json!({
                 "id": "bundled:leave",
                 "name": format!("🍃 {} (내장 .risup)", leave.preset.name),
+                "rawName": leave.preset.name,
                 "kind": "bundled",
                 "templateCount": leave.preset.prompt_template.len(),
                 "hasToggles": !leave.preset.toggle_syntax.is_empty(),

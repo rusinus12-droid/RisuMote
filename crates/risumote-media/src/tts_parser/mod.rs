@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn clean_text_for_tts_strips_thinking_status_and_ooc_blocks() {
-        let raw = "<thinking>내부 생각입니다</thinking>\n<statusdata>HP: 100</statusdata>\n<ooc>OOC 메모</ooc>\n안녕!";
+        let raw = "<thinking>내부 생각입니다</thinking>\n<statusdata>HP: 100</statusdata>\n<ooc>OOC 메모</ooc>\n<bianca-aside>비어 있으므로 가득하다.</bianca-aside>\n안녕!";
         assert_eq!(clean_text_for_tts(raw, ""), "안녕!");
     }
 }

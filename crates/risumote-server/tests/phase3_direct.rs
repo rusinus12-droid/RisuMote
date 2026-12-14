@@ -141,6 +141,7 @@ async fn presets_leave_custom_upload_switch_and_delete() {
     assert_eq!(leave_res.status(), 200);
     let leave_json: Value = leave_res.json().await.unwrap();
     assert_eq!(leave_json["ok"], true);
+    assert_eq!(leave_json["name"], "Leave — Bianca Author Engine r5");
     assert_eq!(leave_json["filename"], "Leave_RisuAI_Preset.risup");
     assert_eq!(leave_json["hasGuide"], true);
 
@@ -161,7 +162,9 @@ async fn presets_leave_custom_upload_switch_and_delete() {
         .await
         .unwrap();
     assert_eq!(guide_res.status(), 200);
-    assert!(guide_res.text().await.unwrap().contains("Leave(리브)"));
+    let guide_html = guide_res.text().await.unwrap();
+    assert!(guide_html.contains("Bianca"));
+    assert!(guide_html.contains("Leave r5"));
 
     let direct_list: Value = client
         .get(format!("{base_repo}/api/presets/direct"))
@@ -172,11 +175,13 @@ async fn presets_leave_custom_upload_switch_and_delete() {
         .json()
         .await
         .unwrap();
-    assert!(direct_list["presets"]
+    let bundled_entry = direct_list["presets"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|p| p["id"] == "bundled:leave"));
+        .find(|p| p["id"] == "bundled:leave")
+        .expect("bundled:leave preset entry");
+    assert_eq!(bundled_entry["rawName"], leave_json["name"]);
 
     h1.abort();
 
@@ -220,7 +225,7 @@ async fn presets_leave_custom_upload_switch_and_delete() {
     assert_eq!(leave_entries[0]["id"], "preset-leave-r2");
     assert_eq!(
         leave_entries[0]["name"],
-        "🍃 Leave — Wandering Librarian Engine r2"
+        format!("🍃 {}", leave_json["name"].as_str().unwrap())
     );
     hm.abort();
 

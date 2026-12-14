@@ -37,7 +37,7 @@ fn re_details() -> &'static Regex {
 }
 fn re_non_spoken() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::with_flags(r"<(?:thinking|thoughts?|think|statusdata|ooc)\b[^>]*>[\s\S]*?</(?:thinking|thoughts?|think|statusdata|ooc)>", "i").expect("re"))
+    RE.get_or_init(|| Regex::with_flags(r"<(?:thinking|thoughts?|think|statusdata|ooc|bianca-aside)\b[^>]*>[\s\S]*?</(?:thinking|thoughts?|think|statusdata|ooc|bianca-aside)>", "i").expect("re"))
 }
 fn re_inlay() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

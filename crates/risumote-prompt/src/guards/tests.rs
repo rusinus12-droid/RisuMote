@@ -995,7 +995,7 @@ fn reconcile_leave_hayaku_footer_omits_statusdata_when_lib_backend_disables_leav
         ..Default::default()
     };
     let mut remote = BTreeMap::new();
-    remote.insert("toggle_memory_backend".to_string(), "3".to_string());
+    remote.insert("toggle_memory_backend".to_string(), "4".to_string());
     let mut built = build_direct_prompt_messages(&DirectPromptInput {
         preset: Some(&preset),
         snap: Some(&snap),
@@ -1007,7 +1007,7 @@ fn reconcile_leave_hayaku_footer_omits_statusdata_when_lib_backend_disables_leav
     });
     assert!(
         !has_active_status_data_contract(&built),
-        "LIB Legacy backend (3) must disable Leave <statusdata> contract"
+        "LIB Legacy backend (4) must disable Leave <statusdata> contract"
     );
     built.push(PromptMessage {
         role: "system".to_string(),
@@ -1265,6 +1265,7 @@ fn reconcile_leave_infers_arbitrary_inline_tags_by_role_not_tag_name() {
     );
     let final_lock = &out[3].content;
     assert!(final_lock.contains("INLINE VISUAL BEAT PLACEMENT LOCK"));
+    assert!(final_lock.contains("copying registered asset names verbatim"));
     assert!(final_lock.contains("`<aurora_canvas ...>`"));
     assert!(!final_lock.contains("aurora_ledger"));
 }
@@ -2205,4 +2206,259 @@ fn audits_rp_possessive_body_part_disengagement_without_npc_false_positives() {
         "Unauthored dialogue alongside physical action must still flag rp_impersonation: {:?}",
         unauthored_talk.issues
     );
+}
+
+#[test]
+fn two_pass_enforces_english_and_japanese_output_locks_without_korean_bans() {
+    use crate::builder::{build_direct_prompt_messages, LEAVE_PRESET_ID};
+    use crate::types::{CharContext, DirectPromptInput, PromptSnapshot};
+    use risumote_core::risup::decode_risup_preset;
+    use std::path::PathBuf;
+
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../prompt/Leave_RisuAI_Preset.risup");
+    let raw_bytes = std::fs::read(&path).expect("Leave_RisuAI_Preset.risup present");
+    let decoded = decode_risup_preset(&raw_bytes).expect("decode leave preset");
+    let mut preset: PresetData = serde_json::from_value(decoded).expect("deserialize leave preset");
+    preset.id = LEAVE_PRESET_ID.to_string();
+
+    let snap = PromptSnapshot {
+        char_index: Some(0),
+        char_name: "Alice".to_string(),
+        char_context: Some(CharContext {
+            name: "Alice".into(),
+            desc: "Quiet pianist.".into(),
+            persona_name: "Minho".into(),
+            persona_prompt: "Friendly neighbor.".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    for (lang, p1_lock, p1_recency, p2_lock) in [
+        (
+            "1",
+            "OUTPUT LANGUAGE LOCK (ENGLISH ONLY — OVERRIDES CARD/HISTORY/INPUT):",
+            "[OUTPUT LANGUAGE LOCK — ENGLISH ONLY]",
+            "MANDATORY OUTPUT LANGUAGE LOCK (ENGLISH ONLY — OVERRIDE):",
+        ),
+        (
+            "2",
+            "OUTPUT LANGUAGE LOCK (JAPANESE / 日本語 ONLY — OVERRIDES CARD/HISTORY/INPUT):",
+            "[OUTPUT LANGUAGE LOCK — JAPANESE (日本語) ONLY]",
+            "MANDATORY OUTPUT LANGUAGE LOCK (JAPANESE / 日本語 ONLY — OVERRIDE):",
+        ),
+    ] {
+        let mut remote = BTreeMap::new();
+        remote.insert("toggle_output_lang".to_string(), lang.to_string());
+        remote.insert("toggle_nsfw_mode".to_string(), "3".to_string());
+        remote.insert("toggle_writing_mode".to_string(), "1".to_string());
+
+        let built = build_direct_prompt_messages(&DirectPromptInput {
+            preset: Some(&preset),
+            snap: Some(&snap),
+            history_messages: &[],
+            user_text: "Open the door.",
+            staged_user_chat_id: "u1",
+            remote_toggle_values: Some(&remote),
+            config_direct_preset_id: LEAVE_PRESET_ID,
+            ..Default::default()
+        });
+
+        let p1 = build_two_pass_draft_messages(&TwoPassDraftInput {
+            built_messages: &built,
+            history_messages: &[],
+            terminal_tail: "",
+            user_text: "Open the door.",
+            char_name: "Alice",
+            persona_name: "Minho",
+            is_rp_mode: Some(false),
+            intimate_asset_mode: false,
+            expect_status_data: Some(true),
+        });
+        let p1_sys = p1
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(p1_sys.contains(p1_lock), "Pass 1 missing {p1_lock}");
+        assert!(p1_sys.contains(p1_recency), "Pass 1 missing {p1_recency}");
+        assert!(p1_sys.contains("NARRATION-DIALOGUE SEPARATION"));
+        assert!(p1_sys.contains("WARMTH FIREWALL"));
+        assert!(!p1_sys.contains("leaked English words"));
+        assert!(!p1_sys.contains("inside Korean narration"));
+        assert!(
+            !p1_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "Pass 1 leaked Hangul for lang={lang}"
+        );
+
+        let p2 = append_two_pass_polish_directive(
+            &built,
+            "Candidate scene draft.",
+            "",
+            None,
+            Some(true),
+            false,
+            Some(false),
+        );
+        let p2_sys = p2.last().expect("Pass 2 polish message").content.as_str();
+        assert!(p2_sys.contains(p2_lock), "Pass 2 missing {p2_lock}");
+        assert!(p2_sys.contains("own standalone paragraph line separated by a blank line"));
+        assert!(p2_sys.contains("prickly/sarcastic fragments"));
+        assert!(!p2_sys.contains("leaked into Korean narration"));
+        assert!(
+            !p2_sys
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+            "Pass 2 leaked Hangul for lang={lang}"
+        );
+    }
+
+    // Korean mode keeps Korean purity rule
+    let mut ko_remote = BTreeMap::new();
+    ko_remote.insert("toggle_output_lang".to_string(), "0".to_string());
+    let ko_built = build_direct_prompt_messages(&DirectPromptInput {
+        preset: Some(&preset),
+        snap: Some(&snap),
+        history_messages: &[],
+        user_text: "문을 열었다.",
+        staged_user_chat_id: "u1",
+        remote_toggle_values: Some(&ko_remote),
+        config_direct_preset_id: LEAVE_PRESET_ID,
+        ..Default::default()
+    });
+    let ko_p2 = append_two_pass_polish_directive(
+        &ko_built,
+        "초안 본문.",
+        "",
+        None,
+        Some(true),
+        true,
+        Some(false),
+    );
+    let ko_p2_sys = &ko_p2.last().expect("KO Pass 2").content;
+    assert!(ko_p2_sys.contains("leaked into Korean narration"));
+}
+
+#[test]
+fn audits_registered_asset_names_in_every_mode_and_keeps_unquoted_multiword_names_whole() {
+    let registered: Vec<String> = [
+        "Yebin.happy tears",
+        "Yebin.looking away shyly",
+        "Yebin.paizuri",
+        "Yebin.paizuri cum shot",
+        "Yebin.missionary position",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let prose = "예빈은 창가에 기대어 한참 동안 말이 없었다. 손끝으로 머그잔 가장자리를 천천히 문지르던 그녀가 마침내 고개를 들었다.";
+    let invalid_tag_messages = |tag: &str, intimate: bool| -> Vec<String> {
+        let draft = format!("{prose}\n\n{tag}\n\n{prose}");
+        audit_draft_with_deterministic_guards(
+            &draft,
+            &DeterministicAuditOptions {
+                prev_assistant_text: "",
+                user_text: "",
+                persona_name: "민수",
+                is_rp_mode: true,
+                is_novel_mode: false,
+                intimate_asset_mode: intimate,
+                registered_assets: Some(&registered),
+            },
+        )
+        .issues
+        .into_iter()
+        .filter(|i| i.code == "asset_invalid_tag")
+        .map(|i| i.message)
+        .collect()
+    };
+
+    // Exact registered multi-word names pass in every tag syntax, SFW and intimate alike.
+    for intimate in [false, true] {
+        for tag in [
+            "<img=\"Yebin.happy tears\">",
+            "<img='Yebin.happy tears'>",
+            "<img=Yebin.happy tears>",
+            "<img=Yebin.looking away shyly />",
+            "{{img::Yebin.looking away shyly}}",
+            "<img src=\"{{raw::Yebin.happy tears}}\">",
+            "<img=\"yebin.Happy Tears.png\">",
+            "<img src=\"https://example.com/a b.png\">",
+        ] {
+            let msgs = invalid_tag_messages(tag, intimate);
+            assert!(
+                msgs.is_empty(),
+                "{tag} (intimate={intimate}) must pass: {msgs:?}"
+            );
+        }
+    }
+
+    // Near-miss or invented names are flagged even while the intimate asset mode is off.
+    let msgs = invalid_tag_messages("<img=\"Yebin.happy  tears\">", false);
+    assert!(
+        msgs.iter().any(|m| m.contains("-> \"Yebin.happy tears\"")),
+        "{msgs:?}"
+    );
+    let msgs = invalid_tag_messages("<img=Yebin.paizuri 2>", false);
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("\"Yebin.paizuri 2\" -> \"Yebin.paizuri\"")),
+        "{msgs:?}"
+    );
+    assert!(!invalid_tag_messages("<img=\"Yebin.happy_tears\">", false).is_empty());
+    assert!(!invalid_tag_messages("{{img::happy tears}}", false).is_empty());
+}
+
+#[test]
+fn bianca_aside_is_dropped_from_history_and_audits_but_kept_for_language_and_polish() {
+    let aside = "<bianca-aside>\n찻잔이 비었다는 건, 엄밀히 말해 찻잔이 가장 가득한 순간이라는 뜻이다.\n</bianca-aside>";
+    let reply = format!("유리가 찻잔을 내려놓았다.\n\n{aside}\n\n창밖으로 비가 그쳤다.");
+
+    // History and prose audits drop the aside and close the paragraph gap.
+    assert_eq!(
+        crate::ooc::strip_reasoning_tags_from_history(&reply),
+        "유리가 찻잔을 내려놓았다.\n\n창밖으로 비가 그쳤다."
+    );
+    let visible = strip_aux_blocks_from_prose(&reply);
+    assert!(!visible.contains("찻잔이 비었다는"), "{visible}");
+    assert!(visible.contains("창밖으로 비가 그쳤다."));
+
+    // Language purity still reads the aside text, so leaks inside it are caught.
+    let leaky = reply.replace("엄밀히 말해", "technically");
+    let leaks = detect_foreign_language_leaks_in_korean_prose(&leaky, "", "유리", "민호", &[]);
+    assert!(
+        leaks.all_leaks.iter().any(|l| l.contains("technically")),
+        "{:?}",
+        leaks.all_leaks
+    );
+    let repair = build_two_pass_foreign_leak_repair_messages(&leaky, &leaks.all_leaks);
+    assert!(repair[0]
+        .content
+        .contains("Keep any `<bianca-aside>` desk-monologue block"));
+
+    // Pass 2 keeps the aside's deliberate nonsense only when the draft actually has one.
+    let base = vec![PromptMessage::new("system", "Write the scene.")];
+    let with_aside =
+        append_two_pass_polish_directive(&base, &reply, "", None, Some(false), true, Some(true));
+    let last = &with_aside.last().expect("polish msg").content;
+    assert!(last.contains("BIANCA ASIDE PRESERVATION"));
+    assert!(last.contains("exempt it from collocation/semantic-sanity"));
+    let without_aside = append_two_pass_polish_directive(
+        &base,
+        "유리가 찻잔을 내려놓았다.",
+        "",
+        None,
+        Some(false),
+        true,
+        Some(true),
+    );
+    assert!(!without_aside
+        .last()
+        .expect("polish msg")
+        .content
+        .contains("BIANCA ASIDE PRESERVATION"));
 }

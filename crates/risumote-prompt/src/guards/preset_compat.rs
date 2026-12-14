@@ -154,7 +154,7 @@ pub fn reconcile_leave_hayaku_footer_contract(messages: &[PromptMessage]) -> Vec
         String::new()
     };
     let universal_inline_lock = format!(
-        "- INLINE VISUAL BEAT PLACEMENT LOCK: Judge every card/lorebook directive strictly by its ROLE, never by tag name or syntax: (a) directives that depict in-story visuals, expressions, outfits, scenes, or illustrations{active_tag_hint} MUST be woven on their own lines THROUGHOUT Step 1 prose right after the paragraphs where the character's expression, gaze, posture, or action shifts (honoring the card's exact syntax and count rules — across a multi-beat scene without a stricter cap, weave 2–3 varied visual beats rather than lumping 1 at the end, even if prior turns had zero); (b) directives that record end-of-turn state/summary belong in Step 3 AFTER `</statusdata>`. NEVER defer in-story visual directives to the footer after `<statusdata>`."
+        "- INLINE VISUAL BEAT PLACEMENT LOCK: Judge every card/lorebook directive strictly by its ROLE, never by tag name or syntax: (a) directives that depict in-story visuals, expressions, outfits, scenes, or illustrations{active_tag_hint} MUST be woven on their own lines THROUGHOUT Step 1 prose right after the paragraphs where the character's expression, gaze, posture, or action shifts (honoring the card's exact syntax and count rules and copying registered asset names verbatim — across a multi-beat scene without a stricter cap, weave 2–3 varied visual beats rather than lumping 1 at the end, even if prior turns had zero); (b) directives that record end-of-turn state/summary belong in Step 3 AFTER `</statusdata>`. NEVER defer in-story visual directives to the footer after `<statusdata>`."
     );
 
     let step1_re = Regex::new(r"- STEP 1 — IN-WORLD PROSE FIRST:[^\n]*").expect("re");
@@ -308,15 +308,15 @@ pub(crate) fn detect_active_prose_tone_guidance(messages: &[PromptMessage]) -> &
         }
     }
     if joined.contains("[PROSE VOICE PRIORITY") {
-        "Preserve the active BIANCA narration register (clean sentence landings, dry economy, zero greeting-card padding) while keeping each character's own card-defined spoken voice, register, warmth, and scene emotion intact."
+        "Preserve the active BIANCA narration register (supple, observant, human-textured prose with clean sentence landings and natural cadence variation responsive to each scene's emotional temperature — never stiff hardboiled chop or greeting-card padding) while keeping every spoken dialogue line on its own standalone paragraph separated by a blank line from narration, and keeping each character's own card-defined spoken voice, courtesy/polite register, warmth, and scene emotion intact."
     } else if joined.contains("[LEAVE PROSE TONE — BRISK WEB-NOVEL]") {
-        "Preserve the active Brisk Web-Novel narration tone (frequent 1–3 sentence paragraphs, standalone turning lines, crisp active verbs) without stretching it back into dense literary paragraphs, while keeping each character's own spoken voice intact."
+        "Preserve the active Brisk Web-Novel narration tone (frequent 1–3 sentence paragraphs, standalone dialogue and turning lines separated by blank lines, crisp active verbs) without stretching it back into dense literary paragraphs, while keeping each character's own spoken voice and warmth intact."
     } else if joined.contains("[LEAVE PROSE TONE — SENSORY & LYRICAL LITERARY]") {
-        "Preserve the active Sensory & Lyrical Literary narration tone (cohesive flowing paragraphs, tactile atmosphere, quiet interior resonance without flat emotion labels or psycho-translation formulas) while keeping each character's own spoken voice intact."
+        "Preserve the active Sensory & Lyrical Literary narration tone (cohesive flowing narration paragraphs, tactile atmosphere, quiet interior resonance without flat emotion labels or psycho-translation formulas) while keeping every spoken dialogue line cleanly separated on its own paragraph and keeping each character's own spoken voice and warmth intact."
     } else if joined.contains("[LEAVE PROSE TONE — DRY & HARDBOILED RESTRAINT]") {
-        "Preserve the active Dry & Hardboiled Restraint narration tone (plain economical facts and omitted ornament in narration) while keeping each character's own spoken voice, warmth, or register inside dialogue quotes intact."
+        "Preserve the active Dry & Hardboiled Restraint narration tone (plain economical facts and omitted ornament in narration without turning restraint into emotional coldness) while keeping every spoken dialogue line separated onto its own paragraph and keeping each character's own spoken voice, politeness, warmth, or register inside dialogue quotes intact."
     } else if joined.contains("[LEAVE PROSE TONE — LIVELY LIGHT-NOVEL]") {
-        "Preserve the active Lively Light-Novel tone (buoyant, character-centric tempo and snappy two-beat spoken exchanges) without bogging it down into heavy prose blocks, weaving brief physical grounding before 3+ consecutive bare quotes."
+        "Preserve the active Lively Light-Novel tone (buoyant, character-centric tempo and snappy two-beat spoken exchanges with standalone dialogue paragraph breaks) without bogging it down into heavy prose blocks, weaving brief physical grounding before 3+ consecutive bare quotes."
     } else {
         "Preserve the active character card and lorebook's own narration style, POV, pronoun constraints (including avoiding third-person pronouns when specified), sentence cadence, and numeral style as top prose authority."
     }

@@ -125,7 +125,32 @@ pub fn strip_reasoning_tags_from_history(text: &str) -> String {
     let re2 = Regex::with_flags(r"<Thoughts>[\s\S]*?</Thoughts>", "i").expect("re");
     let s = regex_replace_all(&re1, text, "");
     let s = regex_replace_all(&re2, &s, "");
+    let s = strip_bianca_aside_blocks(&s);
     s.trim_start().to_string()
+}
+
+/// Leave `<bianca-aside>` block: Bianca's toggled mid-prose desk monologue. It is author
+/// marginalia, never canon, so history, lore scans, and prose audits drop it.
+const BIANCA_ASIDE_BLOCK_PATTERN: &str =
+    r"(?:\r?\n)*[ \t]*<bianca-aside\b[^>]*>[\s\S]*?</bianca-aside>[ \t]*(?:\r?\n)*";
+
+/// Removes Leave `<bianca-aside>` desk-monologue blocks, closing the paragraph gap they leave.
+pub fn strip_bianca_aside_blocks(text: &str) -> String {
+    if !text.to_ascii_lowercase().contains("<bianca-aside") {
+        return text.to_string();
+    }
+    let re = Regex::with_flags(BIANCA_ASIDE_BLOCK_PATTERN, "i").expect("re");
+    regex_replace_all(&re, text, "\n\n")
+}
+
+/// Drops only the `<bianca-aside>` wrapper tags and keeps the monologue text, so checks that
+/// must still read it (language purity) see it as ordinary prose.
+pub fn unwrap_bianca_aside_tags(text: &str) -> String {
+    if !text.to_ascii_lowercase().contains("<bianca-aside") {
+        return text.to_string();
+    }
+    let re = Regex::with_flags(r"</?bianca-aside\b[^>]*>", "i").expect("re");
+    regex_replace_all(&re, text, "\n\n")
 }
 
 pub(crate) fn is_emoji_status_bracket_line(trimmed: &str) -> bool {
@@ -138,7 +163,8 @@ pub(crate) fn is_emoji_status_bracket_line(trimmed: &str) -> bool {
     STATUS_EMOJIS.iter().any(|em| rest.starts_with(em))
 }
 
-/// Strips thinking tags, `<statusdata>`, `<ooc>`, Hayaku/Araya packets, `◈CG` blocks, and status lines.
+/// Strips thinking tags, `<statusdata>`, `<ooc>`, `<bianca-aside>`, Hayaku/Araya packets,
+/// `◈CG` blocks, and status lines.
 pub fn strip_aux_blocks_from_prose(text: &str) -> String {
     let re1 = Regex::with_flags(r"<thinking>[\s\S]*?</thinking>", "i").expect("re");
     let re2 = Regex::with_flags(r"<Thoughts>[\s\S]*?</Thoughts>", "i").expect("re");
@@ -161,6 +187,7 @@ pub fn strip_aux_blocks_from_prose(text: &str) -> String {
     let s = regex_replace_all(&re2, &s, "");
     let s = regex_replace_all(&re_status, &s, "");
     let s = regex_replace_all(&re_ooc, &s, "");
+    let s = strip_bianca_aside_blocks(&s);
     let s = regex_replace_all(&re_hayaku, &s, "");
     let s = regex_replace_all(&re_araya, &s, "");
     let s = regex_replace_all(&re_cg, &s, "");

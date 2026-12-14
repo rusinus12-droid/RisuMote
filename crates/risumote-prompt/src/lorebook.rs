@@ -383,7 +383,8 @@ pub(crate) fn regex_replace_all(re: &Regex, input: &str, replacement: &str) -> S
     out
 }
 
-/// Strips `<statusdata>`, `<ooc>`, Hayaku/Araya packets, and reasoning blocks before lore scan.
+/// Strips `<statusdata>`, `<ooc>`, `<bianca-aside>`, Hayaku/Araya packets, and reasoning blocks
+/// before lore scan.
 pub fn strip_aux_blocks_for_lore_scan(text: &str) -> String {
     let re_status =
         Regex::with_flags(r"<statusdata\b[^>]*>[\s\S]*?(?:</statusdata>|$)", "i").expect("re");
@@ -414,6 +415,7 @@ pub fn strip_aux_blocks_for_lore_scan(text: &str) -> String {
     let s = regex_replace_all(&re_hayaku_comment, &s, "");
     let s = regex_replace_all(&re_hayaku_bare, &s, "");
     let s = regex_replace_all(&re_araya, &s, "");
+    let s = crate::ooc::strip_bianca_aside_blocks(&s);
     regex_replace_all(&re_think, &s, "")
 }
 

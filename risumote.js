@@ -2468,8 +2468,187 @@
             return out;
         }
 
+        function findOpenThoughtSpans(input) {
+            const openRe = /<(thinking|thoughts?|think|reasoning)\b([^>]*)>/gi;
+            const spans = [];
+            let cursor = 0;
+            while (cursor < input.length) {
+                openRe.lastIndex = cursor;
+                const m = openRe.exec(input);
+                if (!m) break;
+                const openStart = m.index;
+                const openEnd = openRe.lastIndex;
+                if ((m[2] || '').trimEnd().endsWith('/')) {
+                    cursor = openEnd;
+                    continue;
+                }
+                const tag = m[1].toLowerCase();
+                const tokRe = new RegExp(`<(\\/)?${tag}\\b([^>]*)>`, 'gi');
+                tokRe.lastIndex = openEnd;
+                const tokens = [];
+                let tm;
+                while ((tm = tokRe.exec(input)) !== null) {
+                    const isClose = Boolean(tm[1]);
+                    const rest = tm[2] || '';
+                    if (isClose) {
+                        if (rest.trim()) continue;
+                    } else if (rest.trimEnd().endsWith('/')) {
+                        continue;
+                    }
+                    tokens.push({ start: tm.index, end: tokRe.lastIndex, isClose });
+                }
+                const canClose = (fromIdx, initDepth) => {
+                    let d = initDepth;
+                    for (let i = fromIdx; i < tokens.length; i++) {
+                        d += tokens[i].isClose ? -1 : 1;
+                        if (d === 0) return true;
+                    }
+                    return false;
+                };
+                let depth = 1;
+                let innerEnd = input.length;
+                let closeEnd = input.length;
+                for (let ti = 0; ti < tokens.length; ti++) {
+                    const tok = tokens[ti];
+                    if (tok.isClose) {
+                        depth -= 1;
+                        if (depth === 0) {
+                            innerEnd = tok.start;
+                            closeEnd = tok.end;
+                            while (ti + 1 < tokens.length && tokens[ti + 1].isClose) {
+                                ti += 1;
+                                innerEnd = tokens[ti].start;
+                                closeEnd = tokens[ti].end;
+                            }
+                            break;
+                        }
+                    } else if (canClose(ti + 1, depth + 1)) {
+                        depth += 1;
+                    }
+                }
+                let outerEnd = closeEnd;
+                while (outerEnd < input.length && /\s/.test(input[outerEnd])) outerEnd++;
+                spans.push({ outerStart: openStart, innerStart: openEnd, innerEnd, outerEnd });
+                cursor = Math.max(outerEnd, openEnd);
+            }
+            return spans;
+        }
+
+        function findLastOrphanThoughtClose(input, floorIdx = 0) {
+            const closeRe = /<\/(thinking|thoughts?|think|reasoning)\s*>/gi;
+            closeRe.lastIndex = floorIdx;
+            let lastMatch = null;
+            let m;
+            while ((m = closeRe.exec(input)) !== null) {
+                lastMatch = { start: m.index, end: closeRe.lastIndex };
+            }
+            return lastMatch;
+        }
+
+        function uniqueThoughtShieldPrefix(input) {
+            let prefix = '__RS_THOUGHT_SHIELD_';
+            while (input.includes(prefix)) prefix += '_';
+            return prefix;
+        }
+
+        function shieldThoughtBlocks(str) {
+            const input = String(str || '');
+            if (!input.includes('<')) return { text: input, pairs: [] };
+            const spans = findOpenThoughtSpans(input);
+            const prefix = uniqueThoughtShieldPrefix(input);
+            const pairs = [];
+            let pass1 = '';
+            let last = 0;
+            let lastTokenEnd = 0;
+            for (const sp of spans) {
+                if (sp.outerStart < last) continue;
+                pass1 += input.slice(last, sp.outerStart);
+                const token = `${prefix}${pairs.length}__`;
+                pairs.push([token, input.slice(sp.outerStart, sp.outerEnd)]);
+                pass1 += token;
+                lastTokenEnd = pass1.length;
+                last = sp.outerEnd;
+            }
+            pass1 += input.slice(last);
+            const orphan = findLastOrphanThoughtClose(pass1, lastTokenEnd);
+            if (orphan) {
+                let outerEnd = orphan.end;
+                while (outerEnd < pass1.length && /\s/.test(pass1[outerEnd])) outerEnd++;
+                const token = `${prefix}${pairs.length}__`;
+                pairs.push([token, pass1.slice(lastTokenEnd, outerEnd)]);
+                return {
+                    text: pass1.slice(0, lastTokenEnd) + token + pass1.slice(outerEnd),
+                    pairs,
+                };
+            }
+            return { text: pass1, pairs };
+        }
+
+        function stripThoughtBlocks(str) {
+            const input = String(str || '');
+            if (!input.includes('<')) return input;
+            const spans = findOpenThoughtSpans(input);
+            let pass1 = '';
+            let last = 0;
+            for (const sp of spans) {
+                if (sp.outerStart < last) continue;
+                pass1 += input.slice(last, sp.outerStart);
+                last = sp.outerEnd;
+            }
+            pass1 += input.slice(last);
+            const orphan = findLastOrphanThoughtClose(pass1, 0);
+            if (orphan) {
+                let outerEnd = orphan.end;
+                while (outerEnd < pass1.length && /\s/.test(pass1[outerEnd])) outerEnd++;
+                return pass1.slice(outerEnd);
+            }
+            return pass1;
+        }
+
+        function applyThoughtBlocks(str, showThought) {
+            const input = String(str || '');
+            if (!input.includes('<')) return { text: input, shielded: [] };
+            if (!showThought) {
+                return { text: stripThoughtBlocks(input), shielded: [] };
+            }
+            const prefix = uniqueThoughtShieldPrefix(input);
+            const spans = findOpenThoughtSpans(input);
+            const shielded = [];
+            let pass1 = '';
+            let last = 0;
+            let lastTokenEnd = 0;
+            const makeBox = (inner) => `<details class="leave-thought-box"><summary>💭 생각의 사슬</summary><div class="leave-thought-body">${escapeHtml(inner)}</div></details>`;
+            for (const sp of spans) {
+                if (sp.outerStart < last) continue;
+                pass1 += input.slice(last, sp.outerStart);
+                const token = `${prefix}${shielded.length}__`;
+                shielded.push([token, makeBox(input.slice(sp.innerStart, sp.innerEnd))]);
+                pass1 += token;
+                lastTokenEnd = pass1.length;
+                last = sp.outerEnd;
+            }
+            pass1 += input.slice(last);
+            const orphan = findLastOrphanThoughtClose(pass1, lastTokenEnd);
+            if (orphan) {
+                let outerEnd = orphan.end;
+                while (outerEnd < pass1.length && /\s/.test(pass1[outerEnd])) outerEnd++;
+                const token = `${prefix}${shielded.length}__`;
+                shielded.push([token, makeBox(pass1.slice(lastTokenEnd, orphan.start))]);
+                return {
+                    text: pass1.slice(0, lastTokenEnd) + token + pass1.slice(outerEnd),
+                    shielded,
+                };
+            }
+            return { text: pass1, shielded };
+        }
+
         function applyLeavePresetDisplayCompat(str, ctx) {
             let out = String(str || '');
+            const showThought = Boolean(
+                ctx && ctx.globalVars && String(ctx.globalVars.toggle_thought_display || ctx.globalVars.thought_display || '').trim() === '1'
+            );
+            const thoughtRes = applyThoughtBlocks(out, showThought);
+            out = thoughtRes.text;
             const normalizeHudBody = (s) => String(s || '').replace(
                 /(^|\r?\n)([ \t]*[•\-\*][ \t]*)(?:얽결|얼결)([ \t]*[:：])/g,
                 '$1$2억결$3'
@@ -2497,30 +2676,42 @@
             }
             // Leave regex #3: render <ooc> blocks as styled cards
             out = out.replace(/<ooc>([\s\S]*?)<\/ooc>\s*/gi, (_, inner) => `<div class="leave-ooc-card"><div class="leave-ooc-badge">🍃 OOC</div><div style="white-space:pre-line;">${escapeHtml(inner)}</div></div>`);
-            // Leave regex #1: show collapsible thought block when toggle_thought_display === '1'
-            if (ctx && ctx.globalVars && String(ctx.globalVars.toggle_thought_display || '') === '1') {
-                out = out.replace(/<(thinking|thoughts?|think)\b[^>]*>([\s\S]*?)<\/\1>\s*/gi, (_, __, inner) => `<details class="leave-thought-box"><summary>💭 생각의 사슬</summary><div class="leave-thought-body">${escapeHtml(inner)}</div></details>`);
+            // Leave bianca_aside toggle: render <bianca-aside> desk monologue as a margin-note card
+            // (toggle_bianca_aside_display: 0/unset = card, 1 = collapsed card, 2 = hidden)
+            const asideDisplay = ctx && ctx.globalVars
+                ? String(ctx.globalVars.toggle_bianca_aside_display ?? ctx.globalVars.bianca_aside_display ?? '').trim()
+                : '';
+            out = out.replace(/((?:\r?\n)*)[ \t]*<bianca-aside\b[^>]*>\s*([\s\S]*?)\s*<\/bianca-aside>/gi, (_, lead, inner) => asideDisplay === '2'
+                ? ''
+                : asideDisplay === '1'
+                ? `${lead}<details class="leave-aside-card" style="margin:12px 0;padding:10px 16px 10px 18px;border-left:3px solid rgba(196,167,231,.6);border-radius:4px 12px 12px 4px;background:rgba(32,26,46,.9);color:#e4daf0;line-height:1.75;"><summary style="cursor:pointer;color:#c9b0ec;font-size:11.5px;font-weight:800;letter-spacing:.04em;">🪶 비앙카 · 막간 독백 (눌러서 펼치기)</summary><div style="margin-top:8px;font-style:italic;white-space:pre-line;">${escapeHtml(inner)}</div></details>`
+                : `${lead}<div class="leave-aside-card" style="margin:12px 0;padding:12px 16px 12px 18px;border-left:3px solid rgba(196,167,231,.6);border-radius:4px 12px 12px 4px;background:rgba(32,26,46,.9);color:#e4daf0;font-style:italic;line-height:1.75;"><div style="display:inline-flex;align-items:center;gap:6px;margin-bottom:6px;padding:1px 9px;border-radius:999px;background:rgba(110,86,150,.3);border:1px solid rgba(196,167,231,.32);color:#c9b0ec;font-size:11.5px;font-weight:800;font-style:normal;letter-spacing:.04em;">🪶 비앙카 · 막간 독백</div><div style="white-space:pre-line;">${escapeHtml(inner)}</div></div>`);
+            for (const [token, rendered] of thoughtRes.shielded) {
+                out = out.replace(token, () => rendered);
             }
             return out;
         }
 
         function renderRemoteMessage(raw, ctx) {
-            let s = evalCBS(String(raw || ''), ctx);
+            const shielded = shieldThoughtBlocks(String(raw || ''));
+            let s = evalCBS(shielded.text, ctx);
             s = applyDisplayRegexScripts(s, ctx);
             s = evalCBS(s, ctx);
+            for (const [token, rawBlock] of shielded.pairs) {
+                s = s.replace(token, () => rawBlock);
+            }
             s = applyLeavePresetDisplayCompat(s, ctx);
             return s;
         }
 
         function cleanProse(raw) {
             if (!raw) return '';
-            return String(raw)
+            let s = String(raw)
                 .replace(/<!--\s*HAYAKU[\s\S]*?-->/gi, '')
                 .replace(/<!--[\s\S]*?-->/gi, '')
-                .replace(/<details\b[^>]*class="[^"]*\b(?:leave-thought-box|leave-hud-card)\b[^"]*"[^>]*>[\s\S]*?<\/details>/gi, '')
-                .replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, '')
-                .replace(/<think>[\s\S]*?<\/think>/gi, '')
-                .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+                .replace(/<details\b[^>]*class="[^"]*\b(?:leave-thought-box|leave-hud-card)\b[^"]*"[^>]*>[\s\S]*?<\/details>/gi, '');
+            s = stripThoughtBlocks(s);
+            return s
                 .replace(/<statusdata\b[^>]*>[\s\S]*?<\/statusdata>/gi, '')
                 .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
                 .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
@@ -2721,11 +2912,8 @@
         }
 
         function stripDangerousNonHtml(raw) {
-            return String(raw || '')
-                .replace(/<!--[\s\S]*?-->/gi, '')
-                .replace(/<Thoughts>[\s\S]*?<\/Thoughts>/gi, '')
-                .replace(/<think>[\s\S]*?<\/think>/gi, '')
-                .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+            const noComments = String(raw || '').replace(/<!--[\s\S]*?-->/gi, '');
+            return stripThoughtBlocks(noComments)
                 .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
         }
 
@@ -2743,7 +2931,8 @@
             };
 
             // Pass 1: Resolve {{raw/path/img/asset/image/emotion/inlay/inlayed::...}} and <img=...>
-            const macroRe = /<img\s*=\s*(?:"([^"]+)"|'([^']+)'|([^"'\s>]+))\s*\/?>|\{\{(?:(inlay|inlayed)|(img|raw|path|asset|image|emotion))::([^}]+)\}\}/gi;
+            // Unquoted <img=...> runs to the closing '>' so multi-word names (<img=Yebin.happy tears>) stay whole.
+            const macroRe = /<img\s*=\s*(?:"([^"]+)"|'([^']+)'|([^"'>]+?))\s*\/?>|\{\{(?:(inlay|inlayed)|(img|raw|path|asset|image|emotion))::([^}]+)\}\}/gi;
             const macroMatches = [];
             let m;
             while ((m = macroRe.exec(src)) !== null) {
