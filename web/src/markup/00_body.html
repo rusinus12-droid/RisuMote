@@ -180,7 +180,7 @@
       </h3>
       <div class="leave-preset-bar" id="leavePresetBar">
         <div class="leave-preset-info">
-          <b>🍃 Leave · 방랑 사서의 서가 r2</b>
+          <b id="leavePresetBarTitle">🍃 Leave — Bianca Author Engine r5</b>
           <span>내장 AI 프리셋 토글 · RisuAI 임포트 RISUP · 가이드</span>
         </div>
         <div class="leave-preset-btns">
@@ -194,7 +194,7 @@
           원격 프롬으로 등록된 프리셋의 자체 토글은 선택 시 <b>자동 등록·연동</b>됩니다. 수동으로 추가할 때는 아래에 커스텀 토글 텍스트를 붙여넣고 필요 시 부모 원격 프롬을 지정하세요.
         </div>
         <select class="f-inp" id="ptParentPreset" style="margin-bottom:6px;"></select>
-        <input class="f-inp" id="ptName" placeholder="프리셋 이름 (예: Leave · 방랑 사서의 서가 r2)" style="margin-bottom:6px;" />
+        <input class="f-inp" id="ptName" placeholder="프리셋 이름 (예: Leave — Bianca Author Engine r5)" style="margin-bottom:6px;" />
         <textarea class="f-inp" id="ptSyntax" rows="5" placeholder="RisuAI 프리셋의 커스텀 토글 텍스트를 그대로 붙여넣기..."></textarea>
         <div class="btn-row">
           <button class="btn" onclick="savePresetToggle()">저장</button>
@@ -357,9 +357,9 @@
       <div class="mono">http://127.0.0.1:__RS_PORT__/v1/chat/completions</div>
       <div class="mono" style="margin-top:6px;">http://127.0.0.1:__RS_PORT__/v1/embeddings</div>
       <div class="hint">
-        PC RisuAI의 모델(Reverse Proxy / OpenAI 호환) URL을 위 주소로, API 키에 <b>Security Token</b>(로컬 PC 외 원격 프록시 호출 시 필수), 모델 이름에 <code>risumote-router</code>를 지정하면 아래 <b>마루 프로바이더 허브</b>에서 고른 모델과 프롬프트가 실시간 반영됩니다.<br>
+        PC RisuAI의 모델(Reverse Proxy / OpenAI 호환) URL을 위 주소로, API 키에 <b>Security Token</b>(로컬 PC 외 원격 프록시 호출 시 필수), 모델 이름에 <code>risumote-router</code>를 지정하면 아래 <b>마루 프로바이더 허브</b>에서 고른 모델과 프롬프트가 실시간 반영됩니다. 보조 슬롯은 <code>risumote-memory</code> · <code>risumote-emotion</code> · <code>risumote-translate</code> · <code>risumote-otherAx</code> 모델명으로도 직접 호출할 수 있습니다.<br>
         임베딩 프록시(<code>/v1/embeddings</code>, 모델명 <code>risumote-embedding</code>)도 동일한 보안 토큰으로 아래 <b>임베딩 연결</b> 설정을 그대로 공유합니다.<br>
-        모든 원격 모델·보조 모델(<code>otherAx</code>)·Vertex AI·Bedrock·Copilot·캐시 탐정·라우터·릴레이 전환은 마루 프로바이더 허브가 처리합니다.
+        모든 원격 모델·보조 모델 4슬롯(<code>memory</code> · <code>emotion</code> · <code>translate</code> · <code>otherAx</code>)·파라미터 분리·Vertex AI·Bedrock·Copilot·캐시 탐정·라우터·릴레이 전환은 마루 프로바이더 허브와 연동됩니다.
       </div>
     </div>
 
@@ -379,9 +379,42 @@
         <button type="button" class="btn sec" id="maruVaultUnlockBtn">🔓 라이브 GUI에서 금고 잠금 해제</button>
       </div>
       <div style="margin-bottom:10px; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:var(--surface);">
-        <div class="f-label" style="margin:0 0 5px;">🧩 보조 모델 파이프라인 (<code>otherAx</code> · 모듈/플러그인 보조 LLM)</div>
-        <select class="f-inp" id="auxProfileSel" style="min-height:38px;"></select>
-        <div class="hint" style="margin-top:4px;">메인 채팅(<code>model</code>)은 아래 활성 마루 모델을, 모듈(<code>axLLM</code>)·플러그인 보조 호출(<code>otherAx</code>)은 위 보조 모델을 사용합니다.</div>
+        <div class="f-label" style="margin:0 0 8px;">🧩 보조 모델 루트 지정 (RisuAI 호환 4슬롯)</div>
+        <div class="grid-2" style="gap:8px;">
+          <div>
+            <label class="f-label" for="auxRouteMemory" style="margin-top:0;">🧠 장기기억 (<code>memory</code>)</label>
+            <select class="f-inp" id="auxRouteMemory" data-aux-route="memory" style="min-height:36px;"></select>
+          </div>
+          <div>
+            <label class="f-label" for="auxRouteEmotion" style="margin-top:0;">🎭 감정 이미지 (<code>emotion</code>)</label>
+            <select class="f-inp" id="auxRouteEmotion" data-aux-route="emotion" style="min-height:36px;"></select>
+          </div>
+          <div>
+            <label class="f-label" for="auxRouteTranslate" style="margin-top:0;">🌐 번역기 (<code>translate</code>)</label>
+            <select class="f-inp" id="auxRouteTranslate" data-aux-route="translate" style="min-height:36px;"></select>
+          </div>
+          <div>
+            <label class="f-label" for="auxRouteOtherAx" style="margin-top:0;">🧩 기타 (<code>otherAx</code>)</label>
+            <select class="f-inp" id="auxRouteOtherAx" data-aux-route="otherAx" style="min-height:36px;"></select>
+          </div>
+        </div>
+        <div class="hint" style="margin-top:6px;">메인 채팅(<code>model</code>)은 아래 활성 마루 모델을, 장기기억·감정·번역·기타 보조 호출(<code>otherAx</code>)은 각 슬롯의 마루 모델을 사용합니다.</div>
+        <div style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
+          <label class="chk-row" style="padding:4px 0 8px; border-bottom:none;">
+            <span>
+              <b>🎛️ 파라미터 분리 (RisuAI 호환)</b>
+              <div style="font-size:11.5px; color:var(--sub); margin-top:2px;">파라미터 분리 활성화 시 용도별로 마루 모델의 기본 파라미터 대신 지정한 값을 우선 적용합니다.</div>
+            </span>
+            <input type="checkbox" id="sepParamsEnabledChk" />
+          </label>
+          <div id="sepParamsBody" style="display:none; margin-top:4px;">
+            <div id="sepParamsAccordionList" style="display:flex; flex-direction:column; gap:6px;"></div>
+            <div class="btn-row" style="margin-top:8px; align-items:center;">
+              <button type="button" class="btn" id="saveSepParamsBtn">💾 파라미터 분리 저장</button>
+              <span class="hint" style="margin:0;">비워둔 항목은 선택한 마루 모델 기본값을 유지합니다.</span>
+            </div>
+          </div>
+        </div>
       </div>
       <div id="maruModelList" style="display:flex; flex-direction:column; gap:6px; margin-bottom:8px;"></div>
       <div class="hint" id="maruSyncHint">

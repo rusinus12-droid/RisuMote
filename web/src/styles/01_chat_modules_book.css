@@ -413,7 +413,7 @@
   }
   .leave-thought-box summary { cursor:pointer; font-weight:700; color:var(--text); }
   .leave-thought-body { margin-top:8px; white-space:pre-wrap; line-height:1.6; }
-  .rs-bot-html :is(thinking, thoughts, thought, think) { display:none !important; }
+  .rs-bot-html :is(thinking, thoughts, thought, think, reasoning) { display:none !important; }
   .leave-hud-card {
     margin:12px 0 6px; padding:10px 14px; border-radius:12px;
     background:rgba(15,23,42,0.82); border:1px solid rgba(148,163,184,0.28);

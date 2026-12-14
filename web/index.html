@@ -689,7 +689,7 @@
   }
   .leave-thought-box summary { cursor:pointer; font-weight:700; color:var(--text); }
   .leave-thought-body { margin-top:8px; white-space:pre-wrap; line-height:1.6; }
-  .rs-bot-html :is(thinking, thoughts, thought, think) { display:none !important; }
+  .rs-bot-html :is(thinking, thoughts, thought, think, reasoning) { display:none !important; }
   .leave-hud-card {
     margin:12px 0 6px; padding:10px 14px; border-radius:12px;
     background:rgba(15,23,42,0.82); border:1px solid rgba(148,163,184,0.28);
@@ -2287,7 +2287,7 @@
       </h3>
       <div class="leave-preset-bar" id="leavePresetBar">
         <div class="leave-preset-info">
-          <b>🍃 Leave · 방랑 사서의 서가 r2</b>
+          <b id="leavePresetBarTitle">🍃 Leave — Bianca Author Engine r5</b>
           <span>내장 AI 프리셋 토글 · RisuAI 임포트 RISUP · 가이드</span>
         </div>
         <div class="leave-preset-btns">
@@ -2301,7 +2301,7 @@
           원격 프롬으로 등록된 프리셋의 자체 토글은 선택 시 <b>자동 등록·연동</b>됩니다. 수동으로 추가할 때는 아래에 커스텀 토글 텍스트를 붙여넣고 필요 시 부모 원격 프롬을 지정하세요.
         </div>
         <select class="f-inp" id="ptParentPreset" style="margin-bottom:6px;"></select>
-        <input class="f-inp" id="ptName" placeholder="프리셋 이름 (예: Leave · 방랑 사서의 서가 r2)" style="margin-bottom:6px;" />
+        <input class="f-inp" id="ptName" placeholder="프리셋 이름 (예: Leave — Bianca Author Engine r5)" style="margin-bottom:6px;" />
         <textarea class="f-inp" id="ptSyntax" rows="5" placeholder="RisuAI 프리셋의 커스텀 토글 텍스트를 그대로 붙여넣기..."></textarea>
         <div class="btn-row">
           <button class="btn" onclick="savePresetToggle()">저장</button>
@@ -2464,9 +2464,9 @@
       <div class="mono">http://127.0.0.1:__RS_PORT__/v1/chat/completions</div>
       <div class="mono" style="margin-top:6px;">http://127.0.0.1:__RS_PORT__/v1/embeddings</div>
       <div class="hint">
-        PC RisuAI의 모델(Reverse Proxy / OpenAI 호환) URL을 위 주소로, API 키에 <b>Security Token</b>(로컬 PC 외 원격 프록시 호출 시 필수), 모델 이름에 <code>risumote-router</code>를 지정하면 아래 <b>마루 프로바이더 허브</b>에서 고른 모델과 프롬프트가 실시간 반영됩니다.<br>
+        PC RisuAI의 모델(Reverse Proxy / OpenAI 호환) URL을 위 주소로, API 키에 <b>Security Token</b>(로컬 PC 외 원격 프록시 호출 시 필수), 모델 이름에 <code>risumote-router</code>를 지정하면 아래 <b>마루 프로바이더 허브</b>에서 고른 모델과 프롬프트가 실시간 반영됩니다. 보조 슬롯은 <code>risumote-memory</code> · <code>risumote-emotion</code> · <code>risumote-translate</code> · <code>risumote-otherAx</code> 모델명으로도 직접 호출할 수 있습니다.<br>
         임베딩 프록시(<code>/v1/embeddings</code>, 모델명 <code>risumote-embedding</code>)도 동일한 보안 토큰으로 아래 <b>임베딩 연결</b> 설정을 그대로 공유합니다.<br>
-        모든 원격 모델·보조 모델(<code>otherAx</code>)·Vertex AI·Bedrock·Copilot·캐시 탐정·라우터·릴레이 전환은 마루 프로바이더 허브가 처리합니다.
+        모든 원격 모델·보조 모델 4슬롯(<code>memory</code> · <code>emotion</code> · <code>translate</code> · <code>otherAx</code>)·파라미터 분리·Vertex AI·Bedrock·Copilot·캐시 탐정·라우터·릴레이 전환은 마루 프로바이더 허브와 연동됩니다.
       </div>
     </div>
 
@@ -2486,9 +2486,42 @@
         <button type="button" class="btn sec" id="maruVaultUnlockBtn">🔓 라이브 GUI에서 금고 잠금 해제</button>
       </div>
       <div style="margin-bottom:10px; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:var(--surface);">
-        <div class="f-label" style="margin:0 0 5px;">🧩 보조 모델 파이프라인 (<code>otherAx</code> · 모듈/플러그인 보조 LLM)</div>
-        <select class="f-inp" id="auxProfileSel" style="min-height:38px;"></select>
-        <div class="hint" style="margin-top:4px;">메인 채팅(<code>model</code>)은 아래 활성 마루 모델을, 모듈(<code>axLLM</code>)·플러그인 보조 호출(<code>otherAx</code>)은 위 보조 모델을 사용합니다.</div>
+        <div class="f-label" style="margin:0 0 8px;">🧩 보조 모델 루트 지정 (RisuAI 호환 4슬롯)</div>
+        <div class="grid-2" style="gap:8px;">
+          <div>
+            <label class="f-label" for="auxRouteMemory" style="margin-top:0;">🧠 장기기억 (<code>memory</code>)</label>
+            <select class="f-inp" id="auxRouteMemory" data-aux-route="memory" style="min-height:36px;"></select>
+          </div>
+          <div>
+            <label class="f-label" for="auxRouteEmotion" style="margin-top:0;">🎭 감정 이미지 (<code>emotion</code>)</label>
+            <select class="f-inp" id="auxRouteEmotion" data-aux-route="emotion" style="min-height:36px;"></select>
+          </div>
+          <div>
+            <label class="f-label" for="auxRouteTranslate" style="margin-top:0;">🌐 번역기 (<code>translate</code>)</label>
+            <select class="f-inp" id="auxRouteTranslate" data-aux-route="translate" style="min-height:36px;"></select>
+          </div>
+          <div>
+            <label class="f-label" for="auxRouteOtherAx" style="margin-top:0;">🧩 기타 (<code>otherAx</code>)</label>
+            <select class="f-inp" id="auxRouteOtherAx" data-aux-route="otherAx" style="min-height:36px;"></select>
+          </div>
+        </div>
+        <div class="hint" style="margin-top:6px;">메인 채팅(<code>model</code>)은 아래 활성 마루 모델을, 장기기억·감정·번역·기타 보조 호출(<code>otherAx</code>)은 각 슬롯의 마루 모델을 사용합니다.</div>
+        <div style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
+          <label class="chk-row" style="padding:4px 0 8px; border-bottom:none;">
+            <span>
+              <b>🎛️ 파라미터 분리 (RisuAI 호환)</b>
+              <div style="font-size:11.5px; color:var(--sub); margin-top:2px;">파라미터 분리 활성화 시 용도별로 마루 모델의 기본 파라미터 대신 지정한 값을 우선 적용합니다.</div>
+            </span>
+            <input type="checkbox" id="sepParamsEnabledChk" />
+          </label>
+          <div id="sepParamsBody" style="display:none; margin-top:4px;">
+            <div id="sepParamsAccordionList" style="display:flex; flex-direction:column; gap:6px;"></div>
+            <div class="btn-row" style="margin-top:8px; align-items:center;">
+              <button type="button" class="btn" id="saveSepParamsBtn">💾 파라미터 분리 저장</button>
+              <span class="hint" style="margin:0;">비워둔 항목은 선택한 마루 모델 기본값을 유지합니다.</span>
+            </div>
+          </div>
+        </div>
       </div>
       <div id="maruModelList" style="display:flex; flex-direction:column; gap:6px; margin-bottom:8px;"></div>
       <div class="hint" id="maruSyncHint">
@@ -3949,7 +3982,7 @@
       }
       if (ch.nodeType !== 1) continue;
       const tag = (ch.tagName || '').toLowerCase();
-      if (tag === 'script' || tag === 'iframe' || tag === 'object' || tag === 'embed' || tag === 'applet' || tag === 'base' || tag === 'meta' || tag === 'link' || (tag === 'form' && !allowForms && !ch.hasAttribute('risu-form')) || (scopeSel === '.rs-bot-html' && (tag === 'thinking' || tag === 'thoughts' || tag === 'thought' || tag === 'think'))) {
+      if (tag === 'script' || tag === 'iframe' || tag === 'object' || tag === 'embed' || tag === 'applet' || tag === 'base' || tag === 'meta' || tag === 'link' || (tag === 'form' && !allowForms && !ch.hasAttribute('risu-form')) || (scopeSel === '.rs-bot-html' && (tag === 'thinking' || tag === 'thoughts' || tag === 'thought' || tag === 'think' || tag === 'reasoning'))) {
         node.removeChild(ch);
         continue;
       }
@@ -4092,8 +4125,92 @@
     flushBuf();
   }
 
+  function stripThoughtBlocksFromDisplay(str) {
+    const input = String(str || '');
+    if (!input.includes('<')) return input;
+    const openRe = /<(thinking|thoughts?|think|reasoning)\b([^>]*)>/gi;
+    const spans = [];
+    let cursor = 0;
+    while (cursor < input.length) {
+      openRe.lastIndex = cursor;
+      const m = openRe.exec(input);
+      if (!m) break;
+      const openStart = m.index;
+      const openEnd = openRe.lastIndex;
+      if ((m[2] || '').trimEnd().endsWith('/')) {
+        cursor = openEnd;
+        continue;
+      }
+      const tag = m[1].toLowerCase();
+      const tokRe = new RegExp('<(\\/)?' + tag + '\\b([^>]*)>', 'gi');
+      tokRe.lastIndex = openEnd;
+      const tokens = [];
+      let tm;
+      while ((tm = tokRe.exec(input)) !== null) {
+        const isClose = Boolean(tm[1]);
+        const rest = tm[2] || '';
+        if (isClose) {
+          if (rest.trim()) continue;
+        } else if (rest.trimEnd().endsWith('/')) {
+          continue;
+        }
+        tokens.push({ start: tm.index, end: tokRe.lastIndex, isClose });
+      }
+      const canClose = (fromIdx, initDepth) => {
+        let d = initDepth;
+        for (let i = fromIdx; i < tokens.length; i++) {
+          d += tokens[i].isClose ? -1 : 1;
+          if (d === 0) return true;
+        }
+        return false;
+      };
+      let depth = 1;
+      let closeEnd = input.length;
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const tok = tokens[ti];
+        if (tok.isClose) {
+          depth -= 1;
+          if (depth === 0) {
+            closeEnd = tok.end;
+            while (ti + 1 < tokens.length && tokens[ti + 1].isClose) {
+              ti += 1;
+              closeEnd = tokens[ti].end;
+            }
+            break;
+          }
+        } else if (canClose(ti + 1, depth + 1)) {
+          depth += 1;
+        }
+      }
+      let outerEnd = closeEnd;
+      while (outerEnd < input.length && /\s/.test(input[outerEnd])) outerEnd++;
+      spans.push([openStart, outerEnd]);
+      cursor = Math.max(outerEnd, openEnd);
+    }
+    let pass1 = '';
+    let last = 0;
+    for (const [s, e] of spans) {
+      if (s < last) continue;
+      pass1 += input.slice(last, s);
+      last = e;
+    }
+    pass1 += input.slice(last);
+    const closeRe = /<\/(thinking|thoughts?|think|reasoning)\s*>/gi;
+    let lastCloseEnd = -1;
+    let cm;
+    while ((cm = closeRe.exec(pass1)) !== null) {
+      lastCloseEnd = closeRe.lastIndex;
+    }
+    if (lastCloseEnd >= 0) {
+      while (lastCloseEnd < pass1.length && /\s/.test(pass1[lastCloseEnd])) lastCloseEnd++;
+      return pass1.slice(lastCloseEnd);
+    }
+    return pass1;
+  }
+
   function renderBotRichHtml(rawHtml, assetMap, collectedStyles = null) {
-    const cleanedHtml = String(rawHtml || '').replace(/(?:\x60{3}[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*\x60{3})?/gi, '').trimEnd();
+    const noThoughtHtml = stripThoughtBlocksFromDisplay(rawHtml || '');
+    const cleanedHtml = noThoughtHtml.replace(/(?:\x60{3}[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*\x60{3})?/gi, '').trimEnd();
     const withAssets = resolveAssetTokens(cleanedHtml, assetMap);
     if (!withAssets) return '';
     try {
@@ -4451,7 +4568,8 @@
       return safeImgSrc(s);
     };
     const used = new Set();
-    const cleanedText = String(text || '').replace(/(?:\x60{3}[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*\x60{3})?/gi, '').trimEnd();
+    const noThoughtText = stripThoughtBlocksFromDisplay(text || '');
+    const cleanedText = noThoughtText.replace(/(?:\x60{3}[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*\x60{3})?/gi, '').trimEnd();
     let html = esc(cleanedText).replace(/\[\[RSIMG:(\d+)\]\]/g, (_, nStr) => {
       const idx = Number(nStr);
       const src = imgs[idx] ? resolveImg(imgs[idx]) : '';
@@ -9907,6 +10025,40 @@
     toast('프리셋 토글 삭제됨');
   };
 
+  function stripBundledLeaveDecoration(rawName) {
+    return String(rawName || '')
+      .replace(/^🍃\s*/, '')
+      .replace(/\s*\(내장 \.risup\)\s*$/, '')
+      .trim();
+  }
+
+  function resolveBundledLeaveName(overrideName) {
+    const direct = stripBundledLeaveDecoration(overrideName);
+    if (direct) return direct;
+    const dpList = (routerCfg && Array.isArray(routerCfg.directPresets)) ? routerCfg.directPresets : [];
+    const dpEntry = dpList.find((p) => p && p.id === 'bundled:leave');
+    const fromDirect = dpEntry ? stripBundledLeaveDecoration(dpEntry.rawName || dpEntry.name) : '';
+    if (fromDirect) return fromDirect;
+    const ptList = (routerCfg && Array.isArray(routerCfg.presetToggles)) ? routerCfg.presetToggles : [];
+    const ptEntry = ptList.find((p) => p && (
+      p.parentPresetId === 'bundled:leave'
+      || p.id === 'preset-leave-r2'
+      || p.id === 'preset-leave-r1.2'
+      || p.id === 'preset-leave-r1.1'
+    ));
+    const fromToggle = ptEntry ? stripBundledLeaveDecoration(ptEntry.name) : '';
+    if (fromToggle) return fromToggle;
+    return 'Leave — Bianca Author Engine r5';
+  }
+
+  function syncLeavePresetBarMeta(overrideName) {
+    const resolvedName = resolveBundledLeaveName(overrideName);
+    const titleEl = document.getElementById('leavePresetBarTitle');
+    if (titleEl) titleEl.textContent = '🍃 ' + resolvedName;
+    const ptNameEl = document.getElementById('ptName');
+    if (ptNameEl) ptNameEl.placeholder = '프리셋 이름 (예: ' + resolvedName + ')';
+  }
+
   window.installBundledLeaveToggle = async () => {
     try {
       const data = await api('/api/presets/leave');
@@ -9914,10 +10066,11 @@
       if (!routerCfg) routerCfg = await api('/api/router/config');
       if (!Array.isArray(routerCfg.presetToggles)) routerCfg.presetToggles = [];
       const activeDp = (routerCfg && typeof routerCfg.directPresetId === 'string') ? routerCfg.directPresetId : 'bundled:leave';
+      const resolvedName = resolveBundledLeaveName(data.name);
       const entry = {
         id: data.id || 'preset-leave-r2',
         parentPresetId: 'bundled:leave',
-        name: '🍃 ' + (data.name || 'Leave · 방랑 사서의 서가 r2'),
+        name: '🍃 ' + resolvedName,
         enabled: activeDp === 'bundled:leave',
         syntax: data.toggleSyntax,
       };
@@ -9925,8 +10078,9 @@
       if (idx >= 0) routerCfg.presetToggles[idx] = entry;
       else routerCfg.presetToggles.unshift(entry);
       routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify(routerCfg) });
+      syncLeavePresetBarMeta(resolvedName);
       renderCustomToggles(true);
-      toast('🍃 Leave r2 프리셋 토글이 동기화되었습니다');
+      toast('🍃 ' + resolvedName + ' 프리셋 토글이 동기화되었습니다');
     } catch (e) {
       toast('Leave 토글 등록 오류: ' + (e && e.message ? e.message : '실패'));
     }
@@ -10004,6 +10158,7 @@
     const curDirectId = (routerCfg && routerCfg.directPresetId) || 'bundled:leave';
     const leaveBarEl = document.getElementById('leavePresetBar');
     if (leaveBarEl) leaveBarEl.style.display = curDirectId === 'bundled:leave' ? '' : 'none';
+    syncLeavePresetBarMeta();
     const knownCustomToggleIds = new Set(
       ((routerCfg && routerCfg.directPresets) || [])
         .filter((dp) => dp && dp.customId)
@@ -10802,20 +10957,86 @@
       vaultBannerEl.style.display = (maru && maru.vaultLocked) ? 'block' : 'none';
     }
 
-    const auxSel = document.getElementById('auxProfileSel');
-    if (auxSel) {
-      const curAux = typeof routerCfg.auxProfileId === 'string' && routerCfg.auxProfileId ? routerCfg.auxProfileId : 'inherit';
-      let auxHtml = '<option value="inherit">메인 모델과 동일 (기본 · inherit)</option>';
-      auxHtml += enabledMaru.map((m) =>
+    const SEP_SLOTS = [
+      { key: 'memory', label: '장기기억', icon: '🧠', selId: 'auxRouteMemory', allowOtherAx: true },
+      { key: 'emotion', label: '감정 이미지', icon: '🎭', selId: 'auxRouteEmotion', allowOtherAx: true },
+      { key: 'translate', label: '번역기', icon: '🌐', selId: 'auxRouteTranslate', allowOtherAx: true },
+      { key: 'otherAx', label: '기타', icon: '🧩', selId: 'auxRouteOtherAx', allowOtherAx: false },
+    ];
+    const SEP_FIELDS = [
+      { key: 'temperature', label: 'Temperature', step: '0.01', placeholder: '마루 기본값 (예: 0.7)' },
+      { key: 'maxTokens', label: 'Max Tokens', step: '1', placeholder: '마루 기본값 (예: 2048)' },
+      { key: 'topP', label: 'Top P', step: '0.01', placeholder: '마루 기본값 (예: 1.0)' },
+      { key: 'minP', label: 'Min P', step: '0.01', placeholder: '마루 기본값 (예: 0)' },
+      { key: 'topK', label: 'Top K', step: '1', placeholder: '마루 기본값 (예: 40)' },
+      { key: 'frequencyPenalty', label: 'Frequency Penalty', step: '0.01', placeholder: '마루 기본값 (예: 0)' },
+      { key: 'presencePenalty', label: 'Presence Penalty', step: '0.01', placeholder: '마루 기본값 (예: 0)' },
+      { key: 'repetitionPenalty', label: 'Repetition Penalty', step: '0.01', placeholder: '마루 기본값 (예: 1)' },
+    ];
+    const savedSepModels = (routerCfg.separateModels && typeof routerCfg.separateModels === 'object') ? routerCfg.separateModels : {};
+    const fallbackAux = typeof routerCfg.auxProfileId === 'string' && routerCfg.auxProfileId ? routerCfg.auxProfileId : 'inherit';
+
+    SEP_SLOTS.forEach((slot) => {
+      const selEl = document.getElementById(slot.selId);
+      if (!selEl) return;
+      let html = '<option value="inherit">메인 모델과 동일 (기본 · inherit)</option>';
+      if (slot.allowOtherAx) {
+        html += '<option value="otherAx">기타 보조 모델(otherAx) 따르기</option>';
+      }
+      html += enabledMaru.map((m) =>
         '<option value="' + esc(m.id) + '">' + esc('[마루] ' + (m.displayName || m.entryId) + (m.modelId ? ' (' + m.modelId + ')' : '')) + '</option>'
       ).join('');
-      auxHtml += profs.map((p) =>
+      html += profs.map((p) =>
         '<option value="' + esc(p.id) + '">' + esc('[레거시] ' + p.name + ' (' + (p.model || p.providerType) + ')') + '</option>'
       ).join('');
-      auxSel.innerHTML = auxHtml;
-      const validMaru = enabledMaru.some((m) => m.id === curAux);
-      const validLegacy = profs.some((p) => p && p.id === curAux);
-      auxSel.value = (curAux !== 'inherit' && (validMaru || validLegacy)) ? curAux : 'inherit';
+      selEl.innerHTML = html;
+      const rawVal = typeof savedSepModels[slot.key] === 'string' && savedSepModels[slot.key]
+        ? savedSepModels[slot.key]
+        : (slot.key === 'otherAx' ? fallbackAux : 'inherit');
+      const valid = rawVal === 'inherit'
+        || (slot.allowOtherAx && rawVal === 'otherAx')
+        || enabledMaru.some((m) => m.id === rawVal)
+        || profs.some((p) => p && p.id === rawVal);
+      selEl.value = valid ? rawVal : 'inherit';
+    });
+
+    const sepEnabledChk = document.getElementById('sepParamsEnabledChk');
+    const sepBodyEl = document.getElementById('sepParamsBody');
+    const sepListEl = document.getElementById('sepParamsAccordionList');
+    const sepEnabled = Boolean(routerCfg.separateParametersEnabled);
+    if (sepEnabledChk) sepEnabledChk.checked = sepEnabled;
+    if (sepBodyEl) sepBodyEl.style.display = sepEnabled ? 'block' : 'none';
+    if (sepListEl) {
+      const openSlots = new Set(
+        Array.from(sepListEl.querySelectorAll('details[data-sep-details][open]'))
+          .map((d) => d.getAttribute('data-sep-details'))
+      );
+      const sepParams = (routerCfg.separateParameters && typeof routerCfg.separateParameters === 'object')
+        ? routerCfg.separateParameters
+        : {};
+      sepListEl.innerHTML = SEP_SLOTS.map((slot) => {
+        const slotVals = (sepParams[slot.key] && typeof sepParams[slot.key] === 'object') ? sepParams[slot.key] : {};
+        const count = SEP_FIELDS.reduce((acc, f) => (
+          slotVals[f.key] !== undefined && slotVals[f.key] !== null && slotVals[f.key] !== '' ? acc + 1 : acc
+        ), 0);
+        const badgeHtml = count > 0
+          ? '<span class="badge ok" style="margin-left:auto; font-size:11px;">' + count + '개 지정</span>'
+          : '<span class="badge" style="margin-left:auto; font-size:11px;">기본값</span>';
+        const inputsHtml = SEP_FIELDS.map((f) => {
+          const curVal = (slotVals[f.key] !== undefined && slotVals[f.key] !== null) ? String(slotVals[f.key]) : '';
+          return '<div>' +
+            '<label class="f-label" style="margin-top:0; font-size:11.5px;">' + esc(f.label) + '</label>' +
+            '<input type="number" step="' + esc(f.step) + '" class="f-inp" data-sep-slot="' + esc(slot.key) + '" data-sep-field="' + esc(f.key) + '" value="' + esc(curVal) + '" placeholder="' + esc(f.placeholder) + '" style="min-height:32px; font-size:12.5px;" />' +
+          '</div>';
+        }).join('');
+        return '<details data-sep-details="' + esc(slot.key) + '"' + (openSlots.has(slot.key) ? ' open' : '') + ' style="border:1px solid var(--border); border-radius:10px; background:var(--bg); padding:8px 10px;">' +
+          '<summary style="cursor:pointer; display:flex; align-items:center; gap:6px; font-size:13px; font-weight:700; list-style:none;">' +
+            '<span>' + slot.icon + ' ' + esc(slot.label) + ' <span style="font-weight:400; color:var(--sub); font-size:11.5px;">(' + esc(slot.key) + ')</span></span>' +
+            badgeHtml +
+          '</summary>' +
+          '<div class="grid-2" style="margin-top:8px; gap:8px;">' + inputsHtml + '</div>' +
+        '</details>';
+      }).join('');
     }
 
     const maruListEl = document.getElementById('maruModelList');
@@ -10931,6 +11152,7 @@
           : '자체 토글이 내장된 프리셋(Leave 등)을 원격 프롬으로 선택하면 <b>[🧩 모듈/설정]</b>의 프리셋 토글이 자동으로 등록·활성화되며, 다른 원격 프롬으로 바꾸면 이전 프롬 토글은 자동으로 숨김·비활성화됩니다. <b>원격 직접 요청(원격채팅 · 원격리롤)</b>에 이 프리셋과 토글이 실시간 CBS로 반영됩니다.';
       }
     }
+    syncLeavePresetBarMeta();
     const adderEl = document.getElementById('presetToggleAdder');
     if (adderEl && adderEl.style.display !== 'none') populatePtParentSelect();
     const histModeEl = document.getElementById('directHistoryModeSel');
@@ -11211,13 +11433,75 @@
       btn.disabled = false;
     }
   };
-  const auxProfileSelEl = document.getElementById('auxProfileSel');
-  if (auxProfileSelEl) {
-    auxProfileSelEl.onchange = async () => {
-      routerCfg.auxProfileId = auxProfileSelEl.value || 'inherit';
-      routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify({ auxProfileId: routerCfg.auxProfileId }) });
-      renderRouterUI();
-      toast('보조 모델(otherAx) 변경됨');
+  const collectSeparateModelsPayload = () => ({
+    memory: document.getElementById('auxRouteMemory')?.value || 'inherit',
+    emotion: document.getElementById('auxRouteEmotion')?.value || 'inherit',
+    translate: document.getElementById('auxRouteTranslate')?.value || 'inherit',
+    otherAx: document.getElementById('auxRouteOtherAx')?.value || 'inherit',
+  });
+  ['auxRouteMemory', 'auxRouteEmotion', 'auxRouteTranslate', 'auxRouteOtherAx'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.onchange = async () => {
+      try {
+        const separateModels = collectSeparateModelsPayload();
+        routerCfg = await api('/api/router/config', {
+          method: 'POST',
+          body: JSON.stringify({ separateModels, auxProfileId: separateModels.otherAx }),
+        });
+        renderRouterUI();
+        toast('보조 모델 루트 변경됨');
+      } catch (e) {
+        toast('보조 모델 저장 실패: ' + (e && e.message ? e.message : '오류'));
+      }
+    };
+  });
+  const sepParamsEnabledChkEl = document.getElementById('sepParamsEnabledChk');
+  if (sepParamsEnabledChkEl) {
+    sepParamsEnabledChkEl.onchange = async () => {
+      const enabled = Boolean(sepParamsEnabledChkEl.checked);
+      try {
+        routerCfg = await api('/api/router/config', {
+          method: 'POST',
+          body: JSON.stringify({ separateParametersEnabled: enabled }),
+        });
+        renderRouterUI();
+        toast(enabled ? '🎛️ 파라미터 분리 활성화됨' : '파라미터 분리 비활성화됨');
+      } catch (e) {
+        sepParamsEnabledChkEl.checked = !enabled;
+        toast('설정 저장 실패: ' + (e && e.message ? e.message : '오류'));
+      }
+    };
+  }
+  const saveSepParamsBtnEl = document.getElementById('saveSepParamsBtn');
+  if (saveSepParamsBtnEl) {
+    saveSepParamsBtnEl.onclick = async () => {
+      const payload = { memory: {}, emotion: {}, translate: {}, otherAx: {} };
+      document.querySelectorAll('[data-sep-slot][data-sep-field]').forEach((inp) => {
+        const slot = inp.getAttribute('data-sep-slot');
+        const field = inp.getAttribute('data-sep-field');
+        if (!slot || !field || !payload[slot]) return;
+        const raw = String(inp.value || '').trim();
+        if (!raw) {
+          payload[slot][field] = null;
+          return;
+        }
+        const num = Number(raw);
+        payload[slot][field] = Number.isFinite(num) ? num : null;
+      });
+      try {
+        routerCfg = await api('/api/router/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            separateParametersEnabled: Boolean(document.getElementById('sepParamsEnabledChk')?.checked),
+            separateParameters: payload,
+          }),
+        });
+        renderRouterUI();
+        toast('💾 파라미터 분리 설정 저장됨');
+      } catch (e) {
+        toast('파라미터 저장 실패: ' + (e && e.message ? e.message : '오류'));
+      }
     };
   }
   const imgGenSourceEl = document.getElementById('imgGenSource');

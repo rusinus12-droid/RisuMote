@@ -1843,6 +1843,40 @@
     toast('프리셋 토글 삭제됨');
   };
 
+  function stripBundledLeaveDecoration(rawName) {
+    return String(rawName || '')
+      .replace(/^🍃\s*/, '')
+      .replace(/\s*\(내장 \.risup\)\s*$/, '')
+      .trim();
+  }
+
+  function resolveBundledLeaveName(overrideName) {
+    const direct = stripBundledLeaveDecoration(overrideName);
+    if (direct) return direct;
+    const dpList = (routerCfg && Array.isArray(routerCfg.directPresets)) ? routerCfg.directPresets : [];
+    const dpEntry = dpList.find((p) => p && p.id === 'bundled:leave');
+    const fromDirect = dpEntry ? stripBundledLeaveDecoration(dpEntry.rawName || dpEntry.name) : '';
+    if (fromDirect) return fromDirect;
+    const ptList = (routerCfg && Array.isArray(routerCfg.presetToggles)) ? routerCfg.presetToggles : [];
+    const ptEntry = ptList.find((p) => p && (
+      p.parentPresetId === 'bundled:leave'
+      || p.id === 'preset-leave-r2'
+      || p.id === 'preset-leave-r1.2'
+      || p.id === 'preset-leave-r1.1'
+    ));
+    const fromToggle = ptEntry ? stripBundledLeaveDecoration(ptEntry.name) : '';
+    if (fromToggle) return fromToggle;
+    return 'Leave — Bianca Author Engine r5';
+  }
+
+  function syncLeavePresetBarMeta(overrideName) {
+    const resolvedName = resolveBundledLeaveName(overrideName);
+    const titleEl = document.getElementById('leavePresetBarTitle');
+    if (titleEl) titleEl.textContent = '🍃 ' + resolvedName;
+    const ptNameEl = document.getElementById('ptName');
+    if (ptNameEl) ptNameEl.placeholder = '프리셋 이름 (예: ' + resolvedName + ')';
+  }
+
   window.installBundledLeaveToggle = async () => {
     try {
       const data = await api('/api/presets/leave');
@@ -1850,10 +1884,11 @@
       if (!routerCfg) routerCfg = await api('/api/router/config');
       if (!Array.isArray(routerCfg.presetToggles)) routerCfg.presetToggles = [];
       const activeDp = (routerCfg && typeof routerCfg.directPresetId === 'string') ? routerCfg.directPresetId : 'bundled:leave';
+      const resolvedName = resolveBundledLeaveName(data.name);
       const entry = {
         id: data.id || 'preset-leave-r2',
         parentPresetId: 'bundled:leave',
-        name: '🍃 ' + (data.name || 'Leave · 방랑 사서의 서가 r2'),
+        name: '🍃 ' + resolvedName,
         enabled: activeDp === 'bundled:leave',
         syntax: data.toggleSyntax,
       };
@@ -1861,8 +1896,9 @@
       if (idx >= 0) routerCfg.presetToggles[idx] = entry;
       else routerCfg.presetToggles.unshift(entry);
       routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify(routerCfg) });
+      syncLeavePresetBarMeta(resolvedName);
       renderCustomToggles(true);
-      toast('🍃 Leave r2 프리셋 토글이 동기화되었습니다');
+      toast('🍃 ' + resolvedName + ' 프리셋 토글이 동기화되었습니다');
     } catch (e) {
       toast('Leave 토글 등록 오류: ' + (e && e.message ? e.message : '실패'));
     }
@@ -1940,6 +1976,7 @@
     const curDirectId = (routerCfg && routerCfg.directPresetId) || 'bundled:leave';
     const leaveBarEl = document.getElementById('leavePresetBar');
     if (leaveBarEl) leaveBarEl.style.display = curDirectId === 'bundled:leave' ? '' : 'none';
+    syncLeavePresetBarMeta();
     const knownCustomToggleIds = new Set(
       ((routerCfg && routerCfg.directPresets) || [])
         .filter((dp) => dp && dp.customId)
@@ -2738,20 +2775,86 @@
       vaultBannerEl.style.display = (maru && maru.vaultLocked) ? 'block' : 'none';
     }
 
-    const auxSel = document.getElementById('auxProfileSel');
-    if (auxSel) {
-      const curAux = typeof routerCfg.auxProfileId === 'string' && routerCfg.auxProfileId ? routerCfg.auxProfileId : 'inherit';
-      let auxHtml = '<option value="inherit">메인 모델과 동일 (기본 · inherit)</option>';
-      auxHtml += enabledMaru.map((m) =>
+    const SEP_SLOTS = [
+      { key: 'memory', label: '장기기억', icon: '🧠', selId: 'auxRouteMemory', allowOtherAx: true },
+      { key: 'emotion', label: '감정 이미지', icon: '🎭', selId: 'auxRouteEmotion', allowOtherAx: true },
+      { key: 'translate', label: '번역기', icon: '🌐', selId: 'auxRouteTranslate', allowOtherAx: true },
+      { key: 'otherAx', label: '기타', icon: '🧩', selId: 'auxRouteOtherAx', allowOtherAx: false },
+    ];
+    const SEP_FIELDS = [
+      { key: 'temperature', label: 'Temperature', step: '0.01', placeholder: '마루 기본값 (예: 0.7)' },
+      { key: 'maxTokens', label: 'Max Tokens', step: '1', placeholder: '마루 기본값 (예: 2048)' },
+      { key: 'topP', label: 'Top P', step: '0.01', placeholder: '마루 기본값 (예: 1.0)' },
+      { key: 'minP', label: 'Min P', step: '0.01', placeholder: '마루 기본값 (예: 0)' },
+      { key: 'topK', label: 'Top K', step: '1', placeholder: '마루 기본값 (예: 40)' },
+      { key: 'frequencyPenalty', label: 'Frequency Penalty', step: '0.01', placeholder: '마루 기본값 (예: 0)' },
+      { key: 'presencePenalty', label: 'Presence Penalty', step: '0.01', placeholder: '마루 기본값 (예: 0)' },
+      { key: 'repetitionPenalty', label: 'Repetition Penalty', step: '0.01', placeholder: '마루 기본값 (예: 1)' },
+    ];
+    const savedSepModels = (routerCfg.separateModels && typeof routerCfg.separateModels === 'object') ? routerCfg.separateModels : {};
+    const fallbackAux = typeof routerCfg.auxProfileId === 'string' && routerCfg.auxProfileId ? routerCfg.auxProfileId : 'inherit';
+
+    SEP_SLOTS.forEach((slot) => {
+      const selEl = document.getElementById(slot.selId);
+      if (!selEl) return;
+      let html = '<option value="inherit">메인 모델과 동일 (기본 · inherit)</option>';
+      if (slot.allowOtherAx) {
+        html += '<option value="otherAx">기타 보조 모델(otherAx) 따르기</option>';
+      }
+      html += enabledMaru.map((m) =>
         '<option value="' + esc(m.id) + '">' + esc('[마루] ' + (m.displayName || m.entryId) + (m.modelId ? ' (' + m.modelId + ')' : '')) + '</option>'
       ).join('');
-      auxHtml += profs.map((p) =>
+      html += profs.map((p) =>
         '<option value="' + esc(p.id) + '">' + esc('[레거시] ' + p.name + ' (' + (p.model || p.providerType) + ')') + '</option>'
       ).join('');
-      auxSel.innerHTML = auxHtml;
-      const validMaru = enabledMaru.some((m) => m.id === curAux);
-      const validLegacy = profs.some((p) => p && p.id === curAux);
-      auxSel.value = (curAux !== 'inherit' && (validMaru || validLegacy)) ? curAux : 'inherit';
+      selEl.innerHTML = html;
+      const rawVal = typeof savedSepModels[slot.key] === 'string' && savedSepModels[slot.key]
+        ? savedSepModels[slot.key]
+        : (slot.key === 'otherAx' ? fallbackAux : 'inherit');
+      const valid = rawVal === 'inherit'
+        || (slot.allowOtherAx && rawVal === 'otherAx')
+        || enabledMaru.some((m) => m.id === rawVal)
+        || profs.some((p) => p && p.id === rawVal);
+      selEl.value = valid ? rawVal : 'inherit';
+    });
+
+    const sepEnabledChk = document.getElementById('sepParamsEnabledChk');
+    const sepBodyEl = document.getElementById('sepParamsBody');
+    const sepListEl = document.getElementById('sepParamsAccordionList');
+    const sepEnabled = Boolean(routerCfg.separateParametersEnabled);
+    if (sepEnabledChk) sepEnabledChk.checked = sepEnabled;
+    if (sepBodyEl) sepBodyEl.style.display = sepEnabled ? 'block' : 'none';
+    if (sepListEl) {
+      const openSlots = new Set(
+        Array.from(sepListEl.querySelectorAll('details[data-sep-details][open]'))
+          .map((d) => d.getAttribute('data-sep-details'))
+      );
+      const sepParams = (routerCfg.separateParameters && typeof routerCfg.separateParameters === 'object')
+        ? routerCfg.separateParameters
+        : {};
+      sepListEl.innerHTML = SEP_SLOTS.map((slot) => {
+        const slotVals = (sepParams[slot.key] && typeof sepParams[slot.key] === 'object') ? sepParams[slot.key] : {};
+        const count = SEP_FIELDS.reduce((acc, f) => (
+          slotVals[f.key] !== undefined && slotVals[f.key] !== null && slotVals[f.key] !== '' ? acc + 1 : acc
+        ), 0);
+        const badgeHtml = count > 0
+          ? '<span class="badge ok" style="margin-left:auto; font-size:11px;">' + count + '개 지정</span>'
+          : '<span class="badge" style="margin-left:auto; font-size:11px;">기본값</span>';
+        const inputsHtml = SEP_FIELDS.map((f) => {
+          const curVal = (slotVals[f.key] !== undefined && slotVals[f.key] !== null) ? String(slotVals[f.key]) : '';
+          return '<div>' +
+            '<label class="f-label" style="margin-top:0; font-size:11.5px;">' + esc(f.label) + '</label>' +
+            '<input type="number" step="' + esc(f.step) + '" class="f-inp" data-sep-slot="' + esc(slot.key) + '" data-sep-field="' + esc(f.key) + '" value="' + esc(curVal) + '" placeholder="' + esc(f.placeholder) + '" style="min-height:32px; font-size:12.5px;" />' +
+          '</div>';
+        }).join('');
+        return '<details data-sep-details="' + esc(slot.key) + '"' + (openSlots.has(slot.key) ? ' open' : '') + ' style="border:1px solid var(--border); border-radius:10px; background:var(--bg); padding:8px 10px;">' +
+          '<summary style="cursor:pointer; display:flex; align-items:center; gap:6px; font-size:13px; font-weight:700; list-style:none;">' +
+            '<span>' + slot.icon + ' ' + esc(slot.label) + ' <span style="font-weight:400; color:var(--sub); font-size:11.5px;">(' + esc(slot.key) + ')</span></span>' +
+            badgeHtml +
+          '</summary>' +
+          '<div class="grid-2" style="margin-top:8px; gap:8px;">' + inputsHtml + '</div>' +
+        '</details>';
+      }).join('');
     }
 
     const maruListEl = document.getElementById('maruModelList');
@@ -2867,6 +2970,7 @@
           : '자체 토글이 내장된 프리셋(Leave 등)을 원격 프롬으로 선택하면 <b>[🧩 모듈/설정]</b>의 프리셋 토글이 자동으로 등록·활성화되며, 다른 원격 프롬으로 바꾸면 이전 프롬 토글은 자동으로 숨김·비활성화됩니다. <b>원격 직접 요청(원격채팅 · 원격리롤)</b>에 이 프리셋과 토글이 실시간 CBS로 반영됩니다.';
       }
     }
+    syncLeavePresetBarMeta();
     const adderEl = document.getElementById('presetToggleAdder');
     if (adderEl && adderEl.style.display !== 'none') populatePtParentSelect();
     const histModeEl = document.getElementById('directHistoryModeSel');
@@ -3147,13 +3251,75 @@
       btn.disabled = false;
     }
   };
-  const auxProfileSelEl = document.getElementById('auxProfileSel');
-  if (auxProfileSelEl) {
-    auxProfileSelEl.onchange = async () => {
-      routerCfg.auxProfileId = auxProfileSelEl.value || 'inherit';
-      routerCfg = await api('/api/router/config', { method: 'POST', body: JSON.stringify({ auxProfileId: routerCfg.auxProfileId }) });
-      renderRouterUI();
-      toast('보조 모델(otherAx) 변경됨');
+  const collectSeparateModelsPayload = () => ({
+    memory: document.getElementById('auxRouteMemory')?.value || 'inherit',
+    emotion: document.getElementById('auxRouteEmotion')?.value || 'inherit',
+    translate: document.getElementById('auxRouteTranslate')?.value || 'inherit',
+    otherAx: document.getElementById('auxRouteOtherAx')?.value || 'inherit',
+  });
+  ['auxRouteMemory', 'auxRouteEmotion', 'auxRouteTranslate', 'auxRouteOtherAx'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.onchange = async () => {
+      try {
+        const separateModels = collectSeparateModelsPayload();
+        routerCfg = await api('/api/router/config', {
+          method: 'POST',
+          body: JSON.stringify({ separateModels, auxProfileId: separateModels.otherAx }),
+        });
+        renderRouterUI();
+        toast('보조 모델 루트 변경됨');
+      } catch (e) {
+        toast('보조 모델 저장 실패: ' + (e && e.message ? e.message : '오류'));
+      }
+    };
+  });
+  const sepParamsEnabledChkEl = document.getElementById('sepParamsEnabledChk');
+  if (sepParamsEnabledChkEl) {
+    sepParamsEnabledChkEl.onchange = async () => {
+      const enabled = Boolean(sepParamsEnabledChkEl.checked);
+      try {
+        routerCfg = await api('/api/router/config', {
+          method: 'POST',
+          body: JSON.stringify({ separateParametersEnabled: enabled }),
+        });
+        renderRouterUI();
+        toast(enabled ? '🎛️ 파라미터 분리 활성화됨' : '파라미터 분리 비활성화됨');
+      } catch (e) {
+        sepParamsEnabledChkEl.checked = !enabled;
+        toast('설정 저장 실패: ' + (e && e.message ? e.message : '오류'));
+      }
+    };
+  }
+  const saveSepParamsBtnEl = document.getElementById('saveSepParamsBtn');
+  if (saveSepParamsBtnEl) {
+    saveSepParamsBtnEl.onclick = async () => {
+      const payload = { memory: {}, emotion: {}, translate: {}, otherAx: {} };
+      document.querySelectorAll('[data-sep-slot][data-sep-field]').forEach((inp) => {
+        const slot = inp.getAttribute('data-sep-slot');
+        const field = inp.getAttribute('data-sep-field');
+        if (!slot || !field || !payload[slot]) return;
+        const raw = String(inp.value || '').trim();
+        if (!raw) {
+          payload[slot][field] = null;
+          return;
+        }
+        const num = Number(raw);
+        payload[slot][field] = Number.isFinite(num) ? num : null;
+      });
+      try {
+        routerCfg = await api('/api/router/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            separateParametersEnabled: Boolean(document.getElementById('sepParamsEnabledChk')?.checked),
+            separateParameters: payload,
+          }),
+        });
+        renderRouterUI();
+        toast('💾 파라미터 분리 설정 저장됨');
+      } catch (e) {
+        toast('파라미터 저장 실패: ' + (e && e.message ? e.message : '오류'));
+      }
     };
   }
   const imgGenSourceEl = document.getElementById('imgGenSource');

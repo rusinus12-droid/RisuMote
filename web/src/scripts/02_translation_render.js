@@ -531,7 +531,7 @@
       }
       if (ch.nodeType !== 1) continue;
       const tag = (ch.tagName || '').toLowerCase();
-      if (tag === 'script' || tag === 'iframe' || tag === 'object' || tag === 'embed' || tag === 'applet' || tag === 'base' || tag === 'meta' || tag === 'link' || (tag === 'form' && !allowForms && !ch.hasAttribute('risu-form')) || (scopeSel === '.rs-bot-html' && (tag === 'thinking' || tag === 'thoughts' || tag === 'thought' || tag === 'think'))) {
+      if (tag === 'script' || tag === 'iframe' || tag === 'object' || tag === 'embed' || tag === 'applet' || tag === 'base' || tag === 'meta' || tag === 'link' || (tag === 'form' && !allowForms && !ch.hasAttribute('risu-form')) || (scopeSel === '.rs-bot-html' && (tag === 'thinking' || tag === 'thoughts' || tag === 'thought' || tag === 'think' || tag === 'reasoning'))) {
         node.removeChild(ch);
         continue;
       }
@@ -674,8 +674,92 @@
     flushBuf();
   }
 
+  function stripThoughtBlocksFromDisplay(str) {
+    const input = String(str || '');
+    if (!input.includes('<')) return input;
+    const openRe = /<(thinking|thoughts?|think|reasoning)\b([^>]*)>/gi;
+    const spans = [];
+    let cursor = 0;
+    while (cursor < input.length) {
+      openRe.lastIndex = cursor;
+      const m = openRe.exec(input);
+      if (!m) break;
+      const openStart = m.index;
+      const openEnd = openRe.lastIndex;
+      if ((m[2] || '').trimEnd().endsWith('/')) {
+        cursor = openEnd;
+        continue;
+      }
+      const tag = m[1].toLowerCase();
+      const tokRe = new RegExp('<(\\/)?' + tag + '\\b([^>]*)>', 'gi');
+      tokRe.lastIndex = openEnd;
+      const tokens = [];
+      let tm;
+      while ((tm = tokRe.exec(input)) !== null) {
+        const isClose = Boolean(tm[1]);
+        const rest = tm[2] || '';
+        if (isClose) {
+          if (rest.trim()) continue;
+        } else if (rest.trimEnd().endsWith('/')) {
+          continue;
+        }
+        tokens.push({ start: tm.index, end: tokRe.lastIndex, isClose });
+      }
+      const canClose = (fromIdx, initDepth) => {
+        let d = initDepth;
+        for (let i = fromIdx; i < tokens.length; i++) {
+          d += tokens[i].isClose ? -1 : 1;
+          if (d === 0) return true;
+        }
+        return false;
+      };
+      let depth = 1;
+      let closeEnd = input.length;
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const tok = tokens[ti];
+        if (tok.isClose) {
+          depth -= 1;
+          if (depth === 0) {
+            closeEnd = tok.end;
+            while (ti + 1 < tokens.length && tokens[ti + 1].isClose) {
+              ti += 1;
+              closeEnd = tokens[ti].end;
+            }
+            break;
+          }
+        } else if (canClose(ti + 1, depth + 1)) {
+          depth += 1;
+        }
+      }
+      let outerEnd = closeEnd;
+      while (outerEnd < input.length && /\s/.test(input[outerEnd])) outerEnd++;
+      spans.push([openStart, outerEnd]);
+      cursor = Math.max(outerEnd, openEnd);
+    }
+    let pass1 = '';
+    let last = 0;
+    for (const [s, e] of spans) {
+      if (s < last) continue;
+      pass1 += input.slice(last, s);
+      last = e;
+    }
+    pass1 += input.slice(last);
+    const closeRe = /<\/(thinking|thoughts?|think|reasoning)\s*>/gi;
+    let lastCloseEnd = -1;
+    let cm;
+    while ((cm = closeRe.exec(pass1)) !== null) {
+      lastCloseEnd = closeRe.lastIndex;
+    }
+    if (lastCloseEnd >= 0) {
+      while (lastCloseEnd < pass1.length && /\s/.test(pass1[lastCloseEnd])) lastCloseEnd++;
+      return pass1.slice(lastCloseEnd);
+    }
+    return pass1;
+  }
+
   function renderBotRichHtml(rawHtml, assetMap, collectedStyles = null) {
-    const cleanedHtml = String(rawHtml || '').replace(/(?:\x60{3}[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*\x60{3})?/gi, '').trimEnd();
+    const noThoughtHtml = stripThoughtBlocksFromDisplay(rawHtml || '');
+    const cleanedHtml = noThoughtHtml.replace(/(?:\x60{3}[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*\x60{3})?/gi, '').trimEnd();
     const withAssets = resolveAssetTokens(cleanedHtml, assetMap);
     if (!withAssets) return '';
     try {
@@ -1033,7 +1117,8 @@
       return safeImgSrc(s);
     };
     const used = new Set();
-    const cleanedText = String(text || '').replace(/(?:\x60{3}[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*\x60{3})?/gi, '').trimEnd();
+    const noThoughtText = stripThoughtBlocksFromDisplay(text || '');
+    const cleanedText = noThoughtText.replace(/(?:\x60{3}[a-z0-9_-]*\s*)?<!--\s*ARAYA_PKT\b[\s\S]*?(?:-->|$)(?:\s*\x60{3})?/gi, '').trimEnd();
     let html = esc(cleanedText).replace(/\[\[RSIMG:(\d+)\]\]/g, (_, nStr) => {
       const idx = Number(nStr);
       const src = imgs[idx] ? resolveImg(imgs[idx]) : '';
